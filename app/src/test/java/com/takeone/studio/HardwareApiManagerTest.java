@@ -2,7 +2,6 @@ package com.takeone.studio;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
-import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
 import android.media.MediaMuxer;
@@ -16,7 +15,7 @@ import org.robolectric.annotation.Config;
 
 /**
  * Unit tests for {@link HardwareApiManager} verifying Android version-specific
- * API routing across SDK tiers (API 24..35) and chunked GPU/SIMD DSP kernels.
+ * API routing across SDK tiers (API 24..35) and chunked SIMD DSP kernels.
  */
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 34)
@@ -25,7 +24,6 @@ public class HardwareApiManagerTest {
     @After
     public void tearDown() {
         HardwareApiManager.setTestSdkIntOverride(-1);
-        HardwareApiManager.get().setGpuEnabled(true);
     }
 
     @Test
@@ -89,7 +87,6 @@ public class HardwareApiManagerTest {
     @Test
     public void complexMultiplyAndWsolaCorrelationProduceExpectedResults() {
         HardwareApiManager mgr = HardwareApiManager.get();
-        assertNotNull(mgr.getComputeTier());
 
         float[] xRe = {1f, 2f, 3f, -1f};
         float[] xIm = {0.5f, -1f, 2f, 0.5f};

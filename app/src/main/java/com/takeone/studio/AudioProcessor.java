@@ -24,7 +24,7 @@ import org.json.JSONObject;
  */
 public abstract class AudioProcessor {
 
-    /** Default chunk size (in frames) for streaming DSP and GPU dispatch. */
+    /** Default chunk size (in frames) for streaming DSP. */
     public static final int DEFAULT_DSP_CHUNK_FRAMES = 4096;
 
     /** Maximum frame count processed in a single in-memory offline pass before chunking. */

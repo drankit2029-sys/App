@@ -37,8 +37,8 @@ import org.robolectric.annotation.Config;
  *       save dispatch.</li>
  *   <li>Share-from-Export menu ({@link AdMobManager#onShareRequested}) triggers
  *       interstitial eligibility and always runs the share chooser callback.</li>
- *   <li>Offline House Ad fallback renders into {@code libraryAdContainer} when
- *       the device is offline.</li>
+ *   <li>No placeholder ad is rendered: the Library ad slot stays hidden when
+ *       consent does not allow ads and when the device is offline.</li>
  *   <li>MainActivity enforces portrait-only orientation and TeleprompterView
  *       preserves reading line position across size changes.</li>
  * </ul>
@@ -71,21 +71,21 @@ public class AdMobManagerTest {
     }
 
     @Test
-    public void officialGoogleTestAdUnitIdsAreConfigured() {
-        assertEquals("ca-app-pub-3940256099942544~3347511713",
-                AdMobManager.TEST_APP_ID);
-        assertEquals("ca-app-pub-3940256099942544/9214589741",
-                AdMobManager.TEST_ADAPTIVE_BANNER_ID);
-        assertEquals("ca-app-pub-3940256099942544/6300978111",
-                AdMobManager.TEST_BANNER_ID);
-        assertEquals("ca-app-pub-3940256099942544/1033173712",
-                AdMobManager.TEST_INTERSTITIAL_ID);
-        assertEquals("ca-app-pub-3940256099942544/2247696110",
-                AdMobManager.TEST_NATIVE_ADVANCED_ID);
-        assertEquals("ca-app-pub-3940256099942544/9257395921",
-                AdMobManager.TEST_APP_OPEN_ID);
-        assertEquals("ca-app-pub-3940256099942544/5224354917",
-                AdMobManager.TEST_REWARDED_ID);
+    public void admobIdsComeFromBuildConfiguration() throws Exception {
+        assertEquals(BuildConfig.ADMOB_APP_ID, AdMobManager.APP_ID);
+        assertEquals(BuildConfig.ADMOB_NATIVE_AD_UNIT_ID,
+                AdMobManager.NATIVE_AD_UNIT_ID);
+        assertEquals(BuildConfig.ADMOB_BANNER_AD_UNIT_ID,
+                AdMobManager.BANNER_AD_UNIT_ID);
+        assertEquals(BuildConfig.ADMOB_INTERSTITIAL_AD_UNIT_ID,
+                AdMobManager.INTERSTITIAL_AD_UNIT_ID);
+        assertEquals(BuildConfig.ADMOB_APP_OPEN_AD_UNIT_ID,
+                AdMobManager.APP_OPEN_AD_UNIT_ID);
+        assertEquals(BuildConfig.ADMOB_APP_ID,
+                ctx.getPackageManager()
+                        .getApplicationInfo(ctx.getPackageName(), 0)
+                        .metaData
+                        .getString("com.google.android.gms.ads.APPLICATION_ID"));
     }
 
     @Test
@@ -144,16 +144,20 @@ public class AdMobManagerTest {
     }
 
     @Test
-    public void offlineHouseAdFallbackRendersIntoLibraryContainer() {
+    public void adsWithoutConsentHideLibraryContainerAndNeverShowPlaceholder() {
         Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
         FrameLayout container = new FrameLayout(activity);
-        adMob.bindOfflineHouseAdFallback(activity, container);
+        AdMobManager.setTestOverrideAdsEnabled(false);
+        try {
+            assertFalse("Ads must be gated until UMP allows them",
+                    adMob.canRequestAds());
+            adMob.bindLibraryAd(activity, container, false);
 
-        assertEquals(View.VISIBLE, container.getVisibility());
-        assertTrue(adMob.isShowingOfflineHouseAd());
-        TextView headline = container.findViewById(R.id.adHeadline);
-        assertNotNull(headline);
-        assertTrue(headline.getText().toString().contains("TakeOne Pro Studio"));
+            assertEquals(View.GONE, container.getVisibility());
+            assertEquals(0, container.getChildCount());
+        } finally {
+            AdMobManager.setTestOverrideAdsEnabled(true);
+        }
     }
 
     @Test

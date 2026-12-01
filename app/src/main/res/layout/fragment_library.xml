@@ -12,9 +12,9 @@
         android:layout_height="wrap_content"
         android:gravity="center_vertical"
         android:orientation="horizontal"
-        android:paddingLeft="20dp"
+        android:paddingLeft="@dimen/lib_header_pad_start"
         android:paddingTop="12dp"
-        android:paddingRight="12dp"
+        android:paddingRight="@dimen/lib_header_pad_end"
         android:paddingBottom="4dp">
 
         <LinearLayout
@@ -24,67 +24,72 @@
             android:orientation="vertical">
 
             <TextView
+                android:id="@+id/libraryTitle"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:fontFamily="sans-serif-medium"
+                android:maxLines="1"
+                android:ellipsize="end"
                 android:text="@string/library_title"
                 android:textColor="@color/text_primary"
-                android:textSize="26sp" />
+                android:textSize="@dimen/lib_title_size" />
 
             <TextView
                 android:id="@+id/librarySubtitle"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="2dp"
+                android:maxLines="1"
+                android:ellipsize="end"
                 android:textColor="@color/text_secondary"
-                android:textSize="13sp" />
+                android:textSize="@dimen/lib_subtitle_size" />
         </LinearLayout>
 
         <ImageView
             android:id="@+id/importBtn"
-            android:layout_width="48dp"
-            android:layout_height="48dp"
-            android:layout_marginEnd="8dp"
+            android:layout_width="@dimen/lib_header_btn_size"
+            android:layout_height="@dimen/lib_header_btn_size"
+            android:layout_marginEnd="@dimen/lib_header_btn_gap"
             android:background="@drawable/bg_icon_circle"
             android:clickable="true"
             android:focusable="true"
             android:contentDescription="Import audio"
-            android:padding="11dp"
+            android:padding="@dimen/lib_header_btn_pad"
             android:src="@drawable/ic_download" />
 
         <ImageView
             android:id="@+id/searchToggle"
-            android:layout_width="48dp"
-            android:layout_height="48dp"
+            android:layout_width="@dimen/lib_header_btn_size"
+            android:layout_height="@dimen/lib_header_btn_size"
             android:background="@drawable/bg_icon_circle"
             android:clickable="true"
             android:focusable="true"
             android:contentDescription="@string/cd_search"
-            android:padding="11dp"
+            android:padding="@dimen/lib_header_btn_pad"
             android:src="@drawable/ic_search" />
 
         <ImageView
             android:id="@+id/sortBtn"
-            android:layout_width="48dp"
-            android:layout_height="48dp"
-            android:layout_marginStart="8dp"
+            android:layout_width="@dimen/lib_header_btn_size"
+            android:layout_height="@dimen/lib_header_btn_size"
+            android:layout_marginStart="@dimen/lib_header_btn_gap"
             android:background="@drawable/bg_icon_circle"
             android:clickable="true"
             android:focusable="true"
             android:contentDescription="@string/sort_by"
-            android:padding="11dp"
+            android:padding="@dimen/lib_header_btn_pad"
             android:src="@drawable/ic_sort" />
 
         <ImageView
             android:id="@+id/infoBtn"
-            android:layout_width="48dp"
-            android:layout_height="48dp"
-            android:layout_marginStart="8dp"
+            android:layout_width="@dimen/lib_header_btn_size"
+            android:layout_height="@dimen/lib_header_btn_size"
+            android:layout_marginStart="@dimen/lib_header_btn_gap"
             android:background="@drawable/bg_icon_circle"
             android:clickable="true"
             android:focusable="true"
             android:contentDescription="@string/cd_info"
-            android:padding="10dp"
+            android:padding="@dimen/lib_header_btn_pad"
             android:src="@drawable/ic_info" />
     </LinearLayout>
 
@@ -103,13 +108,13 @@
 
         <ImageView
             android:id="@+id/selClose"
-            android:layout_width="48dp"
-            android:layout_height="48dp"
+            android:layout_width="@dimen/lib_header_btn_size"
+            android:layout_height="@dimen/lib_header_btn_size"
             android:background="@drawable/bg_icon_circle"
             android:clickable="true"
             android:focusable="true"
             android:contentDescription="@string/clear_selection"
-            android:padding="11dp"
+            android:padding="@dimen/lib_header_btn_pad"
             android:src="@drawable/ic_close" />
 
         <TextView
@@ -137,13 +142,13 @@
 
         <ImageView
             android:id="@+id/selExport"
-            android:layout_width="48dp"
-            android:layout_height="48dp"
+            android:layout_width="@dimen/lib_header_btn_size"
+            android:layout_height="@dimen/lib_header_btn_size"
             android:background="@drawable/bg_icon_circle"
             android:clickable="true"
             android:focusable="true"
             android:contentDescription="@string/action_export"
-            android:padding="11dp"
+            android:padding="@dimen/lib_header_btn_pad"
             android:src="@drawable/ic_upload" />
 
         <ImageView
@@ -155,7 +160,7 @@
             android:clickable="true"
             android:focusable="true"
             android:contentDescription="@string/action_delete"
-            android:padding="11dp"
+            android:padding="@dimen/lib_header_btn_pad"
             android:src="@drawable/ic_trash" />
     </LinearLayout>
 
@@ -212,7 +217,7 @@
         android:clipToPadding="false"
         android:scrollbars="none"
         android:paddingBottom="4dp"
-        android:paddingTop="12dp">
+        android:paddingTop="@dimen/lib_chip_pad_top">
 
         <LinearLayout
             android:id="@+id/chipRow"
@@ -225,7 +230,7 @@
             <TextView
                 android:id="@+id/chipAll"
                 android:layout_width="wrap_content"
-                android:layout_height="48dp"
+                android:layout_height="@dimen/lib_chip_height"
                 android:background="@drawable/bg_chip"
                 android:clickable="true"
                 android:focusable="true"
@@ -240,7 +245,7 @@
             <TextView
                 android:id="@+id/chipFav"
                 android:layout_width="wrap_content"
-                android:layout_height="48dp"
+                android:layout_height="@dimen/lib_chip_height"
                 android:layout_marginStart="8dp"
                 android:background="@drawable/bg_chip"
                 android:clickable="true"
@@ -255,7 +260,7 @@
             <TextView
                 android:id="@+id/chipDay"
                 android:layout_width="wrap_content"
-                android:layout_height="48dp"
+                android:layout_height="@dimen/lib_chip_height"
                 android:layout_marginStart="8dp"
                 android:background="@drawable/bg_chip"
                 android:clickable="true"
@@ -270,7 +275,7 @@
             <TextView
                 android:id="@+id/chipWeek"
                 android:layout_width="wrap_content"
-                android:layout_height="48dp"
+                android:layout_height="@dimen/lib_chip_height"
                 android:layout_marginStart="8dp"
                 android:background="@drawable/bg_chip"
                 android:clickable="true"
@@ -285,7 +290,7 @@
             <TextView
                 android:id="@+id/chipShort"
                 android:layout_width="wrap_content"
-                android:layout_height="48dp"
+                android:layout_height="@dimen/lib_chip_height"
                 android:layout_marginStart="8dp"
                 android:background="@drawable/bg_chip"
                 android:clickable="true"
@@ -300,7 +305,7 @@
             <TextView
                 android:id="@+id/chipWav"
                 android:layout_width="wrap_content"
-                android:layout_height="48dp"
+                android:layout_height="@dimen/lib_chip_height"
                 android:layout_marginStart="8dp"
                 android:background="@drawable/bg_chip"
                 android:clickable="true"
@@ -315,7 +320,7 @@
             <TextView
                 android:id="@+id/chipFlac"
                 android:layout_width="wrap_content"
-                android:layout_height="48dp"
+                android:layout_height="@dimen/lib_chip_height"
                 android:layout_marginStart="8dp"
                 android:background="@drawable/bg_chip"
                 android:clickable="true"
@@ -330,7 +335,7 @@
             <TextView
                 android:id="@+id/chipOpus"
                 android:layout_width="wrap_content"
-                android:layout_height="48dp"
+                android:layout_height="@dimen/lib_chip_height"
                 android:layout_marginStart="8dp"
                 android:background="@drawable/bg_chip"
                 android:clickable="true"
@@ -345,7 +350,7 @@
             <TextView
                 android:id="@+id/chipAmr"
                 android:layout_width="wrap_content"
-                android:layout_height="48dp"
+                android:layout_height="@dimen/lib_chip_height"
                 android:layout_marginStart="8dp"
                 android:background="@drawable/bg_chip"
                 android:clickable="true"
@@ -360,7 +365,7 @@
             <TextView
                 android:id="@+id/chipM4a"
                 android:layout_width="wrap_content"
-                android:layout_height="48dp"
+                android:layout_height="@dimen/lib_chip_height"
                 android:layout_marginStart="8dp"
                 android:background="@drawable/bg_chip"
                 android:clickable="true"
@@ -394,7 +399,7 @@
         android:layout_marginTop="6dp"
         android:layout_weight="1"
         android:clipToPadding="false"
-        android:paddingBottom="130dp" />
+        android:paddingBottom="@dimen/lib_list_pad_bottom" />
 
     <!-- Empty state -->
     <LinearLayout
@@ -405,6 +410,7 @@
         android:gravity="center"
         android:orientation="vertical"
         android:padding="32dp"
+        android:paddingBottom="@dimen/lib_empty_pad_bottom"
         android:visibility="gone">
 
         <ImageView

@@ -24,6 +24,9 @@ import android.widget.TextView;
  */
 public final class TeleDialogs {
 
+    /** Unsaved editor text, retained across rotation and tap-outside. */
+    private static String pendingScript;
+
     private TeleDialogs() {}
 
     /**
@@ -106,6 +109,7 @@ public final class TeleDialogs {
         // Must precede setContentView, or the framework throws
         // "requestFeature() must be called before adding content".
         d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        d.setCanceledOnTouchOutside(false);
         View root = LayoutInflater.from(ctx)
                 .inflate(R.layout.dialog_tele_editor, null);
         d.setContentView(root);
@@ -129,7 +133,8 @@ public final class TeleDialogs {
         }
         input.setMaxHeight(isLand ? dp(ctx, 130) : dp(ctx, 240));
 
-        input.setText(script == null ? "" : script);
+        input.setText(pendingScript != null ? pendingScript
+                : script == null ? "" : script);
         input.setSelection(input.getText().length());
 
         Runnable updateMeta = () -> {
@@ -144,6 +149,7 @@ public final class TeleDialogs {
             @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
             @Override public void onTextChanged(CharSequence s, int a, int b, int c) {}
             @Override public void afterTextChanged(Editable s) {
+                pendingScript = s.toString();
                 updateMeta.run();
             }
         });
@@ -160,6 +166,7 @@ public final class TeleDialogs {
             String text = input.getText().toString().trim();
             // An empty script is a legitimate state: it clears the prompter
             // instead of being permanently un-saveable.
+            pendingScript = null;
             if (onSave != null) onSave.onScript(text);
             d.dismiss();
         });
@@ -173,6 +180,17 @@ public final class TeleDialogs {
         d.setOnDismissListener(dd -> {
             openInput = null;
             openMeta = null;
+        });
+        d.setOnCancelListener(dd -> {
+            String current = input.getText().toString();
+            String saved = script == null ? "" : script;
+            if (current.equals(saved)) {
+                pendingScript = null;
+                return;
+            }
+            OptionsSheet.showConfirm(ctx, "Discard script changes?",
+                    "Your unsaved script edits will be lost.",
+                    "Discard", true, () -> pendingScript = null);
         });
         return d;
     }

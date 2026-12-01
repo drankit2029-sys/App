@@ -487,6 +487,7 @@ public class ConversionService extends Service {
         File raw = new File(job.rawPath);
         RecordPreset preset = RecordPreset.of(job.presetId);
         SaveFormat format = SaveFormat.of(job.formatId);
+        File bakeWork = null;
         try {
             if (!raw.exists()) throw new IllegalStateException("raw gone");
             if (job.cancelled) throw new CancellationException();
@@ -529,9 +530,15 @@ public class ConversionService extends Service {
             // perfectly resumable part that this gate threw away.
             final boolean hadDeferredFxBake = job.needsFxBake;
             if (hadDeferredFxBake) {
+                // Bake into a working copy: a cancel or crash mid-bake must
+                // never leave the original raw half-processed, or a later save
+                // would apply the chain twice to the already-baked prefix.
+                bakeWork = new File(raw.getAbsolutePath() + ".fxbake-"
+                        + job.jobId);
+                copyRawForBake(raw, bakeWork);
                 DspChain.Config cfg = DspChain.Config.load(app);
                 if (cfg != null && cfg.isActive()) {
-                    FormatConverter.WavInfo info = FormatConverter.readFloatWav(raw);
+                    FormatConverter.WavInfo info = FormatConverter.readFloatWav(bakeWork);
                     long totalFrames = info.dataBytes / 4 / Math.max(1, info.channels);
                     if (totalFrames > 0) {
                         DspChain chain = new DspChain(info.channels, cfg);
@@ -542,7 +549,7 @@ public class ConversionService extends Service {
                         for (AudioProcessor proc : offline) {
                             if (job.cancelled) throw new CancellationException();
                             long next = EditEngine.applyLengthChangingEffectToRange(
-                                    raw, 0, regionEnd, proc, null);
+                                    bakeWork, 0, regionEnd, proc, null);
                             if (next > 0) regionEnd = next;
                             offIdx++;
                             cb.onProgress(Math.min(40, offIdx * 35 / Math.max(1, offline.size())));
@@ -554,12 +561,20 @@ public class ConversionService extends Service {
                             int basePct = offline.isEmpty() ? 0 : 20;
                             int spanPct = 45 - basePct;
                             EditEngine.applyDspToRangeWithProgress(
-                                    raw, 0, regionEnd, inPlace, pct -> {
+                                    bakeWork, 0, regionEnd, inPlace, pct -> {
                                         cb.onProgress(basePct + (pct * spanPct) / 100);
                                     });
                         }
                     }
                 }
+                if (!bakeWork.renameTo(raw)) {
+                    // noinspection ResultOfMethodCallIgnored
+                    raw.delete();
+                    if (!bakeWork.renameTo(raw)) {
+                        throw new IllegalStateException("baked swap failed");
+                    }
+                }
+                bakeWork = null;
                 job.needsFxBake = false;
                 job.write();
             }
@@ -670,6 +685,10 @@ public class ConversionService extends Service {
             doneNotif(true, job.title, r.label, null);
             broadcast(true, job, r.label, null);
         } catch (PausedForTimeoutException paused) {
+            if (bakeWork != null) {
+                // noinspection ResultOfMethodCallIgnored
+                bakeWork.delete();
+            }
             // The platform reclaimed our foreground time mid-job. Park the
             // job as QUEUED with its sidecar and valid .part intact — never
             // delete — so the next launch resumes it. Tell the user why
@@ -679,6 +698,10 @@ public class ConversionService extends Service {
             job.write();
             timeoutPausedNotif(job);
         } catch (CancellationException cancelled) {
+            if (bakeWork != null) {
+                // noinspection ResultOfMethodCallIgnored
+                bakeWork.delete();
+            }
             if (job.superseded) {
                 // Replaced by an edit while converting: the replacement job
                 // owns the take now. Abort silently — no failure notification,
@@ -692,6 +715,10 @@ public class ConversionService extends Service {
                     getString(R.string.conv_cancelled_msg, job.title));
             broadcast(false, job, null, "cancelled");
         } catch (Throwable t) {
+            if (bakeWork != null) {
+                // noinspection ResultOfMethodCallIgnored
+                bakeWork.delete();
+            }
             // Catch Throwable, not Exception: a native codec aborting throws
             // an Error, which slipped past the old handler and left the job
             // stuck in RUNNING forever - the library card never resolved and
@@ -725,6 +752,37 @@ public class ConversionService extends Service {
             doneNotif(false, job.title, null,
                     getString(R.string.convert_failed_msg, job.title));
             broadcast(false, job, null, String.valueOf(t));
+        }
+    }
+
+    /**
+     * Snapshots a raw WAV to a working copy with bounded kernel-level transfers.
+     * The deferred FX bake runs on the copy so a cancel or crash mid-bake can
+     * never leave the original raw half-processed.
+     */
+    private static void copyRawForBake(File src, File dst) throws java.io.IOException {
+        try (java.io.RandomAccessFile in = new java.io.RandomAccessFile(src, "r");
+             java.io.RandomAccessFile out = new java.io.RandomAccessFile(dst, "rw")) {
+            out.setLength(0);
+            java.nio.channels.FileChannel ic = in.getChannel();
+            java.nio.channels.FileChannel oc = out.getChannel();
+            long pos = 0L;
+            long size = in.length();
+            while (pos < size) {
+                long moved = ic.transferTo(pos,
+                        Math.min(4L * 1024L * 1024L, size - pos), oc);
+                if (moved <= 0L) {
+                    in.seek(pos);
+                    byte[] buf = new byte[262144];
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        out.write(buf, 0, n);
+                    }
+                    break;
+                }
+                pos += moved;
+            }
+            out.getFD().sync();
         }
     }
 

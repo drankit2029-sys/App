@@ -43,6 +43,17 @@ public class TakesAdapter extends RecyclerView.Adapter<TakesAdapter.Vh> {
     private boolean selectionMode = false;
     private Set<Long> selected = new HashSet<>();
     private final Map<Long, Long> progressMap = new HashMap<>();
+    private int cardWidthDp = -1;
+    private int spanCount = 1;
+
+    public boolean setGridMetrics(int spanCount, int cardWidthDp) {
+        if (this.spanCount == spanCount && Math.abs(this.cardWidthDp - cardWidthDp) < 8) {
+            return false;
+        }
+        this.spanCount = Math.max(1, spanCount);
+        this.cardWidthDp = cardWidthDp;
+        return true;
+    }
 
     /** Selected cards shrink so multi-select reads at a glance. */
     private static final float SEL_SCALE = 0.92f;
@@ -473,12 +484,58 @@ public class TakesAdapter extends RecyclerView.Adapter<TakesAdapter.Vh> {
         applySelectionScale(h, isSel);
 
         h.title.setText(t.title);
+        int effectiveWidthDp = cardWidthDp > 0
+                ? cardWidthDp
+                : h.itemView.getResources().getConfiguration().screenWidthDp;
+        boolean compactW = effectiveWidthDp < 350;
+        float density = h.itemView.getResources().getDisplayMetrics().density;
+        ViewGroup.LayoutParams rootLp = h.cardRoot.getLayoutParams();
+        if (rootLp instanceof ViewGroup.MarginLayoutParams) {
+            ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) rootLp;
+            int hMargin = spanCount > 1
+                    ? Math.round(6 * density)
+                    : (effectiveWidthDp < 320
+                            ? Math.round(10 * density)
+                            : h.itemView.getResources().getDimensionPixelSize(R.dimen.card_margin_h));
+            if (mlp.leftMargin != hMargin || mlp.rightMargin != hMargin) {
+                mlp.leftMargin = hMargin;
+                mlp.rightMargin = hMargin;
+                h.cardRoot.setLayoutParams(mlp);
+            }
+        }
+        int cardPad = compactW
+                ? Math.round(10 * density)
+                : h.itemView.getResources().getDimensionPixelSize(R.dimen.card_pad);
+        if (h.cardRoot.getPaddingLeft() != cardPad) {
+            h.cardRoot.setPadding(cardPad, cardPad, cardPad, cardPad);
+        }
+        int expPad = compactW
+                ? Math.round(7 * density)
+                : h.itemView.getResources().getDimensionPixelSize(R.dimen.card_exp_btn_pad);
+        float expTextSp = compactW ? 11.5f : 13f;
+        for (View btn : new View[]{h.btnRename, h.btnExport, h.btnDelete}) {
+            if (btn == null) continue;
+            btn.setPadding(expPad, expPad, expPad, expPad);
+            if (btn instanceof ViewGroup) {
+                ViewGroup vg = (ViewGroup) btn;
+                for (int ci = 0; ci < vg.getChildCount(); ci++) {
+                    View child = vg.getChildAt(ci);
+                    if (child instanceof TextView) {
+                        ((TextView) child).setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, expTextSp);
+                    }
+                }
+            }
+        }
         if (t.converting) {
             h.meta.setText(h.itemView.getContext().getString(
                     R.string.conv_card_status, t.convFormat, t.convProgress));
         } else {
-            h.meta.setText(Take.formatDuration(t.durationMs) + "  •  " + t.dateLabel + "  •  " + t.sizeLabel);
+            String meta = Take.formatDuration(t.durationMs)
+                    + "  •  " + t.dateLabel;
+            if (compactW) meta = meta + "  •  " + t.format;
+            h.meta.setText(meta);
         }
+        h.formatBadge.setVisibility(compactW ? View.GONE : View.VISIBLE);
         h.formatBadge.setText(t.format);
         h.play.setImageResource((playing && !paused) ? R.drawable.ic_pause : R.drawable.ic_play);
         h.play.setContentDescription(h.itemView.getContext().getString(

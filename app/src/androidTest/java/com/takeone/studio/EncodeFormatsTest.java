@@ -82,6 +82,9 @@ public class EncodeFormatsTest {
 
     @Test
     public void opus() throws Exception {
+        Context ctx = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        org.junit.Assume.assumeTrue("Opus muxer requires API 29+",
+                SaveFormat.OPUS.available(ctx));
         File src = makeFloatWav("opus_in.wav");
         File dst = out("." + SaveFormat.OPUS.extension());
         FormatConverter.toOpus(src, dst, 128000, null);

@@ -4,7 +4,7 @@
     android:layout_height="match_parent"
     android:background="@color/bg"
     android:orientation="vertical"
-    android:paddingBottom="114dp">
+    android:paddingBottom="@dimen/studio_root_pad_bottom">
 
     <!-- Unified Top Bar:
          Left = Back + Studio/Take | Center = Compact State + 32-bit Streaming | Right = Preset Button -->
@@ -20,8 +20,8 @@
 
         <ImageView
             android:id="@+id/backBtn"
-            android:layout_width="48dp"
-            android:layout_height="48dp"
+            android:layout_width="@dimen/studio_topbar_btn_size"
+            android:layout_height="@dimen/studio_topbar_btn_size"
             android:contentDescription="@string/cd_back"
             android:padding="10dp"
             android:src="@drawable/ic_arrow_left" />
@@ -48,7 +48,7 @@
                 android:ellipsize="end"
                 android:focusable="true"
                 android:maxLines="1"
-                android:maxWidth="92dp"
+                android:maxWidth="@dimen/studio_status_max_w"
                 android:text="@string/studio_ready"
                 android:textColor="@color/text_secondary"
                 android:textSize="11.5sp" />
@@ -56,6 +56,7 @@
 
         <!-- Compact Center Cluster between Studio title and Preset Selector -->
         <LinearLayout
+            android:id="@+id/studioCenterCluster"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_marginStart="6dp"
@@ -111,7 +112,7 @@
         <LinearLayout
             android:id="@+id/settingsRow"
             android:layout_width="wrap_content"
-            android:layout_height="40dp"
+            android:layout_height="@dimen/studio_settings_height"
             android:background="@drawable/bg_search"
             android:clickable="true"
             android:focusable="true"
@@ -168,13 +169,13 @@
         android:id="@+id/telePanel"
         android:layout_width="match_parent"
         android:layout_height="0dp"
-        android:layout_marginLeft="14dp"
+        android:layout_marginLeft="@dimen/studio_panel_margin_h"
         android:layout_marginTop="2dp"
-        android:layout_marginRight="14dp"
+        android:layout_marginRight="@dimen/studio_panel_margin_h"
         android:layout_weight="1"
         android:background="@drawable/bg_search"
         android:clipChildren="true"
-        android:minHeight="180dp">
+        android:minHeight="@dimen/studio_panel_min_h">
 
         <com.takeone.studio.TeleprompterView
             android:id="@+id/teleView"
@@ -307,12 +308,12 @@
         android:id="@+id/fxPanel"
         android:layout_width="match_parent"
         android:layout_height="0dp"
-        android:layout_marginLeft="14dp"
+        android:layout_marginLeft="@dimen/studio_panel_margin_h"
         android:layout_marginTop="2dp"
-        android:layout_marginRight="14dp"
+        android:layout_marginRight="@dimen/studio_panel_margin_h"
         android:layout_weight="1"
         android:background="@drawable/bg_search"
-        android:minHeight="180dp"
+        android:minHeight="@dimen/studio_panel_min_h"
         android:orientation="vertical"
         android:padding="10dp"
         android:visibility="gone">
@@ -336,41 +337,57 @@
             <TextView
                 android:id="@+id/fxPresetDropdown"
                 android:layout_width="0dp"
-                android:layout_height="28dp"
+                android:layout_height="32dp"
                 android:layout_marginStart="8dp"
                 android:layout_marginEnd="6dp"
                 android:layout_weight="1"
-                android:background="@drawable/bg_chip"
+                android:background="@drawable/bg_fx_tool_btn"
                 android:ellipsize="end"
                 android:gravity="center"
                 android:maxLines="1"
                 android:paddingLeft="10dp"
                 android:paddingRight="10dp"
-                android:text="Preset: Voice Polish ▾"
+                android:text="Voice Polish ▾"
                 android:textColor="@color/text_primary"
-                android:textSize="11sp" />
+                android:textSize="@dimen/fx_header_text_size" />
 
             <TextView
                 android:id="@+id/fxToolsBtn"
                 android:layout_width="wrap_content"
-                android:layout_height="28dp"
+                android:layout_height="32dp"
                 android:layout_marginEnd="6dp"
-                android:background="@drawable/bg_round_btn"
+                android:background="@drawable/bg_fx_tool_btn"
                 android:gravity="center"
-                android:paddingLeft="10dp"
-                android:paddingRight="10dp"
+                android:minWidth="@dimen/fx_header_btn_min_w"
+                android:paddingLeft="@dimen/fx_header_btn_pad_h"
+                android:paddingRight="@dimen/fx_header_btn_pad_h"
                 android:text="Tools"
                 android:textColor="@color/text_secondary"
                 android:textSize="11sp" />
 
             <TextView
+                android:id="@+id/fxApplyBtn"
+                android:layout_width="wrap_content"
+                android:layout_height="32dp"
+                android:layout_marginEnd="6dp"
+                android:background="@drawable/bg_fx_tool_btn"
+                android:gravity="center"
+                android:minWidth="@dimen/fx_header_btn_min_w"
+                android:paddingLeft="@dimen/fx_header_btn_pad_h"
+                android:paddingRight="@dimen/fx_header_btn_pad_h"
+                android:text="Apply"
+                android:textColor="@color/text_primary"
+                android:textSize="11sp" />
+
+            <TextView
                 android:id="@+id/fxCloseBtn"
                 android:layout_width="wrap_content"
-                android:layout_height="28dp"
-                android:background="@drawable/bg_round_btn"
+                android:layout_height="32dp"
+                android:background="@drawable/bg_fx_tool_btn"
                 android:gravity="center"
-                android:paddingLeft="10dp"
-                android:paddingRight="10dp"
+                android:minWidth="@dimen/fx_header_btn_min_w"
+                android:paddingLeft="@dimen/fx_header_btn_pad_h"
+                android:paddingRight="@dimen/fx_header_btn_pad_h"
                 android:text="Close"
                 android:textColor="@color/text_secondary"
                 android:textSize="11sp" />
@@ -392,6 +409,14 @@
                 android:orientation="vertical" />
         </ScrollView>
 
+        <!-- Pinned action row: Add Effect / Delete All stay reachable no matter
+             how many effects are in the scrollable rack. -->
+        <LinearLayout
+            android:id="@+id/fxFooter"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal" />
+
         <!-- Effects mode: the transport controls the rack, so the panel itself
              only carries the effect list. Play/pause auditions the
              effect-applied audio and Stop commits it to the selection. -->
@@ -401,7 +426,7 @@
             android:layout_height="wrap_content"
             android:paddingTop="4dp"
             android:paddingBottom="2dp"
-            android:text="Play previews the effect-applied audio · Stop applies it to the selection"
+            android:text="Play previews the effect-applied audio · Apply commits it to the selection"
             android:textColor="@color/text_secondary"
             android:textSize="10sp" />
     </LinearLayout>
@@ -411,16 +436,16 @@
         android:id="@+id/recStrip"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
+        android:layout_marginTop="@dimen/studio_recstrip_margin_top"
         android:gravity="center_vertical"
         android:orientation="horizontal"
-        android:paddingLeft="16dp"
-        android:paddingRight="14dp">
+        android:paddingLeft="@dimen/studio_recstrip_pad_start"
+        android:paddingRight="@dimen/studio_recstrip_pad_end">
 
         <com.takeone.studio.DbMeterView
             android:id="@+id/dbMeter"
             android:layout_width="8dp"
-            android:layout_height="168dp" />
+            android:layout_height="@dimen/studio_db_meter_h" />
 
         <LinearLayout
             android:layout_width="0dp"
@@ -439,7 +464,7 @@
                 <com.takeone.studio.WaveformView
                     android:id="@+id/waveform"
                     android:layout_width="0dp"
-                    android:layout_height="64dp"
+                    android:layout_height="@dimen/studio_waveform_h"
                     android:layout_weight="1" />
 
                 <LinearLayout
@@ -460,7 +485,7 @@
             <HorizontalScrollView
                 android:id="@+id/editorStrip"
                 android:layout_width="match_parent"
-                android:layout_height="32dp"
+                android:layout_height="@dimen/studio_editor_strip_h"
                 android:layout_marginTop="6dp"
                 android:scrollbars="none"
                 android:visibility="gone">
@@ -474,7 +499,7 @@
                     <TextView
                         android:id="@+id/btnPreviewPlay"
                         android:layout_width="wrap_content"
-                        android:layout_height="28dp"
+                        android:layout_height="@dimen/studio_editor_chip_h"
                         android:background="@drawable/bg_chip"
                         android:drawableStart="@drawable/ic_edit_replace"
                         android:drawablePadding="5dp"
@@ -588,18 +613,18 @@
                 android:id="@+id/timerText"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="6dp"
+                android:layout_marginTop="@dimen/studio_timer_margin_top"
                 android:fontFamily="sans-serif-light"
                 android:gravity="center"
                 android:text="00:00.00"
                 android:textColor="@color/text_primary"
-                android:textSize="38sp" />
+                android:textSize="@dimen/studio_timer_size" />
 
             <!-- Retired teleToggle kept gone with matching 40dp layout params for compatibility -->
             <LinearLayout
                 android:id="@+id/teleToggle"
                 android:layout_width="wrap_content"
-                android:layout_height="40dp"
+                android:layout_height="@dimen/studio_settings_height"
                 android:gravity="center_vertical"
                 android:orientation="horizontal"
                 android:visibility="gone">

@@ -1,5 +1,6 @@
 package com.takeone.studio;
 
+import android.app.Activity;
 import android.app.Dialog;
 import android.content.BroadcastReceiver;
 import android.content.Context;
@@ -37,8 +38,8 @@ import androidx.annotation.Nullable;
 import androidx.core.content.FileProvider;
 import androidx.documentfile.provider.DocumentFile;
 import androidx.fragment.app.Fragment;
-import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
+import androidx.recyclerview.widget.StaggeredGridLayoutManager;
 
 import com.google.android.material.snackbar.Snackbar;
 
@@ -260,22 +261,41 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         }
 
         adapter = new TakesAdapter(this);
-        list.setLayoutManager(new LinearLayoutManager(requireContext()));
-        // No item animations at all. The animator cannot survive a stable-id
-        // sign flip (converting card -> finished take): it keeps animating a
-        // holder that is never rebound, and change animations on top of
-        // notifyDataSetChanged() also flickered cards on ordinary updates.
+        list.setLayoutManager(createResponsiveLayoutManager());
         list.setItemAnimator(null);
         list.setAdapter(adapter);
+        list.addOnLayoutChangeListener((v2, l, t, r, b, ol, ot, or, ob) -> {
+            int newW = r - l;
+            int oldW = or - ol;
+            if (newW != oldW && newW > 0) {
+                list.post(() -> updateLibraryLayoutForWidth(newW));
+            }
+        });
+        v.addOnLayoutChangeListener((rootV, l, t, r, b, ol, ot, or, ob) -> {
+            int newW = r - l;
+            int oldW = or - ol;
+            if (newW != oldW && newW > 0) {
+                adaptHeaderForPaneWidth(newW);
+            }
+        });
+        Activity host = getActivity();
+        if (host instanceof MainActivity && ((MainActivity) host).isTwoPane()) {
+            list.setPadding(list.getPaddingLeft(), list.getPaddingTop(),
+                    list.getPaddingRight(), 0);
+        }
 
         v.findViewById(R.id.searchToggle).setOnClickListener(view -> toggleSearch());
         v.findViewById(R.id.sortBtn).setOnClickListener(this::showSortMenu);
-        v.findViewById(R.id.infoBtn).setOnClickListener(btn ->
-                OptionsSheet.showInfo(requireContext(),
-                        getString(R.string.privacy_title),
-                        getString(R.string.privacy_body),
-                        getString(R.string.privacy_policy_link_label),
-                        getString(R.string.privacy_policy_url)));
+        v.findViewById(R.id.infoBtn).setOnClickListener(btn -> {
+            AdMobManager ads = AdMobManager.get(requireContext());
+            OptionsSheet.showInfo(requireContext(),
+                    getString(R.string.privacy_title),
+                    getString(R.string.privacy_body),
+                    getString(R.string.privacy_policy_link_label),
+                    getString(R.string.privacy_policy_url),
+                    ads.isPrivacyOptionsRequired(),
+                    () -> ads.showPrivacyOptionsForm(requireActivity(), null));
+        });
         View importBtn = v.findViewById(R.id.importBtn);
         if (importBtn != null) {
             importBtn.setOnClickListener(view -> {
@@ -578,6 +598,108 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         if (imm != null && getView() != null) {
             imm.hideSoftInputFromWindow(getView().getWindowToken(), 0);
         }
+    }
+
+    private static final int CARD_MIN_WIDTH_DP = 290;
+
+    private RecyclerView.LayoutManager createResponsiveLayoutManager() {
+        float density = getResources().getDisplayMetrics().density;
+        int widthPx = getResources().getDisplayMetrics().widthPixels;
+        Activity host = getActivity();
+        if (host instanceof MainActivity && ((MainActivity) host).isTwoPane()) {
+            View libPane = host.findViewById(R.id.libraryPane);
+            if (libPane != null && libPane.getWidth() > 0) {
+                widthPx = libPane.getWidth();
+            } else {
+                widthPx = widthPx / 2;
+            }
+        }
+        int span = computeSpanCount(widthPx);
+        int cardW = Math.round((widthPx / (float) span) / density);
+        if (adapter != null) adapter.setGridMetrics(span, cardW);
+        StaggeredGridLayoutManager sgm = new StaggeredGridLayoutManager(
+                span, StaggeredGridLayoutManager.VERTICAL);
+        sgm.setGapStrategy(StaggeredGridLayoutManager.GAP_HANDLING_NONE);
+        return sgm;
+    }
+
+    private void updateLibraryLayoutForWidth(int widthPx) {
+        if (!isAdded() || list == null || adapter == null) return;
+        float density = getResources().getDisplayMetrics().density;
+        int span = computeSpanCount(widthPx);
+        RecyclerView.LayoutManager lm = list.getLayoutManager();
+        if (lm instanceof StaggeredGridLayoutManager
+                && span != ((StaggeredGridLayoutManager) lm).getSpanCount()) {
+            ((StaggeredGridLayoutManager) lm).setSpanCount(span);
+        }
+        int hPad = span > 1 ? Math.round(10 * density) : 0;
+        if (list.getPaddingLeft() != hPad || list.getPaddingRight() != hPad) {
+            list.setPadding(hPad, list.getPaddingTop(), hPad, list.getPaddingBottom());
+        }
+        int cardW = Math.round(((widthPx - hPad * 2) / (float) span) / density);
+        if (adapter.setGridMetrics(span, cardW)) {
+            adapter.notifyDataSetChanged();
+        }
+    }
+
+    private void adaptHeaderForPaneWidth(int widthPx) {
+        if (!isAdded() || normalHeader == null) return;
+        float density = getResources().getDisplayMetrics().density;
+        float widthDp = widthPx / density;
+        boolean tight = widthDp < 340f;
+        int pStart = Math.round((tight ? 12 : 20) * density);
+        int pEnd = Math.round((tight ? 8 : 12) * density);
+        if (normalHeader.getPaddingLeft() != pStart || normalHeader.getPaddingRight() != pEnd) {
+            normalHeader.setPadding(pStart, normalHeader.getPaddingTop(),
+                    pEnd, normalHeader.getPaddingBottom());
+        }
+        View root = getView();
+        if (root == null) return;
+        TextView libTitle = root.findViewById(R.id.libraryTitle);
+        if (libTitle != null) {
+            libTitle.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, tight ? 18f : 26f);
+        }
+        if (subtitle != null) {
+            subtitle.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, tight ? 11f : 13f);
+        }
+        int btnSize = tight
+                ? Math.round(36 * density)
+                : getResources().getDimensionPixelSize(R.dimen.lib_header_btn_size);
+        int btnPad = tight
+                ? Math.round(8 * density)
+                : getResources().getDimensionPixelSize(R.dimen.lib_header_btn_pad);
+        int btnGap = tight
+                ? Math.round(3 * density)
+                : getResources().getDimensionPixelSize(R.dimen.lib_header_btn_gap);
+        int[] btnIds = {R.id.importBtn, R.id.searchToggle, R.id.sortBtn, R.id.infoBtn};
+        for (int i = 0; i < btnIds.length; i++) {
+            View b = root.findViewById(btnIds[i]);
+            if (b == null) continue;
+            ViewGroup.LayoutParams lp = b.getLayoutParams();
+            if (lp instanceof ViewGroup.MarginLayoutParams) {
+                ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) lp;
+                boolean changed = mlp.width != btnSize || mlp.height != btnSize;
+                mlp.width = btnSize;
+                mlp.height = btnSize;
+                if (i == 0 && mlp.rightMargin != btnGap) {
+                    mlp.rightMargin = btnGap;
+                    changed = true;
+                } else if (i >= 2 && mlp.leftMargin != btnGap) {
+                    mlp.leftMargin = btnGap;
+                    changed = true;
+                }
+                if (changed) b.setLayoutParams(mlp);
+            }
+            if (b.getPaddingLeft() != btnPad) {
+                b.setPadding(btnPad, btnPad, btnPad, btnPad);
+            }
+        }
+    }
+
+    private int computeSpanCount(int widthPx) {
+        float density = getResources().getDisplayMetrics().density;
+        int minCardPx = Math.round(CARD_MIN_WIDTH_DP * density);
+        return Math.max(1, widthPx / minCardPx);
     }
 
     // ---- filtering / sorting ----
@@ -923,9 +1045,17 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
 
     // ---- selection ----
 
+    private void setSelectionFabVisibility(boolean active) {
+        Activity host = getActivity();
+        if (host instanceof MainActivity) {
+            ((MainActivity) host).setLibrarySelectionActive(active);
+        }
+    }
+
     private void enterSelection(Take take) {
         if (take.converting) return; // converting takes cannot be selected
         selectionMode = true;
+        setSelectionFabVisibility(true);
         selection.add(take.id);
         adapter.collapseAll();
         adapter.setSelection(selection, true);
@@ -934,6 +1064,7 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
 
     private void exitSelection() {
         selectionMode = false;
+        setSelectionFabVisibility(false);
         selection.clear();
         adapter.setSelection(selection, false);
         paintSelectionBar();
@@ -2246,15 +2377,9 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         return name;
     }
 
-    /** Where takes currently live on this device (shown in the export dialog). */
+    /** User-facing storage description for the export dialog. */
     private String currentTakesDirLabel() {
-        try {
-            File base = requireContext().getExternalFilesDir(null);
-            if (base == null) base = requireContext().getFilesDir();
-            return new File(base, "takes").getAbsolutePath();
-        } catch (Exception e) {
-            return "";
-        }
+        return getString(R.string.export_private_location);
     }
 
     private void copyStream(InputStream in, OutputStream out) throws Exception {

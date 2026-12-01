@@ -19,3 +19,28 @@ keystore.properties
 *.keystore
 ci-release.keystore
 release.keystore
+
+# Generated verification artifacts and local screenshot sweeps
+/android_xr_1920x1200/
+/foldable_*/
+/menu-screens/
+/phone_*/
+/sweep_*/
+/tablet_*/
+/ui-screenshots/
+/res/
+# Generated archives, dumps, and memsafe scratch
+/Ty.gz
+/Tyr.gz
+/project.tar.gz
+/g2.tsv
+/g3.tsv
+/g4.tsv
+/memsafe-results.log
+/memsafe.done
+/memsafe.status
+/run_one_memsafe.sh
+/command-code-session-*.html
+/project-dump.txt
+# Local agent/tooling config
+/.commandcode/

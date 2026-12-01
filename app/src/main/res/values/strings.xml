@@ -108,6 +108,11 @@
     <string name="cd_info">Privacy &amp; data</string>
     <string name="privacy_policy_link">Open the full privacy policy online</string>
     <string name="privacy_policy_link_label">View full policy online &#8599;</string>
+    <string name="privacy_options">Privacy &amp; ad choices</string>
+    <string name="pane_toggle">Toggle library pane</string>
+    <string name="pane_hide_library">Hide library ‹</string>
+    <string name="pane_show_library">Show library ›</string>
+    <string name="pane_resize">Resize library and studio panes</string>
     <string name="privacy_policy_url">https://drankit2029-sys.github.io/App/privacy-policy.html</string>
     <string name="privacy_title">Privacy &amp; Data</string>
     <string name="privacy_body">TakeOne keeps your audio on this device. Recordings, edits and exports are played and processed on-device only; TakeOne does not upload your audio to any server.
@@ -118,8 +123,6 @@ Crash diagnostics stay on this device. Sharing a crash report is always your cho
 
 TakeOne uses Google AdMob for free-tier ads. AdMob may use your advertising ID to serve and measure ads, and (in supported regions) may ask for consent before personalized advertising. You can reset or limit ad tracking in system settings.
 
-Optional TakeOne Pro purchases run entirely through Google Play Billing; TakeOne never sees your payment details. Restore from the paywall re-checks this Google account.
-
 Recorded files remain yours: deleting a take removes it from this device permanently. Android Auto Backup never includes your take files.</string>
     <string name="tele_import_in_editor">Imported into the editor. Save to keep it.</string>
     <string name="tele_import_replace_title">Replace saved script?</string>
@@ -127,7 +130,8 @@ Recorded files remain yours: deleting a take removes it from this device permane
     <string name="tele_import_replace_ok">Replace</string>
     <string name="couldnt_export">Couldn\'t export</string>
     <string name="need_storage">Storage permission is needed to save files</string>
-    <string name="export_current_location">Currently stored in: %1$s</string>
+    <string name="export_current_location">%1$s</string>
+    <string name="export_private_location">Stored privately in TakeOne</string>
     <string name="export_complete_title">Export complete</string>
     <string name="export_partial_title">Partially exported</string>
     <string name="export_partial_msg">Saved %1$d of %2$d files to %3$s</string>
@@ -141,7 +145,7 @@ Recorded files remain yours: deleting a take removes it from this device permane
     <string name="studio_tap_to_start">Tap the mic to start recording</string>
     <string name="studio_recording_hint">Tap pause to hold • stop to finish</string>
     <string name="studio_paused_hint">Paused — tap play to resume or stop to finish</string>
-    <string name="studio_streaming">32-bit float • streaming (unfinalised)</string>
+    <string name="studio_streaming">Draft • unsaved</string>
     <string name="studio_recovered">Recovered unfinished take — tap mic to continue</string>
     <string name="fmt_raw32">Raw 32-bit WAV</string>
     <string name="fmt_m4a">Standard M4A</string>
@@ -168,7 +172,7 @@ Recorded files remain yours: deleting a take removes it from this device permane
     <string name="mono_warn_msg">This device exposes only one microphone, so “%1$s” will record in mono instead of stereo. Nothing else changes.</string>
     <string name="mono_fallback_toast">Stereo unavailable — recording in mono</string>
     <string name="action_edit">Edit</string>
-    <string name="cd_edit">Edit take</string>
+    <string name="cd_edit">Open in Studio</string>
     <string name="edit_no_audio">Only takes with audio can be edited</string>
     <string name="edit_busy">Finish the current take before editing</string>
     <string name="importing_title">Preparing edit…</string>

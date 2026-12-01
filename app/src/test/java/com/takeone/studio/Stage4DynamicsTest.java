@@ -211,6 +211,30 @@ public class Stage4DynamicsTest {
     }
 
     @Test
+    public void amplifyNearFullScaleTakeStillGainsWithoutPeakTarget() throws Exception {
+        File dir = new File(System.getProperty("java.io.tmpdir"), "stage4ampfull");
+        dir.mkdirs();
+        int frames = 4800;
+        float[] buf = sine(frames, 1, 440, 0.9f);
+        File wav = writeWav(dir, "ampfull.wav", buf, 1);
+
+        AmplifyProcessor p = new AmplifyProcessor();
+        p.getParam("amp_gain").setFloat(12f);
+        p.getParam("amp_peak").setFloat(0f);
+        p.getParam("amp_clip").setBoolean(false);
+        p.prepare(SR, 1);
+        p.prepareOffline(wav, 0, frames, SR, 1);
+
+        double before = rmsDb(buf);
+        float[] copy = buf.clone();
+        p.processInPlace(copy, frames, 1);
+        double after = rmsDb(copy);
+        assertTrue("Amplify must still lift a near-full-scale take, got "
+                + (after - before), after - before > 2.5);
+        assertTrue("Amplify must not overflow: " + peak(copy), peak(copy) <= 1.0f);
+    }
+
+    @Test
     public void everyStage4EffectIsRegisteredAndHasItsPrimaryParam() {
         DspChain.EffectType[] types = {
                 DspChain.EffectType.AMPLIFY,

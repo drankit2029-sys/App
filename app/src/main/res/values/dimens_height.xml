@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Compact-height defaults (< 560dp tall, e.g. 480x720 @ 240dpi = 480dp tall) -->
+<resources>
+    <!-- Shared FAB bar -->
+    <dimen name="fab_wrap_size">68dp</dimen>
+    <dimen name="fab_core_size">52dp</dimen>
+    <dimen name="fab_icon_size">24dp</dimen>
+    <dimen name="fab_stop_size">52dp</dimen>
+    <dimen name="fab_stop_icon_size">22dp</dimen>
+    <dimen name="fab_bar_margin_bottom">8dp</dimen>
+
+    <!-- Studio vertical budget (leaves ~182dp for Teleprompter/FX while keeping editorStrip visible) -->
+    <dimen name="studio_root_pad_bottom">86dp</dimen>
+    <dimen name="studio_topbar_btn_size">40dp</dimen>
+    <dimen name="studio_topbar_pad_v">2dp</dimen>
+    <dimen name="studio_settings_height">36dp</dimen>
+    <dimen name="studio_panel_min_h">120dp</dimen>
+    <dimen name="studio_db_meter_h">112dp</dimen>
+    <dimen name="studio_waveform_h">44dp</dimen>
+    <dimen name="studio_editor_strip_h">30dp</dimen>
+    <dimen name="studio_editor_chip_h">26dp</dimen>
+    <dimen name="studio_timer_size">26sp</dimen>
+    <dimen name="studio_timer_margin_top">2dp</dimen>
+    <dimen name="studio_recstrip_margin_top">4dp</dimen>
+
+    <!-- Library vertical budget -->
+    <dimen name="lib_chip_height">36dp</dimen>
+    <dimen name="lib_chip_pad_top">6dp</dimen>
+    <dimen name="lib_list_pad_bottom">96dp</dimen>
+    <dimen name="lib_empty_pad_bottom">96dp</dimen>
+
+    <!-- Dialogs -->
+    <dimen name="dialog_pad">14dp</dimen>
+    <dimen name="dialog_title_size">16sp</dimen>
+    <dimen name="dialog_pill_pad_v">8dp</dimen>
+</resources>

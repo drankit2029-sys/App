@@ -73,25 +73,12 @@ public class TeleValue extends LinearLayout {
     private int valueScale = 1;
     private StepRule stepRule;
     private ValueFormatter valueFormatter;
-    private Runnable paywallInterceptor;
 
     public void setValueFormatter(ValueFormatter formatter) {
         this.valueFormatter = formatter;
         if (label != null) {
             label.setText(formatValueText(value));
         }
-    }
-
-    /**
-     * When non-null, marks this control as locked by the paywall on subsequent
-     * recordings: visually dimmed ({@code alpha = 0.35f}) while keeping its
-     * minus, plus, and value buttons clickable so any tap or scrub opens the
-     * paywall immediately.
-     */
-    public void setPaywallInterceptor(Runnable interceptor) {
-        this.paywallInterceptor = interceptor;
-        setAlpha(interceptor != null ? 0.35f : 1f);
-        updateStepperButtons();
     }
 
     /**
@@ -173,6 +160,7 @@ public class TeleValue extends LinearLayout {
     private float dragStartPos;
     private long lastTapAt = -DOUBLE_TAP_MS - 1;
     private boolean compact;
+    private boolean autoNarrow;
     private Dialog keyboardDialog;
 
     public TeleValue(Context context) {
@@ -231,10 +219,6 @@ public class TeleValue extends LinearLayout {
                 dp(ctx, 26)));
 
         minus.setOnClickListener(v -> {
-            if (paywallInterceptor != null) {
-                paywallInterceptor.run();
-                return;
-            }
             int s = effectiveStep(value, -1);
             int next = value - s;
             // If stepping down lands within one step of min, snap to min.
@@ -242,23 +226,14 @@ public class TeleValue extends LinearLayout {
             setValue(next, true);
         });
         plus.setOnClickListener(v -> {
-            if (paywallInterceptor != null) {
-                paywallInterceptor.run();
-                return;
-            }
             int s = effectiveStep(value, 1);
             setValue(value + s, true);
         });
 
-        // A single tap is intentionally inert when unlocked. Only a double-tap
-        // opens the exact-value keyboard; when paywall-locked, any tap opens
-        // the paywall.
+        // A single tap is intentionally inert; only a double-tap opens the
+        // exact-value keyboard.
         label.setOnClickListener(v -> {
             if (scrubbing || movedBeyondSlop) return;
-            if (paywallInterceptor != null) {
-                paywallInterceptor.run();
-                return;
-            }
             long now = android.os.SystemClock.uptimeMillis();
             if (now - lastTapAt < DOUBLE_TAP_MS) {
                 lastTapAt = 0;
@@ -272,11 +247,6 @@ public class TeleValue extends LinearLayout {
     @Override
     public void setEnabled(boolean enabled) {
         super.setEnabled(enabled);
-        if (paywallInterceptor != null) {
-            setAlpha(0.35f);
-            updateStepperButtons();
-            return;
-        }
         setAlpha(enabled ? 1f : 0.35f);
         updateStepperButtons();
         if (label != null) {
@@ -287,15 +257,6 @@ public class TeleValue extends LinearLayout {
 
     private void updateStepperButtons() {
         if (minus == null || plus == null) return;
-        if (paywallInterceptor != null) {
-            minus.setEnabled(true);
-            minus.setClickable(true);
-            minus.setAlpha(1f);
-            plus.setEnabled(true);
-            plus.setClickable(true);
-            plus.setAlpha(1f);
-            return;
-        }
         boolean enabled = isEnabled();
         boolean canDec = enabled && value > min;
         boolean canInc = enabled && value < max;
@@ -403,17 +364,18 @@ public class TeleValue extends LinearLayout {
             caption.setTextSize(compact ? 8f : 8.5f);
         }
         if (label != null) {
-            label.setTextSize(compact ? 11f : 12f);
+            label.setTextSize(autoNarrow ? 10.5f : (compact ? 11f : 12f));
         }
         if (!stacked && controlRow != null
                 && minus != null && plus != null) {
-            int size = dp(ctx, compact ? 22 : 26);
-            minus.setLayoutParams(new LayoutParams(size, size));
-            plus.setLayoutParams(new LayoutParams(size, size));
+            int btnW = dp(ctx, autoNarrow ? 20 : (compact ? 22 : 26));
+            int height = dp(ctx, compact ? 22 : 26);
+            minus.setLayoutParams(new LayoutParams(btnW, dp(ctx, compact ? 22 : 24)));
+            plus.setLayoutParams(new LayoutParams(btnW, dp(ctx, compact ? 22 : 24)));
             if (controlRow.getLayoutParams() instanceof LayoutParams) {
                 LayoutParams rp = (LayoutParams)
                         controlRow.getLayoutParams();
-                rp.height = size;
+                rp.height = height;
                 controlRow.setLayoutParams(rp);
             }
         }
@@ -732,7 +694,7 @@ public class TeleValue extends LinearLayout {
      */
     @Override
     public boolean dispatchTouchEvent(MotionEvent ev) {
-        if (!isEnabled() && paywallInterceptor == null) {
+        if (!isEnabled()) {
             return false;
         }
         switch (ev.getActionMasked()) {
@@ -794,9 +756,6 @@ public class TeleValue extends LinearLayout {
                         return true;
                     }
                 }
-                if (paywallInterceptor != null) {
-                    return true;
-                }
                 if (verticalScrubbing) {
                     // Drag upward increases the value, drag downward decreases it,
                     // matching the direction the finger moves away from the
@@ -827,10 +786,6 @@ public class TeleValue extends LinearLayout {
                     if (getParent() != null) {
                         getParent().requestDisallowInterceptTouchEvent(false);
                     }
-                    if (paywallInterceptor != null) {
-                        paywallInterceptor.run();
-                        return true;
-                    }
                     // A scrub reports through the scrub listener only. The
                     // discrete listener remains reserved for +/- and keyboard
                     // commits.
@@ -855,11 +810,6 @@ public class TeleValue extends LinearLayout {
             verticalScrubbing = false;
             if (getParent() != null) {
                 getParent().requestDisallowInterceptTouchEvent(false);
-            }
-            if (paywallInterceptor != null) {
-                paywallInterceptor.run();
-                movedBeyondSlop = true;
-                return true;
             }
             if (scrubListener != null) scrubListener.onScrubFinished(value);
             performClick();
@@ -906,6 +856,22 @@ public class TeleValue extends LinearLayout {
             v += effectiveStep(v, dir);
         }
         setLiveValue(v);
+    }
+
+    @Override
+    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        super.onSizeChanged(w, h, oldw, oldh);
+        Context ctx = getContext();
+        if (ctx == null || stacked || w <= 0) return;
+        boolean wantNarrow = w < dp(ctx, 88);
+        if (wantNarrow != autoNarrow) {
+            autoNarrow = wantNarrow;
+            post(() -> {
+                if (getContext() != null && !stacked) {
+                    setCompact(compact);
+                }
+            });
+        }
     }
 
     @Override

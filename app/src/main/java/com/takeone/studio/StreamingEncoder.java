@@ -573,7 +573,9 @@ public final class StreamingEncoder {
     private void pumpFlac() throws Exception {
         MediaFormat fmt = MediaFormat.createAudioFormat("audio/flac",
                 sampleRate, channels);
-        fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 262144);
+        if (android.os.Build.VERSION.SDK_INT >= 28) {
+            fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 262144);
+        }
         MediaCodec enc = MediaCodec.createEncoderByType("audio/flac");
         try {
             enc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
@@ -700,6 +702,14 @@ public final class StreamingEncoder {
                     r.close();
                 } catch (Exception ignored) {}
             }
+            if (!wroteInfo && pending.size() > 0) {
+                FormatConverter.FlacHeader.write(out,
+                        FormatConverter.FlacHeader.synthesize(
+                                sampleRate, channels, 16, done));
+                pending.writeTo(out);
+                pending.reset();
+                wroteInfo = true;
+            }
             out.flush();
             // STREAMINFO total_samples stays 0 on a streaming encode; patch it
             // now that every frame has been fed.
@@ -753,7 +763,10 @@ public final class StreamingEncoder {
                                            ByteArrayOutputStream pending,
                                            boolean wroteInfo) throws Exception {
         ByteBuffer ob = enc.getOutputBuffer(oidx);
-        if ((bi.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
+        if (!wroteInfo && FormatConverter.FlacHeader.tryWriteFromOutputBuffer(
+                ob, bi.offset, bi.size, bi.flags, out, pending)) {
+            wroteInfo = true;
+        } else if ((bi.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
                 && bi.size > 0) {
             byte[] frame = new byte[bi.size];
             ob.position(bi.offset);

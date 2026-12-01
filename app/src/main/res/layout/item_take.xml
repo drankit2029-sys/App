@@ -3,14 +3,14 @@
     android:id="@+id/cardRoot"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
-    android:layout_marginLeft="16dp"
+    android:layout_marginLeft="@dimen/card_margin_h"
     android:layout_marginTop="6dp"
-    android:layout_marginRight="16dp"
+    android:layout_marginRight="@dimen/card_margin_h"
     android:layout_marginBottom="6dp"
     android:background="@drawable/bg_card"
     android:foreground="@drawable/ripple_card"
     android:orientation="vertical"
-    android:padding="12dp">
+    android:padding="@dimen/card_pad">
 
     <!-- Main row -->
     <LinearLayout
@@ -29,8 +29,8 @@
 
         <FrameLayout
             android:id="@+id/playBtn"
-            android:layout_width="46dp"
-            android:layout_height="46dp"
+            android:layout_width="@dimen/card_play_size"
+            android:layout_height="@dimen/card_play_size"
             android:background="@drawable/bg_round_btn"
             android:clickable="true"
             android:focusable="true">
@@ -58,7 +58,7 @@
                 android:fontFamily="sans-serif-medium"
                 android:maxLines="1"
                 android:textColor="@color/text_primary"
-                android:textSize="15sp" />
+                android:textSize="@dimen/card_title_size" />
 
             <TextView
                 android:id="@+id/takeMeta"
@@ -68,7 +68,7 @@
                 android:ellipsize="end"
                 android:maxLines="1"
                 android:textColor="@color/text_secondary"
-                android:textSize="12sp" />
+                android:textSize="@dimen/card_meta_size" />
         </LinearLayout>
 
         <TextView
@@ -85,24 +85,25 @@
 
         <ImageView
             android:id="@+id/favIcon"
-            android:layout_width="48dp"
-            android:layout_height="48dp"
+            android:layout_width="@dimen/card_action_size"
+            android:layout_height="@dimen/card_action_size"
             android:background="?attr/selectableItemBackgroundBorderless"
             android:clickable="true"
             android:focusable="true"
-            android:padding="9dp"
+            android:padding="@dimen/card_action_pad"
             android:src="@drawable/ic_heart" />
 
         <ImageView
             android:id="@+id/chevron"
-            android:layout_width="48dp"
-            android:layout_height="48dp"
+            android:contentDescription="@string/cd_edit"
+            android:layout_width="@dimen/card_action_size"
+            android:layout_height="@dimen/card_action_size"
             android:alpha="0.5"
             android:background="?attr/selectableItemBackgroundBorderless"
             android:clickable="true"
             android:focusable="true"
-            android:padding="6dp"
-            android:src="@drawable/ic_chevron" />
+            android:padding="@dimen/card_action_pad"
+            android:src="@drawable/ic_wave" />
     </LinearLayout>
 
     <!-- Background-conversion progress bar: visible on converting cards even when collapsed -->
@@ -182,7 +183,7 @@
                 android:gravity="center"
                 android:text="00:00"
                 android:textColor="@color/text_secondary"
-                android:textSize="12sp" />
+                android:textSize="@dimen/card_meta_size" />
         </LinearLayout>
 
         <LinearLayout
@@ -202,7 +203,7 @@
                 android:focusable="true"
                 android:gravity="center"
                 android:orientation="horizontal"
-                android:padding="10dp">
+                android:padding="@dimen/card_exp_btn_pad">
 
                 <ImageView
                     android:layout_width="17dp"
@@ -217,7 +218,9 @@
                     android:fontFamily="sans-serif-medium"
                     android:text="Rename"
                     android:textColor="@color/text_primary"
-                    android:textSize="13sp" />
+                    android:textSize="@dimen/card_exp_btn_text"
+                    android:maxLines="1"
+                    android:ellipsize="end" />
             </LinearLayout>
 
             <LinearLayout
@@ -233,7 +236,7 @@
                 android:focusable="true"
                 android:gravity="center"
                 android:orientation="horizontal"
-                android:padding="10dp">
+                android:padding="@dimen/card_exp_btn_pad">
 
                 <ImageView
                     android:layout_width="17dp"
@@ -248,7 +251,9 @@
                     android:fontFamily="sans-serif-medium"
                     android:text="Export"
                     android:textColor="@color/text_primary"
-                    android:textSize="13sp" />
+                    android:textSize="@dimen/card_exp_btn_text"
+                    android:maxLines="1"
+                    android:ellipsize="end" />
             </LinearLayout>
 
             <LinearLayout
@@ -262,7 +267,7 @@
                 android:focusable="true"
                 android:gravity="center"
                 android:orientation="horizontal"
-                android:padding="10dp">
+                android:padding="@dimen/card_exp_btn_pad">
 
                 <ImageView
                     android:layout_width="17dp"
@@ -276,7 +281,9 @@
                     android:fontFamily="sans-serif-medium"
                     android:text="Delete"
                     android:textColor="@color/record"
-                    android:textSize="13sp" />
+                    android:textSize="@dimen/card_exp_btn_text"
+                    android:maxLines="1"
+                    android:ellipsize="end" />
             </LinearLayout>
         </LinearLayout>
     </LinearLayout>

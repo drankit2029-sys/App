@@ -80,9 +80,14 @@ public class StudioFragment extends Fragment {
     private TextView fxPresetDropdown;
     private View fxToolsBtn;
     private View fxCloseBtn;
+    private View fxApplyBtn;
+    private boolean compactScreen;
+    private boolean narrowFxPreset;
     private android.widget.LinearLayout fxListContainer;
+    private android.widget.LinearLayout fxFooter;
     private TextView fxHint;
     private boolean fxPanelOpen = false;
+    private int lastFxColumns = 1;
     private boolean fxEverOpened = false;
     private boolean teleWasVisibleBeforeFx = true;
     /**
@@ -358,7 +363,95 @@ public class StudioFragment extends Fragment {
     @Override
     public View onCreateView(@NonNull LayoutInflater inflater, @Nullable ViewGroup container,
                              @Nullable Bundle savedInstanceState) {
-        return inflater.inflate(R.layout.fragment_studio, container, false);
+        View view = inflater.inflate(R.layout.fragment_studio, container, false);
+        compactForSmallScreens(view);
+        orderEditorChips(view);
+        return view;
+    }
+
+    private static void orderEditorChips(View root) {
+        View strip = root.findViewById(R.id.editorStrip);
+        if (!(strip instanceof ViewGroup)) return;
+        ViewGroup row = ((ViewGroup) strip).getChildAt(0) instanceof ViewGroup
+                ? (ViewGroup) ((ViewGroup) strip).getChildAt(0) : null;
+        if (row == null) return;
+        View fx = root.findViewById(R.id.btnDspFx);
+        if (fx != null) {
+            row.removeView(fx);
+            row.addView(fx, 0);
+        }
+        TextView replace = root.findViewById(R.id.btnReplaceSeg);
+        if (replace != null) replace.setText("Replace Sel");
+        for (int id : new int[]{R.id.btnEditUndo, R.id.btnEditRedo}) {
+            TextView chip = root.findViewById(id);
+            if (chip == null) continue;
+            chip.setText("");
+            chip.setPadding(Math.round(8 * root.getResources()
+                    .getDisplayMetrics().density), 0,
+                    Math.round(8 * root.getResources()
+                            .getDisplayMetrics().density), 0);
+        }
+    }
+
+    private void compactForSmallScreens(View root) {
+        int heightDp = getResources().getConfiguration().screenHeightDp;
+        int widthDp = getResources().getConfiguration().screenWidthDp;
+        compactScreen = heightDp < 520;
+        View chrome = root.findViewById(R.id.teleChrome);
+        if (chrome != null) chrome.setBackgroundColor(0xFF14161B);
+        float d = getResources().getDisplayMetrics().density;
+        // XML resource qualifiers (values-h560dp / values-w360dp) size the
+        // compact studio; do not force fixed heights here — that clipped the
+        // editorStrip off the bottom of 480x720 screens.
+        if (heightDp < 560) {
+            View teleControls = root.findViewById(R.id.teleControls);
+            if (teleControls != null) {
+                teleControls.setVisibility(View.GONE);
+                if (teleTitle != null) {
+                    teleTitle.setOnClickListener(v -> teleControls.setVisibility(
+                            teleControls.getVisibility() == View.VISIBLE
+                                    ? View.GONE : View.VISIBLE));
+                } else if (chrome != null) {
+                    chrome.setOnClickListener(v -> {
+                        if (teleControls.getVisibility() == View.VISIBLE) {
+                            teleControls.setVisibility(View.GONE);
+                        } else {
+                            teleControls.setVisibility(View.VISIBLE);
+                        }
+                    });
+                }
+            }
+        }
+        if (widthDp < 360) {
+            View cluster = root.findViewById(R.id.studioCenterCluster);
+            if (cluster != null) cluster.setVisibility(View.GONE);
+        }
+        if (!compactScreen) return;
+        View fxTitle = root.findViewById(R.id.fxTitle);
+        if (fxTitle != null) fxTitle.setVisibility(View.GONE);
+        View timer = root.findViewById(R.id.timerText);
+        if (timer != null) {
+            ViewGroup parent = (ViewGroup) timer.getParent();
+            if (parent != null) {
+                int idx = parent.indexOfChild(timer);
+                if (idx > 0) {
+                    parent.removeView(timer);
+                    parent.addView(timer, idx - 1);
+                }
+            }
+            if (timer.getLayoutParams()
+                    instanceof ViewGroup.MarginLayoutParams) {
+                ((ViewGroup.MarginLayoutParams) timer.getLayoutParams())
+                        .topMargin = Math.round(2 * d);
+            }
+        }
+    }
+
+    private static void setHeight(View view, int height) {
+        if (view == null || view.getLayoutParams() == null) return;
+        ViewGroup.LayoutParams lp = view.getLayoutParams();
+        lp.height = height;
+        view.setLayoutParams(lp);
     }
 
     @Override
@@ -443,8 +536,30 @@ public class StudioFragment extends Fragment {
         fxPresetDropdown = v.findViewById(R.id.fxPresetDropdown);
         fxToolsBtn = v.findViewById(R.id.fxToolsBtn);
         fxCloseBtn = v.findViewById(R.id.fxCloseBtn);
+        fxApplyBtn = v.findViewById(R.id.fxApplyBtn);
         fxListContainer = v.findViewById(R.id.fxListContainer);
+        fxFooter = v.findViewById(R.id.fxFooter);
         fxHint = v.findViewById(R.id.fxHint);
+
+        v.addOnLayoutChangeListener((rootV, l, t, r, b, ol, ot, or, ob) -> {
+            int newW = r - l;
+            int oldW = or - ol;
+            if (newW > 0 && newW != oldW) {
+                adaptStudioForPaneWidth(rootV, newW);
+            }
+        });
+        if (fxListContainer != null) {
+            fxListContainer.addOnLayoutChangeListener((cV, l, t, r, b, ol, ot, or, ob) -> {
+                int newW = r - l;
+                int oldW = or - ol;
+                if (newW > 0 && newW != oldW && fxPanelOpen) {
+                    int cols = computeFxColumns(newW);
+                    if (cols != lastFxColumns) {
+                        fxListContainer.post(this::rebuildFxRackList);
+                    }
+                }
+            });
+        }
 
         dspConfig = DspChain.Config.load(requireContext());
         dspBakedToRaw = false;
@@ -601,6 +716,10 @@ public class StudioFragment extends Fragment {
         if (fxCloseBtn != null) {
             PressAnim.applySoft(fxCloseBtn, 0.95f);
             fxCloseBtn.setOnClickListener(view -> setFxPanelVisible(false));
+        }
+        if (fxApplyBtn != null) {
+            PressAnim.applySoft(fxApplyBtn, 0.95f);
+            fxApplyBtn.setOnClickListener(view -> applyEffectsToSelection());
         }
         if (fxPresetDropdown != null) {
             PressAnim.applySoft(fxPresetDropdown, 0.95f);
@@ -1745,10 +1864,11 @@ public class StudioFragment extends Fragment {
         waveform.toggleSelectionAtPlayhead();
         paintEditorStrip();
         paintFxPanelControls();
-        Toast.makeText(requireContext(),
-                "Select enabled — drag the red [ ] handles, then tap "
-                        + actionName + " again",
-                Toast.LENGTH_SHORT).show();
+        if (hintText != null) {
+            hintText.setVisibility(View.VISIBLE);
+            hintText.setText("Select enabled — drag the red [ ] handles, then tap "
+                    + actionName + " again");
+        }
         return false;
     }
 
@@ -1879,9 +1999,12 @@ public class StudioFragment extends Fragment {
             paint();
             activity().syncFabWithEngine();
         }
-        // Effects mode: Stop commits the rack directly, no confirmation modal.
+        // Effects mode: the transport Stop only stops audition playback.
+        // Applying is an explicit action in the FX header.
         if (fxPanelOpen) {
-            applyEffectsToSelection();
+            if (studioPreviewPlayer != null || fxPreviewPreparing) {
+                toggleStudioPreview(false);
+            }
             return;
         }
         // Select & Replace sub-editor: Discard on the left, Apply on the right.
@@ -3379,18 +3502,7 @@ public class StudioFragment extends Fragment {
             stopStudioPreview();
         }
 
-        TrialAndBillingManager billing =
-                TrialAndBillingManager.get(requireContext());
-        boolean proUnlocked = billing.hasProAccess();
-
-        if (zoomValue != null) {
-            zoomValue.setPaywallInterceptor(proUnlocked ? null : () -> {
-                if (isAdded()) {
-                    TrialAndBillingManager.requireProOrShowPaywall(
-                            requireActivity(), "Waveform Zoom", null);
-                }
-            });
-        }
+        boolean proUnlocked = true;
 
         boolean hasSel = proUnlocked && canEdit && !replaceModeArmed
                 && waveform != null && waveform.hasSelection();
@@ -3520,7 +3632,7 @@ public class StudioFragment extends Fragment {
         if (hintText != null && canEdit) {
             if (fxPanelOpen) {
                 hintText.setText("FX mode • Play auditions the effect-applied "
-                        + "audio • Stop applies it");
+                        + "audio • Apply commits it");
             } else if (inSelectAndReplaceEditor) {
                 hintText.setText("Select & Replace Take • Tap Stop to splice into main take");
             } else if (studioPreviewPlayer != null) {
@@ -3876,6 +3988,10 @@ public class StudioFragment extends Fragment {
             }
             setTelePaused(true);
             telePanel.setVisibility(View.GONE);
+            if (compactScreen) {
+                View strip = requireView().findViewById(R.id.recStrip);
+                if (strip != null) strip.setVisibility(View.GONE);
+            }
             fxPanel.setVisibility(View.VISIBLE);
             rebuildFxRackList();
             paintFxPanelControls();
@@ -3888,6 +4004,10 @@ public class StudioFragment extends Fragment {
             discardRenderedFxPreview();
             cancelActiveFxPreview();
             fxPanel.setVisibility(View.GONE);
+            if (compactScreen) {
+                View strip = requireView().findViewById(R.id.recStrip);
+                if (strip != null) strip.setVisibility(View.VISIBLE);
+            }
             telePanel.setVisibility(teleWasVisibleBeforeFx
                     ? View.VISIBLE : View.GONE);
             setTeleActive(teleWasVisibleBeforeFx);
@@ -4140,16 +4260,7 @@ public class StudioFragment extends Fragment {
                     : "Effects Rack");
             fxTitle.setTextColor(active > 0 ? 0xFFFF3B30 : 0xFF8A93A0);
         }
-        if (fxPresetDropdown != null) {
-            String presetTitle = "Custom";
-            for (DspChain.Preset p : DspChain.Preset.values()) {
-                if (p.id.equals(dspConfig.activePresetId)) {
-                    presetTitle = p.title;
-                    break;
-                }
-            }
-            fxPresetDropdown.setText("Preset: " + presetTitle + " ▾");
-        }
+        updateFxPresetLabel();
         // The panel no longer carries its own Preview/Apply buttons: in
         // effects mode the transport does both (Play auditions the
         // effect-applied audio, Stop commits it to the selection). The hint
@@ -4170,16 +4281,16 @@ public class StudioFragment extends Fragment {
                 fxHint.setText("Rendering duration preview…");
             } else if (previewingFx) {
                 fxHint.setText(previewPlaysRenderedFx
-                        ? "Playing the rendered preview · Stop applies to "
+                        ? "Playing the rendered preview · Apply commits to "
                         + target
-                        : "Playing the effect-applied audio · Stop applies to "
+                        : "Playing the effect-applied audio · Apply commits to "
                         + target);
             } else if (anyEnabled) {
                 String tail = rackHasOfflineEffects()
-                        ? "\nPlay previews the new length · Stop applies"
+                        ? "\nPlay previews the new length · Apply commits"
                         : "";
                 fxHint.setText("Play auditions the effect-applied audio · "
-                        + "Stop applies to " + target + tail);
+                        + "Apply commits to " + target + tail);
             } else {
                 fxHint.setText("Add an effect below — the waveform and "
                         + "playback update live");
@@ -5146,13 +5257,135 @@ public class StudioFragment extends Fragment {
      * settings without any progress bar, and a delete button) followed by the
      * "+ Add Effect" button at the bottom of the list.
      */
+    private int computeFxColumns(int containerWidthPx) {
+        if (containerWidthPx <= 0) return 1;
+        float density = getResources().getDisplayMetrics().density;
+        int minCardPx = Math.round(280 * density);
+        return Math.max(1, containerWidthPx / minCardPx);
+    }
+
+    private void updateFxPresetLabel() {
+        if (fxPresetDropdown == null) return;
+        String presetTitle = "Custom";
+        if (dspConfig != null) {
+            for (DspChain.Preset p : DspChain.Preset.values()) {
+                if (p.id.equals(dspConfig.activePresetId)) {
+                    presetTitle = p.title;
+                    break;
+                }
+            }
+        }
+        fxPresetDropdown.setText(narrowFxPreset
+                ? presetTitle + " ▾"
+                : "Preset: " + presetTitle + " ▾");
+    }
+
+    private void adaptStudioForPaneWidth(View root, int widthPx) {
+        if (!isAdded() || root == null) return;
+        float density = getResources().getDisplayMetrics().density;
+        float widthDp = widthPx / density;
+        boolean narrowTop = widthDp < 360f;
+        boolean narrowFxHeader = widthDp < 480f;
+        narrowFxPreset = widthDp < 440f;
+        View cluster = root.findViewById(R.id.studioCenterCluster);
+        if (cluster != null) {
+            cluster.setVisibility(narrowTop ? View.GONE : View.VISIBLE);
+        }
+        if (fxTitle != null) {
+            fxTitle.setVisibility((compactScreen || narrowFxHeader) ? View.GONE : View.VISIBLE);
+        }
+        if (fxPresetDropdown != null) {
+            int pPadH = Math.round((narrowFxPreset ? 6 : 10) * density);
+            fxPresetDropdown.setPadding(pPadH, fxPresetDropdown.getPaddingTop(),
+                    pPadH, fxPresetDropdown.getPaddingBottom());
+            if (fxPresetDropdown.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+                ViewGroup.MarginLayoutParams lp =
+                        (ViewGroup.MarginLayoutParams) fxPresetDropdown.getLayoutParams();
+                int wantStart = (compactScreen || narrowFxHeader) ? 0 : Math.round(8 * density);
+                int wantEnd = Math.round((narrowFxPreset ? 4 : 6) * density);
+                if (lp.getMarginStart() != wantStart || lp.getMarginEnd() != wantEnd) {
+                    lp.setMarginStart(wantStart);
+                    lp.setMarginEnd(wantEnd);
+                    fxPresetDropdown.setLayoutParams(lp);
+                }
+            }
+            updateFxPresetLabel();
+        }
+        int btnMinW = Math.round((narrowFxPreset ? 42 : (narrowFxHeader ? 46 : 64)) * density);
+        int btnPadH = Math.round((narrowFxPreset ? 6 : (narrowFxHeader ? 7 : 10)) * density);
+        int btnMarginEnd = Math.round((narrowFxPreset ? 4 : 6) * density);
+        for (View b : new View[]{fxToolsBtn, fxApplyBtn, fxCloseBtn}) {
+            if (b instanceof TextView) {
+                TextView tv = (TextView) b;
+                tv.setMinWidth(btnMinW);
+                tv.setPadding(btnPadH, tv.getPaddingTop(), btnPadH, tv.getPaddingBottom());
+                if (b != fxCloseBtn && b.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+                    ViewGroup.MarginLayoutParams lp =
+                            (ViewGroup.MarginLayoutParams) b.getLayoutParams();
+                    if (lp.getMarginEnd() != btnMarginEnd) {
+                        lp.setMarginEnd(btnMarginEnd);
+                        b.setLayoutParams(lp);
+                    }
+                }
+            }
+        }
+    }
+
     private void rebuildFxRackList() {
         if (fxListContainer == null || !isAdded()) return;
         Context ctx = requireContext();
         fxListContainer.removeAllViews();
+        if (fxFooter != null) fxFooter.removeAllViews();
         float density = getResources().getDisplayMetrics().density;
         int pad = Math.round(8 * density);
         int gap = Math.round(5 * density);
+
+        int containerWidth = fxListContainer.getWidth();
+        if (containerWidth <= 0 && fxPanel != null && fxPanel.getWidth() > 0) {
+            containerWidth = fxPanel.getWidth() - Math.round(20 * density);
+        }
+        if (containerWidth <= 0) {
+            android.app.Activity host = getActivity();
+            if (host instanceof MainActivity && ((MainActivity) host).isTwoPane()) {
+                View stuPane = host.findViewById(R.id.studioContainer);
+                if (stuPane != null && stuPane.getWidth() > 0) {
+                    containerWidth = stuPane.getWidth() - Math.round(48 * density);
+                } else {
+                    containerWidth = (getResources().getDisplayMetrics().widthPixels / 2)
+                            - Math.round(48 * density);
+                }
+            } else if (getView() != null && getView().getWidth() > 0) {
+                containerWidth = getView().getWidth() - Math.round(48 * density);
+            } else {
+                containerWidth = getResources().getDisplayMetrics().widthPixels
+                        - Math.round(48 * density);
+            }
+        }
+        int fxColumns = computeFxColumns(containerWidth);
+        lastFxColumns = fxColumns;
+        android.widget.LinearLayout[] columns = null;
+        int[] colHeights = null;
+        if (fxColumns > 1) {
+            android.widget.LinearLayout columnsHost = new android.widget.LinearLayout(ctx);
+            columnsHost.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+            columnsHost.setBaselineAligned(false);
+            columns = new android.widget.LinearLayout[fxColumns];
+            colHeights = new int[fxColumns];
+            int colGap = Math.round(8 * density);
+            for (int c = 0; c < fxColumns; c++) {
+                android.widget.LinearLayout col = new android.widget.LinearLayout(ctx);
+                col.setOrientation(android.widget.LinearLayout.VERTICAL);
+                android.widget.LinearLayout.LayoutParams colLp =
+                        new android.widget.LinearLayout.LayoutParams(
+                                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                if (c > 0) colLp.leftMargin = colGap;
+                columnsHost.addView(col, colLp);
+                columns[c] = col;
+            }
+            fxListContainer.addView(columnsHost, new android.widget.LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
 
         for (int i = 0; i < dspConfig.slots.size(); i++) {
             final DspChain.EffectSlot slot = dspConfig.slots.get(i);
@@ -5167,7 +5400,7 @@ public class StudioFragment extends Fragment {
                     new android.widget.LinearLayout.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT,
                             ViewGroup.LayoutParams.WRAP_CONTENT);
-            if (i > 0) pillLp.topMargin = gap;
+            if (fxColumns == 1 && i > 0) pillLp.topMargin = gap;
 
             // Header Row: [Checkmark Toggle] | [Title + Value Summary (Tap to Expand)] | [Delete]
             android.widget.LinearLayout header = new android.widget.LinearLayout(ctx);
@@ -5206,6 +5439,8 @@ public class StudioFragment extends Fragment {
             TextView titleTv = new TextView(ctx);
             titleTv.setText(slot.type.title);
             titleTv.setTextSize(13f);
+            titleTv.setMaxLines(1);
+            titleTv.setEllipsize(android.text.TextUtils.TruncateAt.END);
             titleTv.setTextColor(slot.enabled ? 0xFFF2F4F7 : 0xFF9AA3AF);
             titleTv.setTypeface(android.graphics.Typeface.create(
                     "sans-serif-medium", android.graphics.Typeface.NORMAL));
@@ -5213,6 +5448,8 @@ public class StudioFragment extends Fragment {
             TextView subTv = new TextView(ctx);
             subTv.setText(formatSlotSubtitle(slot, dspConfig));
             subTv.setTextSize(10.5f);
+            subTv.setMaxLines(1);
+            subTv.setEllipsize(android.text.TextUtils.TruncateAt.END);
             subTv.setTextColor(slot.enabled ? accent : withAlpha(accent, 0x66));
             titleCol.addView(titleTv);
             titleCol.addView(subTv);
@@ -5817,7 +6054,29 @@ public class StudioFragment extends Fragment {
                 addFxExtraGrid(body, secondaryViews, density);
             }
 
-            fxListContainer.addView(pill, pillLp);
+            if (columns != null) {
+                int bestCol = 0;
+                for (int c = 1; c < fxColumns; c++) {
+                    if (colHeights[c] < colHeights[bestCol]) {
+                        bestCol = c;
+                    }
+                }
+                if (columns[bestCol].getChildCount() > 0) {
+                    pillLp.topMargin = gap;
+                }
+                columns[bestCol].addView(pill, pillLp);
+                int est = 1;
+                if (slot.expanded) {
+                    boolean hasGraph = hasEqView
+                            || slot.type == DspChain.EffectType.COMPRESSOR
+                            || slot.type == DspChain.EffectType.DYNAMIC_COMPRESSOR
+                            || slot.type == DspChain.EffectType.MULTIBAND_COMPRESSOR;
+                    est = hasGraph ? 6 : 2 + ((secondaryViews.size() + 1) / 2);
+                }
+                colHeights[bestCol] += est;
+            } else {
+                fxListContainer.addView(pill, pillLp);
+            }
         }
 
         // Bottom action row: split horizontally into "+ Add Effect" and "Delete All"
@@ -5831,10 +6090,12 @@ public class StudioFragment extends Fragment {
                         ViewGroup.LayoutParams.WRAP_CONTENT);
         actionRowLp.topMargin = Math.round(8 * density);
 
-        int addPad = Math.round(10 * density);
+        int addPad = Math.round(9 * density);
         TextView addBtn = new TextView(ctx);
         addBtn.setText("+ Add Effect");
         addBtn.setTextSize(12.5f);
+        addBtn.setSingleLine(true);
+        addBtn.setEllipsize(android.text.TextUtils.TruncateAt.END);
         addBtn.setTypeface(android.graphics.Typeface.create(
                 "sans-serif-medium", android.graphics.Typeface.NORMAL));
         addBtn.setGravity(android.view.Gravity.CENTER);
@@ -5843,7 +6104,7 @@ public class StudioFragment extends Fragment {
         addBtn.setPadding(addPad, addPad, addPad, addPad);
         android.widget.LinearLayout.LayoutParams addLp =
                 new android.widget.LinearLayout.LayoutParams(
-                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f);
         addLp.rightMargin = Math.round(4 * density);
         PressAnim.applySoft(addBtn, 0.96f);
         addBtn.setOnClickListener(v -> showAddEffectSearchDialog());
@@ -5852,19 +6113,21 @@ public class StudioFragment extends Fragment {
         TextView deleteAllBtn = new TextView(ctx);
         deleteAllBtn.setText("Delete All");
         deleteAllBtn.setTextSize(12.5f);
+        deleteAllBtn.setSingleLine(true);
+        deleteAllBtn.setEllipsize(android.text.TextUtils.TruncateAt.END);
         deleteAllBtn.setTypeface(android.graphics.Typeface.create(
                 "sans-serif-medium", android.graphics.Typeface.NORMAL));
         deleteAllBtn.setGravity(android.view.Gravity.CENTER);
         boolean hasAnySlots = !dspConfig.slots.isEmpty();
         deleteAllBtn.setTextColor(hasAnySlots ? 0xFFFF453A : 0xFF5D6672);
-        deleteAllBtn.setBackgroundResource(R.drawable.bg_btn_danger);
+        deleteAllBtn.setBackgroundColor(0x00000000);
         deleteAllBtn.setPadding(addPad, addPad, addPad, addPad);
         deleteAllBtn.setEnabled(hasAnySlots);
         deleteAllBtn.setClickable(hasAnySlots);
         deleteAllBtn.setAlpha(hasAnySlots ? 1f : 0.4f);
         android.widget.LinearLayout.LayoutParams delAllLp =
                 new android.widget.LinearLayout.LayoutParams(
-                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.85f);
         delAllLp.leftMargin = Math.round(4 * density);
         PressAnim.applySoft(deleteAllBtn, 0.96f);
         deleteAllBtn.setOnClickListener(v -> {
@@ -5893,7 +6156,8 @@ public class StudioFragment extends Fragment {
                     });
         });
         bottomActionRow.addView(deleteAllBtn, delAllLp);
-        fxListContainer.addView(bottomActionRow, actionRowLp);
+        if (fxFooter != null) fxFooter.addView(bottomActionRow, actionRowLp);
+        else fxListContainer.addView(bottomActionRow, actionRowLp);
     }
 
     /**
@@ -6026,7 +6290,7 @@ public class StudioFragment extends Fragment {
                     PlotSpectrumDialog.Result result =
                             PlotSpectrumDialog.analyze(buf, frames, channels,
                                     sampleRate, fft);
-                    title = "Plot Spectrum";
+                    title = "Peak Frequency";
                     message = PlotSpectrumDialog.summarize(result);
                 } else {
                     AudioDiagnosticsTool.Report report =
@@ -6072,6 +6336,10 @@ public class StudioFragment extends Fragment {
         root.setPadding(pad, pad, pad, Math.round(14 * density));
 
         TextView heading = new TextView(ctx);
+        heading.setLayoutParams(new android.widget.LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        heading.setGravity(android.view.Gravity.CENTER);
         heading.setText(title);
         heading.setTextSize(17f);
         heading.setTextColor(0xFFF2F4F7);
@@ -6081,17 +6349,22 @@ public class StudioFragment extends Fragment {
 
         android.widget.ScrollView scroll = new android.widget.ScrollView(ctx);
         TextView body = new TextView(ctx);
-        body.setText(message);
-        body.setTextSize(12.5f);
+        String shown = "Audio Diagnostics".equals(title)
+                ? message.replace(" • ", "  \n") : message;
+        body.setText(shown);
+        body.setTextSize(13f);
         body.setTextColor(0xFFC7CDD6);
-        body.setLineSpacing(0f, 1.2f);
-        body.setPadding(0, Math.round(10 * density), 0, 0);
+        body.setLineSpacing(0f, 1.35f);
+        body.setPadding(Math.round(4 * density),
+                Math.round(12 * density), Math.round(4 * density), 0);
         scroll.addView(body);
+        int maxScrollPx = Math.min(Math.round(360 * density),
+                Math.round(ctx.getResources().getDisplayMetrics().heightPixels * 0.55f));
         android.widget.LinearLayout.LayoutParams scrollLp =
                 new android.widget.LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
-                        Math.round(120 * density));
-        scrollLp.topMargin = Math.round(6 * density);
+                        maxScrollPx);
+        scrollLp.topMargin = Math.round(10 * density);
         root.addView(scroll, scrollLp);
 
         TextView close = makeFxChip(ctx, "Close", density);
@@ -6105,7 +6378,16 @@ public class StudioFragment extends Fragment {
         root.addView(close, closeLp);
 
         dialog.setContentView(root);
+        OptionsSheet.styleAsWideCentered(dialog);
         dialog.show();
+        root.post(() -> {
+            int contentH = body.getHeight()
+                    + Math.round(32 * density);
+            int minH = Math.round(88 * density);
+            int h = Math.max(minH, Math.min(maxScrollPx, contentH));
+            scroll.setLayoutParams(new android.widget.LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, h));
+        });
     }
 
     private void showFxPresetsMenu() {
@@ -6153,7 +6435,9 @@ public class StudioFragment extends Fragment {
         d.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
 
         float density = getResources().getDisplayMetrics().density;
-        int pad = Math.round(18 * density);
+        android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+        boolean compactH = (dm.heightPixels / density) < 560f;
+        int pad = Math.round((compactH ? 14 : 18) * density);
         android.widget.LinearLayout root = new android.widget.LinearLayout(ctx);
         root.setOrientation(android.widget.LinearLayout.VERTICAL);
         root.setBackgroundResource(R.drawable.bg_modal);
@@ -6188,11 +6472,12 @@ public class StudioFragment extends Fragment {
         android.widget.LinearLayout listCol = new android.widget.LinearLayout(ctx);
         listCol.setOrientation(android.widget.LinearLayout.VERTICAL);
         listScroll.addView(listCol);
+        int maxListH = Math.min(Math.round(240 * density),
+                Math.round(dm.heightPixels * 0.34f));
         android.widget.LinearLayout.LayoutParams scLp =
                 new android.widget.LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        Math.round(240 * density));
-        scLp.topMargin = Math.round(10 * density);
+                        ViewGroup.LayoutParams.MATCH_PARENT, maxListH);
+        scLp.topMargin = Math.round((compactH ? 6 : 10) * density);
         root.addView(listScroll, scLp);
 
         // Category filter chips: the catalog now spans eight families, so a

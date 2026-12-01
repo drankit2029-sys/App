@@ -174,4 +174,24 @@ public class FlacHeaderTest {
         assertFalse(FormatConverter.FlacHeader.validHead(new byte[10]));
         assertNull(null);
     }
+
+    @Test
+    public void synthesizesValidHeaderWhenEncoderOmitsCsd() throws Exception {
+        byte[] si = FormatConverter.FlacHeader.synthesize(48000, 2, 16, 96000L);
+        assertEquals(34, si.length);
+        assertEquals(48000, FormatConverter.FlacHeader.sampleRate(si));
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        FormatConverter.FlacHeader.write(out, si);
+        byte[] head = out.toByteArray();
+        assertTrue(FormatConverter.FlacHeader.validHead(head));
+        long total = ((head[21] & 0x0FL) << 32)
+                | ((head[22] & 0xFFL) << 24)
+                | ((head[23] & 0xFFL) << 16)
+                | ((head[24] & 0xFFL) << 8)
+                | (head[25] & 0xFFL);
+        assertEquals(96000L, total);
+        assertEquals(2, ((head[20] & 0x0E) >>> 1) + 1);
+        assertEquals(16, (((head[20] & 0x01) << 4) | ((head[21] & 0xF0) >>> 4)) + 1);
+    }
 }

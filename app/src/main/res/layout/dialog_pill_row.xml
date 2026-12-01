@@ -7,9 +7,9 @@
     android:minHeight="46dp"
     android:orientation="horizontal"
     android:paddingLeft="12dp"
-    android:paddingTop="8dp"
+    android:paddingTop="@dimen/dialog_pill_pad_v"
     android:paddingRight="12dp"
-    android:paddingBottom="8dp">
+    android:paddingBottom="@dimen/dialog_pill_pad_v">
 
     <ImageView
         android:id="@+id/pillIcon"

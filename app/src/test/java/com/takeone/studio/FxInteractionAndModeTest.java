@@ -786,6 +786,13 @@ public class FxInteractionAndModeTest {
                 }
             }
         }
+        // Amplify's gain dial is authoritative when non-zero (coupling mirrors
+        // it into amp_peak). To exercise the peak target as the active control,
+        // the gain must be at its default.
+        if ("amplify".equals(proto.getId())
+                && "amp_peak".equals(tested.id)) {
+            context.put("amp_gain", 0);
+        }
         // The noise floor only changes behaviour when upward compression is
         // using it as the lower bound of the expansion range.
         if ("dyncomp".equals(proto.getId())

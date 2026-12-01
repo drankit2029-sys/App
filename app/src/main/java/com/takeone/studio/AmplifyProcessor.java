@@ -99,13 +99,14 @@ final class AmplifyProcessor extends AudioProcessor {
             return requested;
         }
         float ceiling = newPeak.getFloat();
+        // The gain dial is authoritative whenever it is non-zero. Moving it
+        // makes FxParamCoupling write amp_peak = selectionPeak + gain, which is
+        // only a mirror of the dial: the selection peak is an async probe that
+        // can miss transients the full offline scan sees. Clamping the dial
+        // against that mirrored peak turned a positive gain into attenuation.
+        // The real safety ceiling is enforced by processGainClipMixChunked.
         if (Math.abs(requested) <= 0.01f && Math.abs(ceiling) > 0.01f) {
-            requested = (peakDb > -60f) ? (ceiling - peakDb) : ceiling;
-        }
-        float effCeiling = Math.abs(ceiling) > 0.01f ? ceiling : -0.1f;
-        float maxAllowed = effCeiling - peakDb;
-        if (requested > maxAllowed && requested > 0f) {
-            requested = maxAllowed;
+            return (peakDb > -60f) ? (ceiling - peakDb) : ceiling;
         }
         return requested;
     }

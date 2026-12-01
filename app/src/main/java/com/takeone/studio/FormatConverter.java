@@ -3,6 +3,7 @@ package com.takeone.studio;
 import android.media.MediaCodec;
 import android.media.MediaFormat;
 import android.media.MediaMuxer;
+import android.os.Build;
 import android.os.SystemClock;
 
 import java.io.File;
@@ -946,6 +947,44 @@ public final class FormatConverter {
             return si;
         }
 
+        /**
+         * Writes {@code fLaC} + STREAMINFO from a codec-config output buffer
+         * (older OMX FLAC encoders emit CSD via an output buffer instead of
+         * {@code INFO_OUTPUT_FORMAT_CHANGED}) and flushes any pending audio
+         * frames. Returns true once the header has been written.
+         */
+        public static boolean tryWriteFromOutputBuffer(ByteBuffer ob, int offset, int size,
+                                                       int flags, java.io.OutputStream out,
+                                                       java.io.ByteArrayOutputStream pending)
+                throws Exception {
+            if (ob == null || size < STREAMINFO_LEN) return false;
+            boolean isConfig = (flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0;
+            ByteBuffer dup = ob.duplicate();
+            dup.position(offset);
+            dup.limit(offset + size);
+            boolean startsWithMagic = size >= 42
+                    && dup.get(offset) == 'f' && dup.get(offset + 1) == 'L'
+                    && dup.get(offset + 2) == 'a' && dup.get(offset + 3) == 'C';
+            if (!isConfig && !startsWithMagic) return false;
+            byte[] si = streamInfoFromCsd(dup);
+            if (si == null) return false;
+            write(out, si);
+            if (pending != null && pending.size() > 0) {
+                pending.writeTo(out);
+                pending.reset();
+            }
+            // If an OMX encoder prepended the 42-byte header onto the first
+            // audio packet without setting CODEC_CONFIG, emit the trailing
+            // frame bytes too.
+            if (!isConfig && startsWithMagic && size > 42) {
+                byte[] tail = new byte[size - 42];
+                dup.position(offset + 42);
+                dup.get(tail);
+                out.write(tail);
+            }
+            return true;
+        }
+
         /** Writes {@code fLaC} + the last-STREAMINFO block header + payload. */
         public static void write(java.io.OutputStream out, byte[] si)
                 throws Exception {
@@ -956,6 +995,30 @@ public final class FormatConverter {
             out.write(0x00);
             out.write(STREAMINFO_LEN);
             out.write(si);
+        }
+
+        public static byte[] synthesize(int sampleRate, int channels,
+                                        int bitsPerSample, long totalSamples) {
+            byte[] si = new byte[STREAMINFO_LEN];
+            si[0] = (byte) ((16 >>> 8) & 0xFF);
+            si[1] = (byte) (16 & 0xFF);
+            si[2] = (byte) ((4608 >>> 8) & 0xFF);
+            si[3] = (byte) (4608 & 0xFF);
+            int ch = Math.max(1, Math.min(8, channels));
+            int bps = Math.max(4, Math.min(32, bitsPerSample));
+            long ts = Math.max(0L, totalSamples);
+            si[SI_SAMPLE_RATE] = (byte) ((sampleRate >>> 12) & 0xFF);
+            si[SI_SAMPLE_RATE + 1] = (byte) ((sampleRate >>> 4) & 0xFF);
+            si[SI_SAMPLE_RATE + 2] = (byte) (((sampleRate & 0x0F) << 4)
+                    | (((ch - 1) & 0x07) << 1)
+                    | (((bps - 1) >>> 4) & 0x01));
+            si[SI_TOTAL_SAMPLES] = (byte) ((((bps - 1) & 0x0F) << 4)
+                    | (int) ((ts >>> 32) & 0x0F));
+            si[SI_TOTAL_SAMPLES + 1] = (byte) (ts >>> 24);
+            si[SI_TOTAL_SAMPLES + 2] = (byte) (ts >>> 16);
+            si[SI_TOTAL_SAMPLES + 3] = (byte) (ts >>> 8);
+            si[SI_TOTAL_SAMPLES + 4] = (byte) ts;
+            return si;
         }
 
         /**
@@ -1022,7 +1085,9 @@ public final class FormatConverter {
         final long totalFrames = info.dataBytes / 4 / Math.max(1, ch);
 
         MediaFormat fmt = MediaFormat.createAudioFormat("audio/flac", sr, ch);
-        fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 262144);
+        if (Build.VERSION.SDK_INT >= 28) {
+            fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 262144);
+        }
         MediaCodec enc = null;
         java.io.FileOutputStream out = null;
         boolean ok = false;
@@ -1113,7 +1178,10 @@ public final class FormatConverter {
                         } catch (Exception ignored) {}
                     } else if (oidx >= 0) {
                         ByteBuffer ob = enc.getOutputBuffer(oidx);
-                        if ((bi.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
+                        if (!wroteInfo && FlacHeader.tryWriteFromOutputBuffer(
+                                ob, bi.offset, bi.size, bi.flags, out, pending)) {
+                            wroteInfo = true;
+                        } else if ((bi.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
                                 && bi.size > 0) {
                             byte[] frame = new byte[bi.size];
                             ob.position(bi.offset);
@@ -1141,6 +1209,13 @@ public final class FormatConverter {
                 try {
                     r.close();
                 } catch (Exception ignored) {}
+            }
+            if (!wroteInfo && pending.size() > 0) {
+                FlacHeader.write(out,
+                        FlacHeader.synthesize(sr, ch, 16, totalFrames));
+                pending.writeTo(out);
+                pending.reset();
+                wroteInfo = true;
             }
             out.flush();
             // The encoder streams, so STREAMINFO's total_samples is 0; patch

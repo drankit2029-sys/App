@@ -65,6 +65,39 @@ public final class FxVerifySupportDevice {
         }
     }
 
+    /** Reads the 32-bit float payload as interleaved samples. */
+    public static float[] readSamples(File f) throws Exception {
+        try (RandomAccessFile r = new RandomAccessFile(f, "r")) {
+            long len = r.length();
+            long pos = 12;
+            long dataStart = -1;
+            long dataBytes = 0;
+            while (pos + 8 <= len) {
+                r.seek(pos);
+                byte[] head = new byte[8];
+                r.readFully(head);
+                String tag = new String(head, 0, 4, "US-ASCII");
+                long size = Integer.toUnsignedLong(
+                        ByteBuffer.wrap(head, 4, 4)
+                                .order(ByteOrder.LITTLE_ENDIAN).getInt());
+                if ("data".equals(tag)) {
+                    dataStart = pos + 8;
+                    dataBytes = Math.min(size, len - dataStart);
+                    break;
+                }
+                pos += 8 + size + (size % 2);
+            }
+            if (dataStart < 0 || dataBytes <= 0) return new float[0];
+            float[] out = new float[(int) (dataBytes / 4)];
+            r.seek(dataStart);
+            byte[] bytes = new byte[out.length * 4];
+            r.readFully(bytes);
+            ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+                    .asFloatBuffer().get(out);
+            return out;
+        }
+    }
+
     /** The dial the FX card drives; {@code DspChain.primaryParamId} is private. */
     public static String primaryParamId(DspChain.EffectType type) {
         try {

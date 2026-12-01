@@ -64,7 +64,9 @@ public class Take {
 
     public static String formatDate(long timestamp) {
         try {
-            return new SimpleDateFormat("MMM d • h:mm a", Locale.US).format(new Date(timestamp));
+            return new SimpleDateFormat("MMM d, h:mma", Locale.US)
+                    .format(new Date(timestamp)).replace("AM", "a")
+                    .replace("PM", "p");
         } catch (Exception e) {
             return "";
         }

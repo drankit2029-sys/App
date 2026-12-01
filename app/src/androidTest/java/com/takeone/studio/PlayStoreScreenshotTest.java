@@ -119,6 +119,14 @@ public class PlayStoreScreenshotTest {
             File takesDir = RecordingEngine.takesDir(ctx);
             //noinspection ResultOfMethodCallIgnored
             takesDir.mkdirs();
+            File[] unfinished = takesDir.listFiles(
+                    (dir, name) -> name.endsWith(".raw"));
+            if (unfinished != null) {
+                for (File f : unfinished) {
+                    //noinspection ResultOfMethodCallIgnored
+                    f.delete();
+                }
+            }
 
             // Newest first: addRecording inserts at 0, so seed oldest first.
             // Give the opening take its display name so the studio top bar
@@ -155,6 +163,12 @@ public class PlayStoreScreenshotTest {
             }
 
             activity = launch(instrumentation);
+            UiObject2 discard = device.findObject(By.text("Discard"));
+            if (discard != null
+                    && device.findObject(By.textContains("Unfinished take found")) != null) {
+                discard.click();
+                sleep(600);
+            }
             waitForTakes(8000);
             sleep(SETTLE_MS);
             shoot(device, outRoot, "listing", "01_library", shots, issues);
@@ -185,8 +199,11 @@ public class PlayStoreScreenshotTest {
             for (int i = 0; i < 100 && waveform.historyCount() <= 1; i++) {
                 sleep(100);
             }
-            sleep(SETTLE_MS);
+            instrumentation.waitForIdleSync();
+            sleep(SETTLE_MS + 500);
             selectWholeTake(act, studio, waveform);
+            instrumentation.waitForIdleSync();
+            sleep(300);
             shoot(device, outRoot, "listing", "02_studio", shots, issues);
 
             click(activity, R.id.btnDspFx);

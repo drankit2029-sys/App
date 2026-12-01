@@ -391,46 +391,58 @@ public final class FxVerifySupport {
                 return speechStereo(frames);
             }
             case "speech_noise": {
-                float[] speech = speechBase(frames, 1);
+                float[] speech = speechBase(frames, channels);
                 float[] noise = speechNoiseFloor(frames);
                 for (int f = 0; f < frames; f++) {
-                    speech[f] += noise[f];
+                    for (int c = 0; c < channels; c++) {
+                        speech[f * channels + c] += noise[f];
+                    }
                 }
                 return speech;
             }
             case "speech_hum": {
-                float[] speech = speechBase(frames, 1);
+                float[] speech = speechBase(frames, channels);
                 for (int f = 0; f < frames; f++) {
                     double t = f / 48000.0;
-                    speech[f] += (float) (Math.sin(2 * Math.PI * 50.0 * t) * 0.08
+                    float hum = (float) (Math.sin(2 * Math.PI * 50.0 * t) * 0.08
                             + Math.sin(2 * Math.PI * 100.0 * t) * 0.03
                             + Math.sin(2 * Math.PI * 150.0 * t) * 0.015);
+                    for (int c = 0; c < channels; c++) {
+                        speech[f * channels + c] += hum;
+                    }
                 }
                 return speech;
             }
             case "speech_clipped": {
-                float[] speech = speechBase(frames, 1);
-                for (int f = 0; f < frames; f++) {
-                    speech[f] = Math.max(-0.95f, Math.min(0.95f, speech[f] * 3f));
+                float[] speech = speechBase(frames, channels);
+                for (int s = 0; s < speech.length; s++) {
+                    speech[s] = Math.max(-0.95f, Math.min(0.95f, speech[s] * 3f));
                 }
                 return speech;
             }
             case "speech_clicks": {
-                float[] speech = speechBase(frames, 1);
+                float[] speech = speechBase(frames, channels);
                 for (int hit = 0; hit < frames / 24000; hit++) {
                     int at = hit * 24000 + 12000;
                     if (at >= frames) break;
-                    speech[at] += (hit % 2 == 0) ? 0.45f : -0.45f;
+                    float v = (hit % 2 == 0) ? 0.45f : -0.45f;
+                    for (int c = 0; c < channels; c++) {
+                        speech[at * channels + c] += v;
+                    }
                 }
                 return speech;
             }
             case "speech_gaps": {
-                float[] speech = speechBase(frames, 1);
+                float[] speech = speechBase(frames, channels);
                 double[][] windows = {{3.0, 3.7}, {7.0, 8.2}, {10.5, 11.2}};
                 for (double[] w : windows) {
                     int a = (int) (w[0] * 48000);
                     int b = Math.min(frames, (int) (w[1] * 48000));
-                    for (int f = a; f < b; f++) speech[f] = 0f;
+                    for (int f = a; f < b; f++) {
+                        for (int c = 0; c < channels; c++) {
+                            speech[f * channels + c] = 0f;
+                        }
+                    }
                 }
                 return speech;
             }

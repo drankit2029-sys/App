@@ -22,13 +22,6 @@ import android.media.MicrophoneInfo;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
-import android.opengl.EGL14;
-import android.opengl.EGLConfig;
-import android.opengl.EGLContext;
-import android.opengl.EGLDisplay;
-import android.opengl.EGLSurface;
-import android.opengl.GLES30;
-import android.opengl.GLES31;
 import android.os.Build;
 import android.os.Handler;
 import android.view.View;
@@ -37,41 +30,22 @@ import androidx.annotation.NonNull;
 import androidx.core.content.ContextCompat;
 import androidx.work.ForegroundInfo;
 
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
-import java.nio.FloatBuffer;
 import java.util.List;
-import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Dedicated Android version-aware API and GPU DSP acceleration manager.
+ * Dedicated Android version-aware API and multi-core DSP manager.
  *
  * <p>Responsibilities:
  * <ol>
- *   <li><b>GPU Audio DSP Compute Engine</b>: Executes chunked parallel audio
- *       effect passes on the device GPU using the appropriate graphics/compute
- *       API for the running Android version:
- *       <ul>
- *         <li><b>API 24–35+ with OpenGL ES 3.1+ ({@link GpuComputeTier#GLES31_COMPUTE_SHADER})</b>:
- *             Headless {@link EGL14} PBuffer context with GLSL {@code #version 310 es}
- *             Compute Shaders and Shader Storage Buffer Objects (SSBOs). On API 29+
- *             (Android 10+) and API 31+ (Android 12+, where RenderScript was
- *             deprecated in favor of GLES 3.1 compute / Vulkan), uses mapped
- *             buffer ranges ({@link GLES30#glMapBufferRange}) for low-overhead
- *             chunk transfers.</li>
- *         <li><b>Devices with OpenGL ES 3.0 ({@link GpuComputeTier#GLES30_FLOAT_FBO})</b>:
- *             Uses {@code GL_R32F} float textures and FBO render-to-texture passes.</li>
- *         <li><b>Graceful Multi-Core Vector Fallback ({@link GpuComputeTier#CPU_VECTOR_MULTICORE})</b>:
- *             Automatically engaged in headless JVM/Robolectric unit tests or when
- *             the GPU driver does not expose headless float compute buffers,
- *             guaranteeing deterministic sample-accurate output on every device.</li>
- *       </ul>
- *   </li>
+ *   <li><b>Multi-Core Vector DSP</b>: Executes chunked audio effect passes on a
+ *       bounded worker pool with deterministic, sample-accurate output on every
+ *       device. GPU compute was removed after a 2026-11-28 benchmark showed it
+ *       slower on all kernels (4.1x for gain, 1.3x for complex multiply, 5.9x
+ *       for WSOLA on a 2-hour take) and silently wrong on some mobile drivers.</li>
  *   <li><b>Android OS Version API Routing ({@link Build.VERSION#SDK_INT})</b>:
  *       Centralizes version-dependent platform calls across API 24 (Nougat) through
  *       API 35 (Android 15): {@link AudioTrack.Builder} low-latency tracks (API 26+),
@@ -85,137 +59,20 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 public final class HardwareApiManager {
 
-    /** Maximum frames per single GPU / SIMD dispatch chunk to bound memory. */
-    public static final int MAX_GPU_CHUNK_FRAMES = 4096;
-
-    /** Minimum sample count before offloading a chunk to the GPU / worker pool. */
-    private static final int MIN_OFFLOAD_SAMPLES = 512;
-
-    /** Detected hardware compute tier for audio DSP. */
-    public enum GpuComputeTier {
-        /** OpenGL ES 3.1+ headless EGL14 compute shaders with SSBOs (API 24–35+). */
-        GLES31_COMPUTE_SHADER,
-        /** OpenGL ES 3.0 float FBO fragment pipeline fallback. */
-        GLES30_FLOAT_FBO,
-        /** Multi-core parallel vector worker pool (headless JVM or non-compute GPU). */
-        CPU_VECTOR_MULTICORE
-    }
+    /** Maximum frames per a single DSP chunk, bounding memory use. */
+    public static final int MAX_DSP_CHUNK_FRAMES = 4096;
 
     private static final HardwareApiManager INSTANCE = new HardwareApiManager();
 
     /** Optional SDK_INT override for unit testing version-dependent branches. */
     private static volatile int testSdkIntOverride = -1;
 
-    private final Object gpuLock = new Object();
-    private volatile boolean gpuProbed = false;
-    private volatile GpuComputeTier activeTier = GpuComputeTier.CPU_VECTOR_MULTICORE;
-    private volatile boolean gpuEnabled = true;
-
-    // Dedicated single-thread GL owner (OpenGL ES contexts are thread-bound)
-    private final ExecutorService glThread;
     private final ExecutorService cpuPool;
     private final int cpuParallelism;
-
-    // Headless EGL14 / GLES31 state (owned exclusively by glThread)
-    private EGLDisplay eglDisplay = EGL14.EGL_NO_DISPLAY;
-    private EGLContext eglContext = EGL14.EGL_NO_CONTEXT;
-    private EGLSurface eglSurface = EGL14.EGL_NO_SURFACE;
-    private int progGainMix = 0;
-    private int progComplexMul = 0;
-    private int progWsolaCorr = 0;
-    private final int[] ssboIds = new int[3];
-    private final int[] ssboCapacities = new int[3];
-
-    private final AtomicInteger gpuDispatchCount = new AtomicInteger(0);
-    private final AtomicInteger fallbackDispatchCount = new AtomicInteger(0);
-
-    private static final String CS_GAIN_CLIP_MIX =
-            "#version 310 es\n"
-            + "layout(local_size_x = 256) in;\n"
-            + "layout(std430, binding = 0) buffer DataBuf { float data[]; };\n"
-            + "layout(std430, binding = 1) readonly buffer DryBuf { float dry[]; };\n"
-            + "uniform int uCount;\n"
-            + "uniform float uGain;\n"
-            + "uniform float uCeil;\n"
-            + "uniform float uMix;\n"
-            + "uniform int uHasDry;\n"
-            + "void main() {\n"
-            + "    uint idx = gl_GlobalInvocationID.x;\n"
-            + "    if (idx >= uint(uCount)) return;\n"
-            + "    float v = data[idx] * uGain;\n"
-            + "    if (uCeil > 0.0) {\n"
-            + "        v = clamp(v, -uCeil, uCeil);\n"
-            + "    }\n"
-            + "    if (uHasDry != 0 && uMix < 0.9999) {\n"
-            + "        v = dry[idx] * (1.0 - uMix) + v * uMix;\n"
-            + "    }\n"
-            + "    if (isnan(v) || isinf(v)) v = 0.0;\n"
-            + "    data[idx] = v;\n"
-            + "}\n";
-
-    private static final String CS_COMPLEX_MUL =
-            "#version 310 es\n"
-            + "layout(local_size_x = 128) in;\n"
-            + "layout(std430, binding = 0) buffer InSpec { vec2 xSpec[]; };\n"
-            + "layout(std430, binding = 1) readonly buffer IrSpec { vec2 hSpec[]; };\n"
-            + "uniform int uBins;\n"
-            + "void main() {\n"
-            + "    uint k = gl_GlobalInvocationID.x;\n"
-            + "    if (k >= uint(uBins)) return;\n"
-            + "    vec2 x = xSpec[k];\n"
-            + "    vec2 h = hSpec[k];\n"
-            + "    xSpec[k] = vec2(x.x * h.x - x.y * h.y, x.x * h.y + x.y * h.x);\n"
-            + "}\n";
-
-    private static final String CS_WSOLA_CORR =
-            "#version 310 es\n"
-            + "layout(local_size_x = 64) in;\n"
-            + "layout(std430, binding = 0) readonly buffer InAudio { float audio[]; };\n"
-            + "layout(std430, binding = 1) writeonly buffer Scores { float outScores[]; };\n"
-            + "uniform int uSearchStart;\n"
-            + "uniform int uCandidateCount;\n"
-            + "uniform int uRefPos;\n"
-            + "uniform int uCorrLen;\n"
-            + "uniform int uStride;\n"
-            + "uniform int uChannels;\n"
-            + "uniform int uTotalFrames;\n"
-            + "void main() {\n"
-            + "    uint idx = gl_GlobalInvocationID.x;\n"
-            + "    if (idx >= uint(uCandidateCount)) return;\n"
-            + "    int cand = uSearchStart + int(idx);\n"
-            + "    if (cand + uCorrLen > uTotalFrames || uRefPos + uCorrLen > uTotalFrames) {\n"
-            + "        outScores[idx] = -1.0e30;\n"
-            + "        return;\n"
-            + "    }\n"
-            + "    float num = 0.0;\n"
-            + "    float denA = 0.0;\n"
-            + "    float denB = 0.0;\n"
-            + "    for (int i = 0; i < uCorrLen; i += uStride) {\n"
-            + "        int baseA = (cand + i) * uChannels;\n"
-            + "        int baseB = (uRefPos + i) * uChannels;\n"
-            + "        for (int c = 0; c < uChannels; c++) {\n"
-            + "            float a = audio[baseA + c];\n"
-            + "            float b = audio[baseB + c];\n"
-            + "            num += a * b;\n"
-            + "            denA += a * a;\n"
-            + "            denB += b * b;\n"
-            + "        }\n"
-            + "    }\n"
-            + "    float den = sqrt(denA * denB);\n"
-            + "    outScores[idx] = (den > 1.0e-12) ? (num / den) : 0.0;\n"
-            + "}\n";
 
     private HardwareApiManager() {
         int cores = Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors()));
         this.cpuParallelism = cores;
-        this.glThread = Executors.newSingleThreadExecutor(new ThreadFactory() {
-            @Override
-            public Thread newThread(@NonNull Runnable r) {
-                Thread t = new Thread(r, "takeone-gpu-dsp");
-                t.setDaemon(true);
-                return t;
-            }
-        });
         this.cpuPool = Executors.newFixedThreadPool(cores, new ThreadFactory() {
             private final AtomicInteger id = new AtomicInteger(1);
             @Override
@@ -242,250 +99,13 @@ public final class HardwareApiManager {
         testSdkIntOverride = sdk;
     }
 
-    public void setGpuEnabled(boolean enabled) {
-        this.gpuEnabled = enabled;
-    }
-
-    public boolean isGpuEnabled() {
-        return gpuEnabled;
-    }
-
-    public int getGpuDispatchCount() {
-        return gpuDispatchCount.get();
-    }
-
-    public int getFallbackDispatchCount() {
-        return fallbackDispatchCount.get();
-    }
-
-    /**
-     * Lazily initializes and returns the active GPU compute tier for the device.
-     */
-    public GpuComputeTier getComputeTier() {
-        if (!gpuProbed) {
-            synchronized (gpuLock) {
-                if (!gpuProbed) {
-                    probeAndInitGpu();
-                    gpuProbed = true;
-                }
-            }
-        }
-        return gpuEnabled ? activeTier : GpuComputeTier.CPU_VECTOR_MULTICORE;
-    }
-
-    /**
-     * Returns true when real hardware GPU shader acceleration is active on this device.
-     */
-    public boolean isHardwareGpuAvailable() {
-        GpuComputeTier tier = getComputeTier();
-        return tier == GpuComputeTier.GLES31_COMPUTE_SHADER
-                || tier == GpuComputeTier.GLES30_FLOAT_FBO;
-    }
-
-    /** True under Robolectric/headless JVM tests, where EGL and GLES are stubs. */
-    private static boolean isRobolectricRuntime() {
-        String fp = Build.FINGERPRINT;
-        return fp != null && fp.toLowerCase(java.util.Locale.US)
-                .startsWith("robolectric");
-    }
-
-    private void probeAndInitGpu() {
-        if (isRobolectricRuntime()) {
-            activeTier = GpuComputeTier.CPU_VECTOR_MULTICORE;
-            return;
-        }
-        if (sdkInt() < Build.VERSION_CODES.LOLLIPOP) {
-            activeTier = GpuComputeTier.CPU_VECTOR_MULTICORE;
-            return;
-        }
-        try {
-            Future<GpuComputeTier> fut = glThread.submit(new Callable<GpuComputeTier>() {
-                @Override
-                public GpuComputeTier call() {
-                    return initHeadlessEglOnGlThread();
-                }
-            });
-            GpuComputeTier detected = fut.get();
-            activeTier = detected != null ? detected : GpuComputeTier.CPU_VECTOR_MULTICORE;
-        } catch (Throwable ignored) {
-            activeTier = GpuComputeTier.CPU_VECTOR_MULTICORE;
-        }
-    }
-
-    private GpuComputeTier initHeadlessEglOnGlThread() {
-        try {
-            eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY);
-            if (eglDisplay == null || eglDisplay == EGL14.EGL_NO_DISPLAY) {
-                return GpuComputeTier.CPU_VECTOR_MULTICORE;
-            }
-            int[] version = new int[2];
-            if (!EGL14.eglInitialize(eglDisplay, version, 0, version, 1)) {
-                eglDisplay = EGL14.EGL_NO_DISPLAY;
-                return GpuComputeTier.CPU_VECTOR_MULTICORE;
-            }
-            // Request EGL_OPENGL_ES3_BIT_KHR (0x0040) for GLES 3.1 / 3.0 compute
-            int renderableType = 0x0040;
-            int[] attribList = {
-                    EGL14.EGL_RED_SIZE, 8,
-                    EGL14.EGL_GREEN_SIZE, 8,
-                    EGL14.EGL_BLUE_SIZE, 8,
-                    EGL14.EGL_ALPHA_SIZE, 8,
-                    EGL14.EGL_SURFACE_TYPE, EGL14.EGL_PBUFFER_BIT,
-                    EGL14.EGL_RENDERABLE_TYPE, renderableType,
-                    EGL14.EGL_NONE
-            };
-            EGLConfig[] configs = new EGLConfig[1];
-            int[] numConfigs = new int[1];
-            if (!EGL14.eglChooseConfig(eglDisplay, attribList, 0, configs, 0, 1, numConfigs, 0)
-                    || numConfigs[0] <= 0 || configs[0] == null) {
-                teardownEglOnGlThread();
-                return GpuComputeTier.CPU_VECTOR_MULTICORE;
-            }
-            int[] ctx31Attribs = {
-                    EGL14.EGL_CONTEXT_CLIENT_VERSION, 3,
-                    0x30FB /* EGL_CONTEXT_MINOR_VERSION_KHR */, 1,
-                    EGL14.EGL_NONE
-            };
-            eglContext = EGL14.eglCreateContext(
-                    eglDisplay, configs[0], EGL14.EGL_NO_CONTEXT, ctx31Attribs, 0);
-            boolean is31 = (eglContext != null && eglContext != EGL14.EGL_NO_CONTEXT);
-            if (!is31) {
-                int[] ctx30Attribs = {
-                        EGL14.EGL_CONTEXT_CLIENT_VERSION, 3,
-                        EGL14.EGL_NONE
-                };
-                eglContext = EGL14.eglCreateContext(
-                        eglDisplay, configs[0], EGL14.EGL_NO_CONTEXT, ctx30Attribs, 0);
-            }
-            if (eglContext == null || eglContext == EGL14.EGL_NO_CONTEXT) {
-                teardownEglOnGlThread();
-                return GpuComputeTier.CPU_VECTOR_MULTICORE;
-            }
-            int[] pbufferAttribs = {
-                    EGL14.EGL_WIDTH, 1,
-                    EGL14.EGL_HEIGHT, 1,
-                    EGL14.EGL_NONE
-            };
-            eglSurface = EGL14.eglCreatePbufferSurface(
-                    eglDisplay, configs[0], pbufferAttribs, 0);
-            if (eglSurface == null || eglSurface == EGL14.EGL_NO_SURFACE) {
-                teardownEglOnGlThread();
-                return GpuComputeTier.CPU_VECTOR_MULTICORE;
-            }
-            if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
-                teardownEglOnGlThread();
-                return GpuComputeTier.CPU_VECTOR_MULTICORE;
-            }
-            if (is31) {
-                progGainMix = compileComputeProgram(CS_GAIN_CLIP_MIX);
-                progComplexMul = compileComputeProgram(CS_COMPLEX_MUL);
-                progWsolaCorr = compileComputeProgram(CS_WSOLA_CORR);
-                if (progGainMix != 0 && progComplexMul != 0 && progWsolaCorr != 0) {
-                    GLES31.glGenBuffers(3, ssboIds, 0);
-                    return GpuComputeTier.GLES31_COMPUTE_SHADER;
-                }
-            }
-            teardownEglOnGlThread();
-            return GpuComputeTier.CPU_VECTOR_MULTICORE;
-        } catch (Throwable t) {
-            teardownEglOnGlThread();
-            return GpuComputeTier.CPU_VECTOR_MULTICORE;
-        }
-    }
-
-    private static int compileComputeProgram(String src) {
-        int shader = GLES31.glCreateShader(GLES31.GL_COMPUTE_SHADER);
-        if (shader == 0) return 0;
-        GLES31.glShaderSource(shader, src);
-        GLES31.glCompileShader(shader);
-        int[] compiled = new int[1];
-        GLES31.glGetShaderiv(shader, GLES31.GL_COMPILE_STATUS, compiled, 0);
-        if (compiled[0] == 0) {
-            GLES31.glDeleteShader(shader);
-            return 0;
-        }
-        int prog = GLES31.glCreateProgram();
-        if (prog == 0) {
-            GLES31.glDeleteShader(shader);
-            return 0;
-        }
-        GLES31.glAttachShader(prog, shader);
-        GLES31.glLinkProgram(prog);
-        GLES31.glDeleteShader(shader);
-        int[] linked = new int[1];
-        GLES31.glGetProgramiv(prog, GLES31.GL_LINK_STATUS, linked, 0);
-        if (linked[0] == 0) {
-            GLES31.glDeleteProgram(prog);
-            return 0;
-        }
-        return prog;
-    }
-
-    private void ensureSsboOnGlThread(int slot, FloatBuffer data, int usage) {
-        int bytes = data.remaining() * 4;
-        GLES31.glBindBuffer(GLES31.GL_SHADER_STORAGE_BUFFER, ssboIds[slot]);
-        if (ssboCapacities[slot] < bytes) {
-            GLES31.glBufferData(GLES31.GL_SHADER_STORAGE_BUFFER, bytes, data, usage);
-            ssboCapacities[slot] = bytes;
-        } else {
-            GLES31.glBufferSubData(GLES31.GL_SHADER_STORAGE_BUFFER, 0, bytes, data);
-        }
-    }
-
-    private boolean readBackSsboOnGlThread(int slot, float[] dst, int offset, int count) {
-        int bytes = count * 4;
-        GLES31.glBindBuffer(GLES31.GL_SHADER_STORAGE_BUFFER, ssboIds[slot]);
-        ByteBuffer mapped = (ByteBuffer) GLES31.glMapBufferRange(
-                GLES31.GL_SHADER_STORAGE_BUFFER, 0, bytes, GLES30.GL_MAP_READ_BIT);
-        if (mapped == null) return false;
-        mapped.order(ByteOrder.nativeOrder()).asFloatBuffer().get(dst, offset, count);
-        return GLES31.glUnmapBuffer(GLES31.GL_SHADER_STORAGE_BUFFER);
-    }
-
-    private void teardownEglOnGlThread() {
-        try {
-            if (eglDisplay != null && eglDisplay != EGL14.EGL_NO_DISPLAY) {
-                if (progGainMix != 0) {
-                    GLES31.glDeleteProgram(progGainMix);
-                    progGainMix = 0;
-                }
-                if (progComplexMul != 0) {
-                    GLES31.glDeleteProgram(progComplexMul);
-                    progComplexMul = 0;
-                }
-                if (progWsolaCorr != 0) {
-                    GLES31.glDeleteProgram(progWsolaCorr);
-                    progWsolaCorr = 0;
-                }
-                if (ssboIds[0] != 0) {
-                    GLES31.glDeleteBuffers(3, ssboIds, 0);
-                    ssboIds[0] = ssboIds[1] = ssboIds[2] = 0;
-                    ssboCapacities[0] = ssboCapacities[1] = ssboCapacities[2] = 0;
-                }
-                EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE,
-                        EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
-                if (eglSurface != null && eglSurface != EGL14.EGL_NO_SURFACE) {
-                    EGL14.eglDestroySurface(eglDisplay, eglSurface);
-                    eglSurface = EGL14.EGL_NO_SURFACE;
-                }
-                if (eglContext != null && eglContext != EGL14.EGL_NO_CONTEXT) {
-                    EGL14.eglDestroyContext(eglDisplay, eglContext);
-                    eglContext = EGL14.EGL_NO_CONTEXT;
-                }
-                EGL14.eglTerminate(eglDisplay);
-                eglDisplay = EGL14.EGL_NO_DISPLAY;
-            }
-        } catch (Throwable ignored) {}
-    }
-
     // =========================================================================
-    // 1. GPU / Vector Accelerated Audio DSP Operations (Always Chunked)
+    // 1. Multi-Core Vector Audio DSP Operations (Always Chunked)
     // =========================================================================
 
     /**
      * Applies gain, optional ceiling clamp, dry/wet mix blend, and NaN/Inf
-     * sanitization in bounded chunks using the GPU compute shader when available
-     * or vector fallback.
+     * sanitization in bounded chunks.
      */
     public void processGainClipMixChunked(final float[] wetBuf, final float[] dryBuf,
                                           int totalSamples, final float gain,
@@ -493,58 +113,7 @@ public final class HardwareApiManager {
         if (wetBuf == null || totalSamples <= 0) return;
         final int n = Math.min(wetBuf.length, totalSamples);
         final boolean hasDry = dryBuf != null && dryBuf.length >= n && mix < 0.9999f;
-        final int maxChunk = MAX_GPU_CHUNK_FRAMES * 2;
-
-        if (n >= MIN_OFFLOAD_SAMPLES && getComputeTier() == GpuComputeTier.GLES31_COMPUTE_SHADER) {
-            try {
-                Future<Boolean> fut = glThread.submit(new Callable<Boolean>() {
-                    @Override
-                    public Boolean call() {
-                        try {
-                            GLES31.glUseProgram(progGainMix);
-                            int locCount = GLES31.glGetUniformLocation(progGainMix, "uCount");
-                            int locGain = GLES31.glGetUniformLocation(progGainMix, "uGain");
-                            int locCeil = GLES31.glGetUniformLocation(progGainMix, "uCeil");
-                            int locMix = GLES31.glGetUniformLocation(progGainMix, "uMix");
-                            int locHasDry = GLES31.glGetUniformLocation(progGainMix, "uHasDry");
-                            GLES31.glUniform1f(locGain, gain);
-                            GLES31.glUniform1f(locCeil, ceiling);
-                            GLES31.glUniform1f(locMix, mix);
-                            GLES31.glUniform1i(locHasDry, hasDry ? 1 : 0);
-
-                            for (int off = 0; off < n; off += maxChunk) {
-                                int chunk = Math.min(maxChunk, n - off);
-                                FloatBuffer wFb = FloatBuffer.wrap(wetBuf, off, chunk);
-                                ensureSsboOnGlThread(0, wFb, GLES30.GL_DYNAMIC_DRAW);
-                                GLES31.glBindBufferBase(GLES31.GL_SHADER_STORAGE_BUFFER, 0, ssboIds[0]);
-                                if (hasDry) {
-                                    FloatBuffer dFb = FloatBuffer.wrap(dryBuf, off, chunk);
-                                    ensureSsboOnGlThread(1, dFb, GLES30.GL_DYNAMIC_DRAW);
-                                    GLES31.glBindBufferBase(GLES31.GL_SHADER_STORAGE_BUFFER, 1, ssboIds[1]);
-                                }
-                                GLES31.glUniform1i(locCount, chunk);
-                                int groups = (chunk + 255) / 256;
-                                GLES31.glDispatchCompute(groups, 1, 1);
-                                GLES31.glMemoryBarrier(GLES31.GL_BUFFER_UPDATE_BARRIER_BIT
-                                        | GLES31.GL_SHADER_STORAGE_BARRIER_BIT);
-                                if (!readBackSsboOnGlThread(0, wetBuf, off, chunk)) {
-                                    return Boolean.FALSE;
-                                }
-                            }
-                            gpuDispatchCount.incrementAndGet();
-                            return Boolean.TRUE;
-                        } catch (Throwable t) {
-                            return Boolean.FALSE;
-                        }
-                    }
-                });
-                if (Boolean.TRUE.equals(fut.get())) {
-                    return;
-                }
-            } catch (Throwable ignored) {}
-        }
-
-        fallbackDispatchCount.incrementAndGet();
+        final int maxChunk = MAX_DSP_CHUNK_FRAMES * 2;
         final float dryWeight = 1.0f - mix;
         for (int off = 0; off < n; off += maxChunk) {
             int end = Math.min(n, off + maxChunk);
@@ -571,54 +140,6 @@ public final class HardwareApiManager {
                                        float[] hRe, float[] hIm, int size) {
         if (xRe == null || xIm == null || hRe == null || hIm == null || size <= 0) return;
         int n = Math.min(size, Math.min(xRe.length, hRe.length));
-        // Filter Curve EQ calls this 375 times/second with 2048-8192-point
-        // spectra. Keep those tiny multiplies on the CPU; only very large
-        // offline transforms justify the GL thread round-trip.
-        if (n >= 65536 && getComputeTier() == GpuComputeTier.GLES31_COMPUTE_SHADER) {
-            try {
-                final int count = n;
-                Future<Boolean> fut = glThread.submit(new Callable<Boolean>() {
-                    @Override
-                    public Boolean call() {
-                        try {
-                            float[] packedX = new float[count * 2];
-                            float[] packedH = new float[count * 2];
-                            for (int i = 0; i < count; i++) {
-                                packedX[i * 2] = xRe[i];
-                                packedX[i * 2 + 1] = xIm[i];
-                                packedH[i * 2] = hRe[i];
-                                packedH[i * 2 + 1] = hIm[i];
-                            }
-                            ensureSsboOnGlThread(0, FloatBuffer.wrap(packedX), GLES30.GL_DYNAMIC_DRAW);
-                            ensureSsboOnGlThread(1, FloatBuffer.wrap(packedH), GLES30.GL_DYNAMIC_DRAW);
-                            GLES31.glUseProgram(progComplexMul);
-                            GLES31.glBindBufferBase(GLES31.GL_SHADER_STORAGE_BUFFER, 0, ssboIds[0]);
-                            GLES31.glBindBufferBase(GLES31.GL_SHADER_STORAGE_BUFFER, 1, ssboIds[1]);
-                            int locBins = GLES31.glGetUniformLocation(progComplexMul, "uBins");
-                            GLES31.glUniform1i(locBins, count);
-                            GLES31.glDispatchCompute((count + 127) / 128, 1, 1);
-                            GLES31.glMemoryBarrier(GLES31.GL_BUFFER_UPDATE_BARRIER_BIT
-                                    | GLES31.GL_SHADER_STORAGE_BARRIER_BIT);
-                            if (!readBackSsboOnGlThread(0, packedX, 0, count * 2)) {
-                                return Boolean.FALSE;
-                            }
-                            for (int i = 0; i < count; i++) {
-                                xRe[i] = packedX[i * 2];
-                                xIm[i] = packedX[i * 2 + 1];
-                            }
-                            gpuDispatchCount.incrementAndGet();
-                            return Boolean.TRUE;
-                        } catch (Throwable t) {
-                            return Boolean.FALSE;
-                        }
-                    }
-                });
-                if (Boolean.TRUE.equals(fut.get())) {
-                    return;
-                }
-            } catch (Throwable ignored) {}
-        }
-        fallbackDispatchCount.incrementAndGet();
         for (int k = 0; k < n; k++) {
             float rr = xRe[k] * hRe[k] - xIm[k] * hIm[k];
             float ii = xRe[k] * hIm[k] + xIm[k] * hRe[k];
@@ -628,9 +149,8 @@ public final class HardwareApiManager {
     }
 
     /**
-     * Evaluates WSOLA normalized cross-correlation across {@code [searchStart, searchEnd]}
-     * using GPU compute shader (when available) or unrolled vector loop, returning the
-     * best matching frame offset.
+     * Evaluates WSOLA normalized cross-correlation across {@code [searchStart, searchEnd]},
+     * returning the best matching frame offset.
      */
     public int findBestWsolaCandidate(final float[] input, final int frames,
                                       final int channels, final int searchStart,
@@ -641,66 +161,6 @@ public final class HardwareApiManager {
         final int candidateCount = searchEnd - searchStart + 1;
         if (candidateCount <= 1) return searchStart;
 
-        if (candidateCount >= 64 && getComputeTier() == GpuComputeTier.GLES31_COMPUTE_SHADER) {
-            try {
-                final int minFrame = Math.max(0, Math.min(searchStart, refPos));
-                final int maxFrame = Math.min(frames, Math.max(searchEnd, refPos) + corrLen);
-                final int sliceFrames = maxFrame - minFrame;
-                if (sliceFrames > 0 && sliceFrames <= MAX_GPU_CHUNK_FRAMES * 4) {
-                    Future<Integer> fut = glThread.submit(new Callable<Integer>() {
-                        @Override
-                        public Integer call() {
-                            try {
-                                FloatBuffer audioSlice = FloatBuffer.wrap(
-                                        input, minFrame * channels, sliceFrames * channels);
-                                ensureSsboOnGlThread(0, audioSlice, GLES30.GL_DYNAMIC_DRAW);
-                                float[] scores = new float[candidateCount];
-                                ensureSsboOnGlThread(1, FloatBuffer.wrap(scores), GLES30.GL_DYNAMIC_DRAW);
-                                GLES31.glUseProgram(progWsolaCorr);
-                                GLES31.glBindBufferBase(GLES31.GL_SHADER_STORAGE_BUFFER, 0, ssboIds[0]);
-                                GLES31.glBindBufferBase(GLES31.GL_SHADER_STORAGE_BUFFER, 1, ssboIds[1]);
-                                GLES31.glUniform1i(GLES31.glGetUniformLocation(progWsolaCorr, "uSearchStart"),
-                                        searchStart - minFrame);
-                                GLES31.glUniform1i(GLES31.glGetUniformLocation(progWsolaCorr, "uCandidateCount"),
-                                        candidateCount);
-                                GLES31.glUniform1i(GLES31.glGetUniformLocation(progWsolaCorr, "uRefPos"),
-                                        refPos - minFrame);
-                                GLES31.glUniform1i(GLES31.glGetUniformLocation(progWsolaCorr, "uCorrLen"),
-                                        corrLen);
-                                GLES31.glUniform1i(GLES31.glGetUniformLocation(progWsolaCorr, "uStride"),
-                                        Math.max(1, stride));
-                                GLES31.glUniform1i(GLES31.glGetUniformLocation(progWsolaCorr, "uChannels"),
-                                        channels);
-                                GLES31.glUniform1i(GLES31.glGetUniformLocation(progWsolaCorr, "uTotalFrames"),
-                                        sliceFrames);
-                                GLES31.glDispatchCompute((candidateCount + 63) / 64, 1, 1);
-                                GLES31.glMemoryBarrier(GLES31.GL_BUFFER_UPDATE_BARRIER_BIT
-                                        | GLES31.GL_SHADER_STORAGE_BARRIER_BIT);
-                                if (!readBackSsboOnGlThread(1, scores, 0, candidateCount)) {
-                                    return null;
-                                }
-                                int best = defaultBest;
-                                float bestScore = -1e30f;
-                                for (int i = 0; i < candidateCount; i++) {
-                                    if (scores[i] > bestScore) {
-                                        bestScore = scores[i];
-                                        best = searchStart + i;
-                                    }
-                                }
-                                gpuDispatchCount.incrementAndGet();
-                                return best;
-                            } catch (Throwable t) {
-                                return null;
-                            }
-                        }
-                    });
-                    Integer gpuBest = fut.get();
-                    if (gpuBest != null) return gpuBest;
-                }
-            } catch (Throwable ignored) {}
-        }
-
-        fallbackDispatchCount.incrementAndGet();
         final int step = Math.max(1, stride);
         if (refPos + corrLen > frames) return defaultBest;
         double denB = 0.0;

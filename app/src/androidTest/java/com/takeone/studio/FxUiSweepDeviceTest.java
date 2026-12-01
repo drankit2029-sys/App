@@ -333,6 +333,30 @@ public class FxUiSweepDeviceTest {
         copy(input, wet);
         writePeaks(dry, wet, work);
         result.put("bakedFrames", FxVerifySupportDevice.readInfo(wet).frames);
+        // Real audio-change evidence: the bake writes into the attached raw,
+        // so a byte-identical wet file means the effect did nothing.
+        try {
+            FxVerifySupportDevice.WavInfo di = FxVerifySupportDevice.readInfo(dry);
+            FxVerifySupportDevice.WavInfo wi = FxVerifySupportDevice.readInfo(wet);
+            float[] ds = FxVerifySupportDevice.readSamples(dry);
+            float[] ws = FxVerifySupportDevice.readSamples(wet);
+            int changed = 0;
+            double sd = 0, sw = 0;
+            int n = Math.min(ds.length, ws.length);
+            for (int i = 0; i < n; i++) {
+                if (Math.abs(ds[i] - ws[i]) > 1e-6f) changed++;
+                sd += (double) ds[i] * ds[i];
+                sw += (double) ws[i] * ws[i];
+            }
+            result.put("changedSamples", changed);
+            result.put("changedPct", n == 0 ? 0 : 100.0 * changed / n);
+            result.put("rmsDeltaDb", n == 0 ? 0
+                    : 10 * Math.log10(Math.max(1e-12, sw / n)
+                    / Math.max(1e-12, sd / n)));
+            result.put("wetChanged", changed > 0);
+        } catch (Throwable t) {
+            problems.put("audio-change check failed: " + t);
+        }
 
         JSONObject logcatErrors = collectLogcatErrors(ctx);
         if (logcatErrors.length() > 0) {
@@ -465,7 +489,12 @@ public class FxUiSweepDeviceTest {
 
     /** Taps the effect's row and reports whether the dialog dismissed itself. */
     private static boolean tapRow(String title, UiDevice device) throws Exception {
-        UiObject2 row = device.findObject(By.text(title));
+        // Restrict to TextView: the search box is an EditText that also holds
+        // the effect title after setText(), and tapping it never dismisses the
+        // dialog (the old code therefore failed to add every effect through
+        // the real UI and silently fell back to a programmatic rack).
+        UiObject2 row = device.findObject(
+                By.clazz("android.widget.TextView").text(title));
         if (row == null) return false;
         row.click();
         Thread.sleep(800);

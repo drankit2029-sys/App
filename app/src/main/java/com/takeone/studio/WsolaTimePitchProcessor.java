@@ -17,7 +17,7 @@ import java.nio.ByteOrder;
  *
  * <p>Supports both in-memory buffers and bounded-chunk file-to-file streaming
  * ({@link #timeStretchToFile}, {@link #varispeedToFile}, {@link #pitchShiftToFile})
- * with GPU/SIMD correlation acceleration via {@link HardwareApiManager}.
+ * with multi-core SIMD correlation via {@link HardwareApiManager}.
  */
 final class WsolaTimePitchProcessor {
 

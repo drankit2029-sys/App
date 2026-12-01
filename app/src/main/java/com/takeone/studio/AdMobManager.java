@@ -27,6 +27,7 @@ import com.google.android.gms.ads.AdRequest;
 import com.google.android.ump.ConsentInformation;
 import com.google.android.ump.ConsentRequestParameters;
 import com.google.android.ump.UserMessagingPlatform;
+import com.google.android.ump.ConsentInformation.PrivacyOptionsRequirementStatus;
 import com.google.android.gms.ads.AdSize;
 import com.google.android.gms.ads.AdView;
 import com.google.android.gms.ads.FullScreenContentCallback;
@@ -42,13 +43,13 @@ import com.google.android.gms.ads.nativead.NativeAdView;
 import java.lang.ref.WeakReference;
 
 /**
- * Centralized, audio-safe Google AdMob controller for TakeOne with offline
- * caching, automatic network-reconnect recovery, and in-house offline fallback.
+ * Centralized, audio-safe Google AdMob controller for TakeOne with UMP consent
+ * gating, offline caching and automatic network-reconnect recovery.
  *
  * <ul>
- *   <li><b>Official Google Test Ad Unit IDs:</b> Configured with Google's
- *       dedicated Android test App ID and test Ad Unit IDs for Native Advanced,
- *       Anchored Adaptive Banner, Interstitial, App Open, and Rewarded formats.</li>
+ *   <li><b>Build-time AdMob IDs:</b> App ID and the four active ad unit IDs are
+ *       injected from TAKEONE_ADMOB_* environment variables; local/CI builds
+ *       fall back to Google's official Android test IDs.</li>
  *   <li><b>Strict Audio-Studio Safety:</b> Mutes all ad audio globally
  *       ({@code MobileAds.setAppMuted(true)} and {@code setAppVolume(0f)}) so
  *       ads never hijack {@code AudioFocus}, bleed into a live microphone, or
@@ -61,7 +62,7 @@ import java.lang.ref.WeakReference;
  *       ({@link #onShareRequested(Activity, Runnable)}). Explicitly allows
  *       post-save interstitials while {@link RecordingEngine#isSaving()} is
  *       handing the raw file off to the background conversion worker thread.</li>
- *   <li><b>Offline Pre-Caching, Auto-Reconnect &amp; House Ad Fallback:</b>
+ *   <li><b>Offline Pre-Caching &amp; Auto-Reconnect:</b>
  *       <ul>
  *         <li>Preloads {@link InterstitialAd} and {@link AppOpenAd} into RAM
  *             while online (and on entering {@link StudioFragment}) so if the
@@ -72,30 +73,25 @@ import java.lang.ref.WeakReference;
  *             the device reconnects to the internet after starting offline,
  *             AdMob automatically initializes, reloads the Library card, and
  *             preloads interstitials without restarting the app.</li>
- *         <li>Renders a non-intrusive offline in-house card inside
- *             {@code libraryAdContainer} when no network is available and
- *             replaces it automatically once a live AdMob ad loads.</li>
+ *         <li>Hides {@code libraryAdContainer} when offline or when consent
+ *             does not allow ads; no placeholder ad is ever shown.</li>
  *       </ul>
  *   </li>
  * </ul>
  */
 public final class AdMobManager {
 
-    // ---- Official Google AdMob Android Test IDs ----
-    public static final String TEST_APP_ID =
-            "ca-app-pub-3940256099942544~3347511713";
-    public static final String TEST_ADAPTIVE_BANNER_ID =
-            "ca-app-pub-3940256099942544/9214589741";
-    public static final String TEST_BANNER_ID =
-            "ca-app-pub-3940256099942544/6300978111";
-    public static final String TEST_INTERSTITIAL_ID =
-            "ca-app-pub-3940256099942544/1033173712";
-    public static final String TEST_NATIVE_ADVANCED_ID =
-            "ca-app-pub-3940256099942544/2247696110";
-    public static final String TEST_APP_OPEN_ID =
-            "ca-app-pub-3940256099942544/9257395921";
-    public static final String TEST_REWARDED_ID =
-            "ca-app-pub-3940256099942544/5224354917";
+    // ---- AdMob IDs from build-time environment variables ----
+    // See app/build.gradle: TAKEONE_ADMOB_* (defaults to Google test IDs).
+    public static final String APP_ID = BuildConfig.ADMOB_APP_ID;
+    public static final String NATIVE_AD_UNIT_ID =
+            BuildConfig.ADMOB_NATIVE_AD_UNIT_ID;
+    public static final String BANNER_AD_UNIT_ID =
+            BuildConfig.ADMOB_BANNER_AD_UNIT_ID;
+    public static final String INTERSTITIAL_AD_UNIT_ID =
+            BuildConfig.ADMOB_INTERSTITIAL_AD_UNIT_ID;
+    public static final String APP_OPEN_AD_UNIT_ID =
+            BuildConfig.ADMOB_APP_OPEN_AD_UNIT_ID;
 
     // ---- Non-intrusive Frequency Cap & Cooldown Constants ----
     /**
@@ -154,7 +150,6 @@ public final class AdMobManager {
     private NativeAd activeNativeAd;
     private AdView activeBannerAdView;
     private boolean libraryAdLoaded = false;
-    private boolean showingOfflineHouseAd = false;
     private WeakReference<Activity> boundLibraryActivityRef;
     private WeakReference<FrameLayout> boundLibraryContainerRef;
     private boolean boundLibraryHideForUiMode = false;
@@ -195,9 +190,6 @@ public final class AdMobManager {
         if (testOverrideAdsEnabled != null) {
             return testOverrideAdsEnabled;
         }
-        if (TrialAndBillingManager.get(appCtx).isPaidPro()) {
-            return false;
-        }
         if (isRunningUnderAutomatedTest()) {
             return false;
         }
@@ -228,8 +220,8 @@ public final class AdMobManager {
     /**
      * Registers a system network listener so if the app starts without internet,
      * the moment Wi-Fi or mobile data connects, AdMob automatically initializes,
-     * preloads full-screen ads, and upgrades the offline house card in
-     * {@link LibraryFragment} to a live AdMob ad.
+     * preloads full-screen ads, and loads the Library card once live inventory
+     * is available.
      */
     private synchronized void registerNetworkReconnectCallback() {
         if (networkCallbackRegistered) return;
@@ -251,8 +243,7 @@ public final class AdMobManager {
                 ? boundLibraryActivityRef.get() : null;
         FrameLayout container = boundLibraryContainerRef != null
                 ? boundLibraryContainerRef.get() : null;
-        if (act != null && container != null
-                && (!libraryAdLoaded || showingOfflineHouseAd)) {
+        if (act != null && container != null && !libraryAdLoaded) {
             bindLibraryAd(act, container, boundLibraryHideForUiMode);
         }
     }
@@ -274,18 +265,27 @@ public final class AdMobManager {
             return;
         }
         if (sdkInitInProgress) return;
-        sdkInitInProgress = true;
-        android.app.Activity consentAct =
-                context instanceof android.app.Activity
-                        ? (android.app.Activity) context : null;
-        if (consentAct != null) {
-            requestConsentThenInitialize(consentAct);
-        } else {
-            initAdsSdk();
+        Activity consentAct = context instanceof android.app.Activity
+                ? (android.app.Activity) context : null;
+        if (consentAct == null && boundLibraryActivityRef != null) {
+            consentAct = boundLibraryActivityRef.get();
         }
+        // UMP needs an Activity to present the European or US state form.
+        if (consentAct == null || consentAct.isFinishing()
+                || consentAct.isDestroyed()) {
+            return;
+        }
+        sdkInitInProgress = true;
+        requestConsentThenInitialize(consentAct);
     }
 
-    /** Gathers UMP consent (EEA/UK/CH); initializes the SDK when resolved. */
+    /**
+     * Runs Google's UMP flow on every launch. The same SDK serves the European
+     * regulations message (EEA/UK/CH) and the US state regulations message;
+     * which one is shown is decided by the published AdMob messages and the
+     * device's region. Ads are only initialised when {@link #canRequestAds()}
+     * allows it.
+     */
     private void requestConsentThenInitialize(@NonNull Activity activity) {
         ConsentRequestParameters params = new ConsentRequestParameters.Builder()
                 .setTagForUnderAgeOfConsent(false)
@@ -294,11 +294,85 @@ public final class AdMobManager {
                 .getConsentInformation(appCtx);
         consent.requestConsentInfoUpdate(activity, params, () ->
                 UserMessagingPlatform.loadAndShowConsentFormIfRequired(activity,
-                        formError -> initAdsSdk()),
-                formError -> initAdsSdk());
+                        formError -> maybeInitAdsSdk()),
+                formError -> maybeInitAdsSdk());
+    }
+
+    /** True once Google's UMP SDK says ads may be requested. */
+    public boolean canRequestAds() {
+        if (!isAdsEnabled()) return false;
+        if (testOverrideAdsEnabled != null) return true;
+        try {
+            return UserMessagingPlatform.getConsentInformation(appCtx)
+                    .canRequestAds();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * True when a privacy-options entry point must be visible so users can
+     * change or withdraw consent (EU) or opt out (US states).
+     */
+    public boolean isPrivacyOptionsRequired() {
+        if (!isAdsEnabled()) return false;
+        try {
+            return UserMessagingPlatform.getConsentInformation(appCtx)
+                    .getPrivacyOptionsRequirementStatus()
+                    == PrivacyOptionsRequirementStatus.REQUIRED;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /** Presents Google's privacy options form from a user-initiated tap. */
+    public void showPrivacyOptionsForm(@NonNull Activity activity,
+                                       @Nullable Runnable onDismissed) {
+        try {
+            UserMessagingPlatform.showPrivacyOptionsForm(activity, formError -> {
+                if (!canRequestAds()) clearCachedAds();
+                else maybeInitAdsSdk();
+                if (onDismissed != null) onDismissed.run();
+            });
+        } catch (Throwable ignored) {
+            if (onDismissed != null) onDismissed.run();
+        }
+    }
+
+    private void clearCachedAds() {
+        cachedInterstitial = null;
+        cachedAppOpenAd = null;
+        if (activeNativeAd != null) {
+            try {
+                activeNativeAd.destroy();
+            } catch (Throwable ignored) {
+            }
+            activeNativeAd = null;
+        }
+        if (activeBannerAdView != null) {
+            try {
+                activeBannerAdView.destroy();
+            } catch (Throwable ignored) {
+            }
+            activeBannerAdView = null;
+        }
+        libraryAdLoaded = false;
+    }
+
+    private void maybeInitAdsSdk() {
+        if (!canRequestAds()) {
+            sdkInitInProgress = false;
+            clearCachedAds();
+            return;
+        }
+        initAdsSdk();
     }
 
     private void initAdsSdk() {
+        if (!canRequestAds()) {
+            sdkInitInProgress = false;
+            return;
+        }
         try {
             MobileAds.initialize(appCtx, initializationStatus -> {
                 sdkInitialized = true;
@@ -311,7 +385,7 @@ public final class AdMobManager {
                             ? boundLibraryActivityRef.get() : null;
                     FrameLayout container = boundLibraryContainerRef != null
                             ? boundLibraryContainerRef.get() : null;
-                    if (act != null && container != null && showingOfflineHouseAd
+                    if (act != null && container != null && !libraryAdLoaded
                             && isNetworkAvailable()) {
                         bindLibraryAd(act, container, boundLibraryHideForUiMode);
                     }
@@ -364,24 +438,23 @@ public final class AdMobManager {
         boundLibraryContainerRef = new WeakReference<>(container);
         boundLibraryHideForUiMode = hideForUiMode;
 
-        if (!isAdsEnabled() || hideForUiMode) {
+        if (!canRequestAds() || hideForUiMode) {
             container.setVisibility(View.GONE);
             return;
         }
-        if (libraryAdLoaded && !showingOfflineHouseAd
-                && container.getChildCount() > 0) {
+        if (libraryAdLoaded && container.getChildCount() > 0) {
             container.setVisibility(View.VISIBLE);
             return;
         }
         if (!isNetworkAvailable()) {
-            bindOfflineHouseAdFallback(activity, container);
+            hideLibraryAd(container);
             return;
         }
         if (container.getChildCount() == 0) {
-            bindOfflineHouseAdFallback(activity, container);
+            container.setVisibility(View.GONE);
         }
         try {
-            AdLoader adLoader = new AdLoader.Builder(activity, TEST_NATIVE_ADVANCED_ID)
+            AdLoader adLoader = new AdLoader.Builder(activity, NATIVE_AD_UNIT_ID)
                     .forNativeAd(nativeAd -> {
                         if (activity.isFinishing() || activity.isDestroyed()) {
                             nativeAd.destroy();
@@ -394,7 +467,6 @@ public final class AdMobManager {
                         }
                         activeNativeAd = nativeAd;
                         libraryAdLoaded = true;
-                        showingOfflineHouseAd = false;
                         NativeAdView adView = (NativeAdView) LayoutInflater
                                 .from(activity)
                                 .inflate(R.layout.item_native_ad, container, false);
@@ -421,50 +493,11 @@ public final class AdMobManager {
         }
     }
 
-    /**
-     * Renders an offline-capable in-house promo card inside {@code container}
-     * using {@code R.layout.item_native_ad} when the device has no internet
-     * connection or while live ads are still fetching.
-     */
-    public void bindOfflineHouseAdFallback(@NonNull Context context,
-                                           @NonNull FrameLayout container) {
-        try {
-            View card = LayoutInflater.from(context)
-                    .inflate(R.layout.item_native_ad, container, false);
-            TextView badge = card.findViewById(R.id.adAttributionBadge);
-            TextView headline = card.findViewById(R.id.adHeadline);
-            TextView body = card.findViewById(R.id.adBody);
-            TextView cta = card.findViewById(R.id.adCallToAction);
-            ImageView icon = card.findViewById(R.id.adAppIcon);
-
-            if (badge != null) badge.setText("PRO");
-            if (headline != null) {
-                headline.setText("TakeOne Pro Studio • Coming Soon");
-            }
-            if (body != null) {
-                body.setText("Hardware mic switching & multi-channel editing in upcoming releases");
-                body.setVisibility(View.VISIBLE);
-            }
-            if (cta != null) {
-                cta.setText("Free Now");
-                cta.setVisibility(View.VISIBLE);
-            }
-            if (icon != null) {
-                icon.setImageResource(R.drawable.ic_mic);
-                icon.setVisibility(View.VISIBLE);
-            }
-            container.removeAllViews();
-            container.addView(card);
-            libraryAdLoaded = true;
-            showingOfflineHouseAd = true;
-            if (!boundLibraryHideForUiMode) {
-                container.setVisibility(View.VISIBLE);
-            }
-        } catch (Throwable ignored) {}
-    }
-
-    public boolean isShowingOfflineHouseAd() {
-        return showingOfflineHouseAd;
+    /** Hides the Library ad slot; no placeholder is shown when offline. */
+    private void hideLibraryAd(@NonNull FrameLayout container) {
+        container.removeAllViews();
+        container.setVisibility(View.GONE);
+        libraryAdLoaded = false;
     }
 
     private void populateNativeAdView(@NonNull NativeAd nativeAd,
@@ -514,11 +547,12 @@ public final class AdMobManager {
 
     private void loadAdaptiveBannerFallback(@NonNull Activity activity,
                                             @NonNull FrameLayout container) {
-        if (activity.isFinishing() || activity.isDestroyed() || !isAdsEnabled()) {
+        if (activity.isFinishing() || activity.isDestroyed()
+                || !canRequestAds()) {
             return;
         }
         if (!isNetworkAvailable()) {
-            bindOfflineHouseAdFallback(activity, container);
+            hideLibraryAd(container);
             return;
         }
         try {
@@ -528,14 +562,13 @@ public final class AdMobManager {
                 } catch (Throwable ignored) {}
             }
             AdView adView = new AdView(activity);
-            adView.setAdUnitId(TEST_ADAPTIVE_BANNER_ID);
+            adView.setAdUnitId(BANNER_AD_UNIT_ID);
             AdSize adSize = computeAnchoredAdaptiveSize(activity, container);
             adView.setAdSize(adSize);
             adView.setAdListener(new AdListener() {
                 @Override
                 public void onAdLoaded() {
                     libraryAdLoaded = true;
-                    showingOfflineHouseAd = false;
                     container.removeAllViews();
                     container.addView(adView, new FrameLayout.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -547,17 +580,13 @@ public final class AdMobManager {
 
                 @Override
                 public void onAdFailedToLoad(@NonNull LoadAdError loadAdError) {
-                    if (container.getChildCount() == 0) {
-                        bindOfflineHouseAdFallback(activity, container);
-                    }
+                    hideLibraryAd(container);
                 }
             });
             activeBannerAdView = adView;
             adView.loadAd(new AdRequest.Builder().build());
         } catch (Throwable ignored) {
-            if (container.getChildCount() == 0) {
-                bindOfflineHouseAdFallback(activity, container);
-            }
+            hideLibraryAd(container);
         }
     }
 
@@ -612,7 +641,6 @@ public final class AdMobManager {
 
     public void onLibraryDestroyed() {
         libraryAdLoaded = false;
-        showingOfflineHouseAd = false;
         boundLibraryContainerRef = null;
         if (activeBannerAdView != null) {
             try {
@@ -641,7 +669,7 @@ public final class AdMobManager {
     }
 
     public synchronized void preloadInterstitial() {
-        if (!isAdsEnabled() || isInterstitialAvailable() || loadingInterstitial) {
+        if (!canRequestAds() || isInterstitialAvailable() || loadingInterstitial) {
             return;
         }
         if (!isNetworkAvailable()) {
@@ -649,7 +677,7 @@ public final class AdMobManager {
         }
         loadingInterstitial = true;
         try {
-            InterstitialAd.load(appCtx, TEST_INTERSTITIAL_ID,
+            InterstitialAd.load(appCtx, INTERSTITIAL_AD_UNIT_ID,
                     new AdRequest.Builder().build(),
                     new InterstitialAdLoadCallback() {
                         @Override
@@ -705,7 +733,7 @@ public final class AdMobManager {
      * as soon as capture has stopped or entered saving state!
      */
     public boolean recordActionAndEvaluateInterstitialEligibility(long nowMs) {
-        if (!isAdsEnabled()) return false;
+        if (!canRequestAds()) return false;
         SharedPreferences prefs = appCtx.getSharedPreferences(
                 PREFS, Context.MODE_PRIVATE);
         int count = prefs.getInt(KEY_AD_COMPLETED_ACTIONS, 0) + 1;
@@ -805,6 +833,10 @@ public final class AdMobManager {
 
     private void maybeShowPostActionInterstitial(@Nullable Activity activity,
                                                  @Nullable Runnable onAfterAd) {
+        if (!canRequestAds()) {
+            if (onAfterAd != null) onAfterAd.run();
+            return;
+        }
         long now = android.os.SystemClock.elapsedRealtime();
         boolean eligible = recordActionAndEvaluateInterstitialEligibility(now);
         if (!eligible || activity == null
@@ -881,7 +913,7 @@ public final class AdMobManager {
     // ---- Placement 5: Warm-Resume App Open Ad (Library Only) ----
 
     public synchronized void preloadAppOpenAd() {
-        if (!isAdsEnabled() || isAppOpenAdAvailable() || loadingAppOpen) {
+        if (!canRequestAds() || isAppOpenAdAvailable() || loadingAppOpen) {
             return;
         }
         if (!isNetworkAvailable()) {
@@ -889,7 +921,7 @@ public final class AdMobManager {
         }
         loadingAppOpen = true;
         try {
-            AppOpenAd.load(appCtx, TEST_APP_OPEN_ID,
+            AppOpenAd.load(appCtx, APP_OPEN_AD_UNIT_ID,
                     new AdRequest.Builder().build(),
                     new AppOpenAd.AppOpenAdLoadCallback() {
                         @Override
@@ -926,7 +958,7 @@ public final class AdMobManager {
      * and blocks whenever the user is in Studio, recording, or playing audio.
      */
     public boolean canShowAppOpenAd(boolean inStudio, long nowMs) {
-        if (!isAdsEnabled() || inStudio
+        if (!canRequestAds() || inStudio
                 || hasActiveOrPausedRecordingOrPlayback()) {
             return false;
         }
@@ -1008,7 +1040,6 @@ public final class AdMobManager {
         coldStartSeen = false;
         audioPlaybackActive = false;
         showingFullScreenAd = false;
-        showingOfflineHouseAd = false;
         libraryAdLoaded = false;
         pendingInterstitialActivityRef = null;
         pendingInterstitialRequestedAtMs = 0L;

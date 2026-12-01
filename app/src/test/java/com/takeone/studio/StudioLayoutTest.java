@@ -24,7 +24,7 @@ import org.robolectric.annotation.Config;
  * while keeping the preset/teleprompter pills equal, compact, and aligned.
  */
 @RunWith(RobolectricTestRunner.class)
-@Config(sdk = 34)
+@Config(sdk = 34, qualifiers = "w400dp-h700dp-port-mdpi")
 public class StudioLayoutTest {
 
     private Activity activity() {

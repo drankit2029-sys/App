@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Transport FABs sit at the bottom of the Studio pane in two-pane mode. -->
+    <dimen name="studio_bottom_padding">124dp</dimen>
+</resources>

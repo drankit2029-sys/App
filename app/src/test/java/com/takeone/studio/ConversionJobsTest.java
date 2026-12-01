@@ -627,35 +627,15 @@ public class ConversionJobsTest {
     }
 
     @Test
-    public void pressingDisabledButtonShowsBillingPopupAndPressingBuyOnFetchErrorShowsErrorPopup() {
+    public void editingFeaturesAreAlwaysAvailableWithoutPaywall() {
         android.app.Activity activity = org.robolectric.Robolectric
                 .buildActivity(android.app.Activity.class).setup().get();
-        TrialAndBillingManager mgr = TrialAndBillingManager.get(activity);
-        TrialAndBillingManager.setTestOverridePro(false);
-        try {
-            boolean allowed = TrialAndBillingManager.requireProOrShowPaywall(
-                    activity, "Trim", null);
-            assertFalse("Locked feature must not run onAllowed", allowed);
-            android.app.Dialog paywall = org.robolectric.shadows.ShadowDialog.getLatestDialog();
-            assertNotNull("Billing popup must show up on pressing disabled button", paywall);
-            assertTrue("Billing popup must be showing", paywall.isShowing());
-            android.widget.TextView title = paywall.findViewById(R.id.dialogTitle);
-            assertNotNull(title);
-            assertEquals("Unlock TakeOne Pro", title.getText().toString());
-            paywall.dismiss();
-
-            // Pressing Buy when Google Play price fetching failed must show an error popup
-            mgr.onBuyPressed(activity, TrialAndBillingManager.SKU_LIFETIME);
-            org.robolectric.shadows.ShadowLooper.idleMainLooper();
-            android.app.Dialog errDialog = org.robolectric.shadows.ShadowDialog.getLatestDialog();
-            assertNotNull("Error popup must be shown when price fetch fails on Buy", errDialog);
-            assertTrue(errDialog.isShowing());
-            android.widget.TextView errTitle = errDialog.findViewById(R.id.resultTitle);
-            assertNotNull(errTitle);
-            assertEquals("Error Fetching Price", errTitle.getText().toString());
-            errDialog.dismiss();
-        } finally {
-            TrialAndBillingManager.setTestOverridePro(null);
-        }
+        assertTrue("Paywall must be disabled", !TrialAndBillingManager.isPaywallEnabled());
+        assertTrue("Every editing feature must be allowed",
+                TrialAndBillingManager.requireProOrShowPaywall(activity, "Trim", null));
+        assertTrue("Pro access must always be granted",
+                TrialAndBillingManager.get(activity).hasProAccess());
+        assertTrue("No dialog may be shown",
+                org.robolectric.shadows.ShadowDialog.getLatestDialog() == null);
     }
 }

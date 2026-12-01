@@ -1,15 +1,19 @@
 package com.takeone.studio;
 
+import android.annotation.SuppressLint;
 import android.content.Intent;
 import android.content.res.Configuration;
 import android.os.Bundle;
 import android.os.SystemClock;
+import android.view.GestureDetector;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.animation.DecelerateInterpolator;
 import android.view.animation.OvershootInterpolator;
 import android.widget.ImageView;
 import android.widget.FrameLayout;
+import android.widget.LinearLayout;
 
 import androidx.activity.OnBackPressedCallback;
 import androidx.appcompat.app.AppCompatActivity;
@@ -26,16 +30,27 @@ public class MainActivity extends AppCompatActivity {
     private View fabHalo;
     private ImageView fabIcon;
     private View fabStopWrap;
+    private View transportBar;
+    private boolean librarySelectionActive;
     private boolean inStudio = false;
     private int fabIconRes = R.drawable.ic_mic;
     private boolean recoveryChecked;
     private long lastFabPress;
     private long lastStopPress;
     private OnBackPressedCallback backCallback;
-    /** Non-null on sw600dp+ tablets: second pane hosting the studio. */
+    /** Non-null on w680dp+ tablets: second pane hosting the studio. */
     private FrameLayout studioContainer;
     private View studioEmpty;
+    private View libraryPane;
+    private View twoPaneDivider;
+    private View twoPaneDividerGrip;
     private boolean twoPane;
+
+    private static final int MIN_LIBRARY_WIDTH_DP = 240;
+    private static final int MIN_STUDIO_WIDTH_DP = 280;
+    private float splitRatio = 0.5f;
+    private float dragStartX;
+    private int dragStartLibWidth;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -46,16 +61,35 @@ public class MainActivity extends AppCompatActivity {
         setContentView(R.layout.activity_main);
         studioContainer = findViewById(R.id.studioContainer);
         studioEmpty = findViewById(R.id.studioEmpty);
-        twoPane = studioContainer != null;
-        if (twoPane && studioEmpty != null
-                && getSupportFragmentManager().findFragmentByTag("STU") != null) {
-            studioEmpty.setVisibility(View.GONE);
+        libraryPane = findViewById(R.id.libraryPane);
+        twoPaneDivider = findViewById(R.id.twoPaneDivider);
+        twoPaneDividerGrip = findViewById(R.id.twoPaneDividerGrip);
+        twoPane = studioContainer != null && libraryPane != null;
+        if (savedInstanceState != null) {
+            inStudio = savedInstanceState.getBoolean("inStudio", false);
+            recoveryChecked = savedInstanceState.getBoolean("recoveryChecked", false);
+            splitRatio = savedInstanceState.getFloat("splitRatio", 0.5f);
+            reconcileFragmentsAfterRestore();
+        } else {
+            getSupportFragmentManager().beginTransaction()
+                    .replace(R.id.container, new LibraryFragment(), "LIB")
+                    .commit();
+        }
+        if (twoPane) {
+            setupDragDivider();
+        }
+        if (twoPane && studioEmpty != null) {
+            studioEmpty.setVisibility(inStudio ? View.GONE : View.VISIBLE);
         }
 
         fabWrap = findViewById(R.id.fabWrap);
         fabHalo = findViewById(R.id.fabHalo);
         fabIcon = findViewById(R.id.fabIcon);
         fabStopWrap = findViewById(R.id.fabStopWrap);
+        transportBar = findViewById(R.id.transportBar);
+        if (getResources().getConfiguration().screenHeightDp < 520) {
+            compactFab();
+        }
 
         // Smooth press animation: shrink on touch-down, spring back on release.
         fabWrap.setOnTouchListener((v, event) -> {
@@ -112,23 +146,11 @@ public class MainActivity extends AppCompatActivity {
             }
         });
 
-        if (savedInstanceState != null) {
-            inStudio = savedInstanceState.getBoolean("inStudio", false);
-            recoveryChecked = savedInstanceState.getBoolean("recoveryChecked", false);
-        } else {
-            getSupportFragmentManager().beginTransaction()
-                    .replace(R.id.container, new LibraryFragment(), "LIB")
-                    .commit();
-        }
-
         handleOpenStudioIntent(getIntent());
         // Library loads async (Room + disk reconcile). Recovery + first paint
         // wait for it so prompts see adopted orphans and pruned rows.
         TakesRepository.init(this);
         AdMobManager.get(this).init(this);
-        if (TrialAndBillingManager.isPaywallEnabled()) {
-            TrialAndBillingManager.get(this).connectAndSync();
-        }
         TakesRepository.onReady(() -> {
             if (!recoveryChecked) {
                 recoveryChecked = true;
@@ -255,11 +277,6 @@ public class MainActivity extends AppCompatActivity {
     protected void onResume() {
         super.onResume();
         if (backCallback != null) backCallback.setEnabled(true);
-        if (TrialAndBillingManager.isPaywallEnabled()) {
-            // Re-read entitlement so a lapsed or cancelled free trial re-locks the
-            // editing tools, and a purchase made on another device is restored.
-            TrialAndBillingManager.get(this).refreshPurchasesAsync();
-        }
         AdMobManager.get(this).onMainActivityResumed(this, inStudio);
         syncFabWithEngine();
         for (ConversionJob j : ConversionJobs.active()) {
@@ -274,6 +291,7 @@ public class MainActivity extends AppCompatActivity {
         super.onSaveInstanceState(outState);
         outState.putBoolean("inStudio", inStudio);
         outState.putBoolean("recoveryChecked", recoveryChecked);
+        outState.putFloat("splitRatio", splitRatio);
     }
 
     private void handleOpenStudioIntent(Intent intent) {
@@ -333,7 +351,7 @@ public class MainActivity extends AppCompatActivity {
             getSupportFragmentManager().beginTransaction()
                     .setCustomAnimations(R.anim.fade_in, R.anim.fade_out,
                             R.anim.fade_in, R.anim.fade_out)
-                    .replace(R.id.studioContainer, f, "STU")
+                    .replace(R.id.studioFragmentHost, f, "STU")
                     .commitAllowingStateLoss();
             return;
         }
@@ -341,7 +359,7 @@ public class MainActivity extends AppCompatActivity {
                 .setCustomAnimations(R.anim.slide_in_right, R.anim.fade_out,
                         R.anim.fade_in, R.anim.slide_out_right)
                 .replace(R.id.container, f, "STU")
-                .commit();
+                .commitAllowingStateLoss();
     }
 
     public void exitStudio() {
@@ -362,7 +380,7 @@ public class MainActivity extends AppCompatActivity {
                 .setCustomAnimations(R.anim.fade_in, R.anim.slide_out_right,
                         R.anim.slide_in_right, R.anim.fade_out)
                 .replace(R.id.container, new LibraryFragment(), "LIB")
-                .commit();
+                .commitAllowingStateLoss();
     }
 
     // ---- split record controls ----
@@ -445,6 +463,195 @@ public class MainActivity extends AppCompatActivity {
         syncFabWithEngine();
     }
 
+    private void compactFab() {
+        float d = getResources().getDisplayMetrics().density;
+        int size = Math.round(64 * d);
+        int core = Math.round(52 * d);
+        resize(fabWrap, size);
+        resize(fabHalo, size);
+        resize(findViewById(R.id.fabCore), core);
+    }
+
+    private static void resize(View v, int size) {
+        if (v == null || v.getLayoutParams() == null) return;
+        ViewGroup.LayoutParams lp = v.getLayoutParams();
+        lp.width = size;
+        lp.height = size;
+        v.setLayoutParams(lp);
+    }
+
+    public boolean isTwoPane() {
+        return twoPane;
+    }
+
+    private void reconcileFragmentsAfterRestore() {
+        androidx.fragment.app.FragmentManager fm = getSupportFragmentManager();
+        Fragment lib = fm.findFragmentByTag("LIB");
+        Fragment stu = fm.findFragmentByTag("STU");
+        androidx.fragment.app.FragmentTransaction tx = fm.beginTransaction();
+        boolean changed = false;
+        if (twoPane) {
+            if (lib == null || lib.getId() != R.id.container) {
+                if (lib != null) tx.remove(lib);
+                tx.replace(R.id.container, new LibraryFragment(), "LIB");
+                changed = true;
+            }
+            if (inStudio) {
+                if (stu != null && stu.getId() != R.id.studioFragmentHost) {
+                    Bundle args = stu.getArguments() != null
+                            ? new Bundle(stu.getArguments()) : null;
+                    tx.remove(stu);
+                    StudioFragment fresh = new StudioFragment();
+                    if (args != null) fresh.setArguments(args);
+                    tx.replace(R.id.studioFragmentHost, fresh, "STU");
+                    changed = true;
+                } else if (stu == null) {
+                    tx.replace(R.id.studioFragmentHost, new StudioFragment(), "STU");
+                    changed = true;
+                }
+            } else if (stu != null) {
+                tx.remove(stu);
+                changed = true;
+            }
+        } else {
+            if (inStudio) {
+                if (lib != null) {
+                    tx.remove(lib);
+                    changed = true;
+                }
+                if (stu != null && stu.getId() != R.id.container) {
+                    Bundle args = stu.getArguments() != null
+                            ? new Bundle(stu.getArguments()) : null;
+                    tx.remove(stu);
+                    StudioFragment fresh = new StudioFragment();
+                    if (args != null) fresh.setArguments(args);
+                    tx.replace(R.id.container, fresh, "STU");
+                    changed = true;
+                } else if (stu == null) {
+                    tx.replace(R.id.container, new StudioFragment(), "STU");
+                    changed = true;
+                }
+            } else {
+                if (stu != null) {
+                    tx.remove(stu);
+                    changed = true;
+                }
+                if (lib == null || lib.getId() != R.id.container) {
+                    if (lib != null) tx.remove(lib);
+                    tx.replace(R.id.container, new LibraryFragment(), "LIB");
+                    changed = true;
+                }
+            }
+        }
+        if (changed) {
+            tx.commitNowAllowingStateLoss();
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private void setupDragDivider() {
+        if (twoPaneDivider == null || libraryPane == null || studioContainer == null) return;
+        LinearLayout row = (LinearLayout) libraryPane.getParent();
+        if (row != null) {
+            row.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+                int newW = r - l;
+                int oldW = or - ol;
+                if (newW > 0 && newW != oldW) {
+                    applyTwoPaneRatio(splitRatio);
+                }
+            });
+        }
+        GestureDetector doubleTap = new GestureDetector(this,
+                new GestureDetector.SimpleOnGestureListener() {
+                    @Override
+                    public boolean onDoubleTap(MotionEvent e) {
+                        splitRatio = 0.5f;
+                        applyTwoPaneRatio(splitRatio);
+                        return true;
+                    }
+                });
+        twoPaneDivider.setOnTouchListener((v, event) -> {
+            doubleTap.onTouchEvent(event);
+            LinearLayout parentRow = (LinearLayout) libraryPane.getParent();
+            if (parentRow == null) return false;
+            int totalW = parentRow.getWidth() - twoPaneDivider.getWidth();
+            if (totalW <= 0) return false;
+            float density = getResources().getDisplayMetrics().density;
+            int minLibPx = Math.round(MIN_LIBRARY_WIDTH_DP * density);
+            int minStudioPx = Math.round(MIN_STUDIO_WIDTH_DP * density);
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    dragStartX = event.getRawX();
+                    dragStartLibWidth = libraryPane.getWidth();
+                    setGripActive(true);
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    float dx = event.getRawX() - dragStartX;
+                    int newLibW = Math.round(dragStartLibWidth + dx);
+                    applyTwoPaneWidths(newLibW, totalW, minLibPx, minStudioPx);
+                    return true;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    setGripActive(false);
+                    return true;
+            }
+            return false;
+        });
+    }
+
+    private void applyTwoPaneRatio(float ratio) {
+        if (libraryPane == null || studioContainer == null || twoPaneDivider == null) return;
+        LinearLayout parentRow = (LinearLayout) libraryPane.getParent();
+        if (parentRow == null) return;
+        int totalW = parentRow.getWidth() - twoPaneDivider.getWidth();
+        if (totalW <= 0) return;
+        float density = getResources().getDisplayMetrics().density;
+        int minLibPx = Math.round(MIN_LIBRARY_WIDTH_DP * density);
+        int minStudioPx = Math.round(MIN_STUDIO_WIDTH_DP * density);
+        applyTwoPaneWidths(Math.round(totalW * ratio), totalW, minLibPx, minStudioPx);
+    }
+
+    private void applyTwoPaneWidths(int desiredLibW, int totalW, int minLibPx, int minStudioPx) {
+        if (totalW <= minLibPx + minStudioPx) {
+            minLibPx = Math.min(minLibPx, totalW / 2);
+            minStudioPx = totalW - minLibPx;
+        }
+        int newLibW = Math.max(minLibPx, Math.min(totalW - minStudioPx, desiredLibW));
+        int newStudioW = totalW - newLibW;
+        splitRatio = newLibW / (float) totalW;
+        LinearLayout.LayoutParams libLp =
+                (LinearLayout.LayoutParams) libraryPane.getLayoutParams();
+        LinearLayout.LayoutParams stuLp =
+                (LinearLayout.LayoutParams) studioContainer.getLayoutParams();
+        if (libLp.width != newLibW || libLp.weight != 0f
+                || stuLp.width != newStudioW || stuLp.weight != 0f) {
+            libLp.weight = 0f;
+            libLp.width = newLibW;
+            libraryPane.setLayoutParams(libLp);
+            stuLp.weight = 0f;
+            stuLp.width = newStudioW;
+            studioContainer.setLayoutParams(stuLp);
+        }
+    }
+
+    private void setGripActive(boolean active) {
+        if (twoPaneDividerGrip == null) return;
+        twoPaneDividerGrip.animate().cancel();
+        twoPaneDividerGrip.animate()
+                .scaleX(active ? 1.5f : 1f)
+                .scaleY(active ? 1.25f : 1f)
+                .alpha(active ? 1f : 0.7f)
+                .setDuration(100)
+                .start();
+    }
+
+    /** Library selection mode owns its own action bar; hide the record FAB on single-pane. */
+    public void setLibrarySelectionActive(boolean active) {
+        librarySelectionActive = active;
+        if (transportBar == null) return;
+        transportBar.setVisibility(!twoPane && active && !inStudio ? View.GONE : View.VISIBLE);
+    }
+
     // ---- unfinished-take recovery (every app start) ----
 
     private void checkUnfinishedTakes() {
@@ -515,6 +722,10 @@ public class MainActivity extends AppCompatActivity {
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
         applyOrientationPolicy(newConfig);
+        boolean shouldBeTwoPane = newConfig.screenWidthDp >= 680;
+        if (shouldBeTwoPane != twoPane) {
+            recreate();
+        }
     }
 
     private void applyOrientationPolicy(Configuration configuration) {

@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Standard & wide phone defaults (>= 360dp wide, e.g. 720x1280, 1080x2400) -->
+<resources>
+    <!-- Library header -->
+    <dimen name="lib_header_pad_start">20dp</dimen>
+    <dimen name="lib_header_pad_end">12dp</dimen>
+    <dimen name="lib_title_size">26sp</dimen>
+    <dimen name="lib_subtitle_size">13sp</dimen>
+    <dimen name="lib_header_btn_size">48dp</dimen>
+    <dimen name="lib_header_btn_pad">11dp</dimen>
+    <dimen name="lib_header_btn_gap">8dp</dimen>
+
+    <!-- Take card row -->
+    <dimen name="card_margin_h">16dp</dimen>
+    <dimen name="card_pad">12dp</dimen>
+    <dimen name="card_play_size">46dp</dimen>
+    <dimen name="card_action_size">48dp</dimen>
+    <dimen name="card_action_pad">9dp</dimen>
+    <dimen name="card_title_size">15sp</dimen>
+    <dimen name="card_meta_size">12sp</dimen>
+    <dimen name="card_exp_btn_pad">10dp</dimen>
+    <dimen name="card_exp_btn_text">13sp</dimen>
+
+    <!-- Studio header -->
+    <dimen name="studio_status_max_w">92dp</dimen>
+    <dimen name="studio_panel_margin_h">14dp</dimen>
+    <dimen name="studio_recstrip_pad_start">16dp</dimen>
+    <dimen name="studio_recstrip_pad_end">14dp</dimen>
+    <dimen name="fx_header_btn_min_w">64dp</dimen>
+    <dimen name="fx_header_btn_pad_h">10dp</dimen>
+    <dimen name="fx_header_text_size">11sp</dimen>
+</resources>

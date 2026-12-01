@@ -10,6 +10,7 @@ import android.util.DisplayMetrics;
 import android.view.Gravity;
 import android.view.LayoutInflater;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
 import android.view.animation.DecelerateInterpolator;
@@ -248,7 +249,7 @@ public final class OptionsSheet {
         PressAnim.apply(cancel);
         cancel.setOnClickListener(v -> dialog.dismiss());
 
-        styleAsCentered(dialog);
+        styleAsWideCentered(dialog);
         dialog.show();
     }
 
@@ -303,8 +304,8 @@ public final class OptionsSheet {
                 btn.setBackgroundResource(R.drawable.bg_btn_danger);
                 btn.setTextColor(0xFFFF3B30);
             } else {
-                btn.setBackgroundResource(R.drawable.bg_btn_primary);
-                btn.setTextColor(Color.WHITE);
+                btn.setBackgroundResource(R.drawable.bg_btn_safe);
+                btn.setTextColor(0xFFF2F4F7);
             }
             PressAnim.apply(btn);
             btn.setOnClickListener(v -> {
@@ -339,17 +340,13 @@ public final class OptionsSheet {
         DisplayMetrics dm = ctx.getResources().getDisplayMetrics();
         boolean isLand = dm.widthPixels > dm.heightPixels;
 
-        android.widget.ScrollView scroll = new android.widget.ScrollView(ctx);
         LinearLayout root = new LinearLayout(ctx);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundResource(R.drawable.bg_modal);
         HardwareApiManager.get().setElevationCompat(root, dp(ctx, 16));
-        int pad = dp(ctx, isLand ? 14 : 18);
+        boolean compactH = (dm.heightPixels / dm.density) < 560f;
+        int pad = dp(ctx, (isLand || compactH) ? 14 : 18);
         root.setPadding(pad, pad, pad, pad);
-        scroll.addView(root,
-                new android.widget.ScrollView.LayoutParams(
-                        android.widget.ScrollView.LayoutParams.MATCH_PARENT,
-                        android.widget.ScrollView.LayoutParams.WRAP_CONTENT));
 
         TextView titleView = new TextView(ctx);
         titleView.setText(title);
@@ -364,11 +361,16 @@ public final class OptionsSheet {
         LinearLayout splitContainer = new LinearLayout(ctx);
         splitContainer.setId(R.id.dialogOptions);
         splitContainer.setOrientation(isLand ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+        android.widget.ScrollView bodyScroll = new android.widget.ScrollView(ctx);
+        bodyScroll.setScrollbarFadingEnabled(false);
+        bodyScroll.addView(splitContainer,
+                new android.widget.ScrollView.LayoutParams(
+                        android.widget.ScrollView.LayoutParams.MATCH_PARENT,
+                        android.widget.ScrollView.LayoutParams.WRAP_CONTENT));
         LinearLayout.LayoutParams splitLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT);
-        splitLp.topMargin = dp(ctx, isLand ? 6 : 8);
-        root.addView(splitContainer, splitLp);
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
+        splitLp.topMargin = dp(ctx, (isLand || compactH) ? 6 : 8);
+        root.addView(bodyScroll, splitLp);
 
         LinearLayout presetPane = new LinearLayout(ctx);
         presetPane.setOrientation(LinearLayout.VERTICAL);
@@ -542,23 +544,30 @@ public final class OptionsSheet {
         done.setTextColor(0xFFFFFFFF);
         done.setGravity(Gravity.CENTER);
         done.setBackgroundResource(R.drawable.bg_btn_primary);
-        done.setMinHeight(dp(ctx, isLand ? 40 : 46));
+        done.setMinHeight(dp(ctx, (isLand || compactH) ? 40 : 46));
         int vPad = dp(ctx, isLand ? 9 : 12);
         done.setPadding(dp(ctx, 16), vPad, dp(ctx, 16), vPad);
         LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
-        blp.topMargin = dp(ctx, isLand ? 10 : 14);
+        blp.topMargin = dp(ctx, (isLand || compactH) ? 8 : 14);
         root.addView(done, blp);
         PressAnim.apply(done);
         done.setOnClickListener(v -> dialog.dismiss());
 
-        dialog.setContentView(scroll);
+        dialog.setContentView(root);
         rebindSettings(state, pillRows, pillLabels, pillChecks,
                 pillDefaultColors, chipViews, chipNames, chipSizes,
                 formatHintView);
         styleAsCenteredWithMaxWidth(dialog,
                 isLand ? MAX_SETTINGS_LAND_WIDTH_DP : MAX_DIALOG_WIDTH_DP);
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setLayout(
+                    Math.min(dm.widthPixels - dp(ctx, 24),
+                            dp(ctx, isLand ? MAX_SETTINGS_LAND_WIDTH_DP : MAX_DIALOG_WIDTH_DP)),
+                    Math.min(LinearLayout.LayoutParams.WRAP_CONTENT,
+                            Math.round(dm.heightPixels * 0.88f)));
+        }
         dialog.show();
     }
 
@@ -734,7 +743,8 @@ public final class OptionsSheet {
             confirm.setBackgroundResource(R.drawable.bg_btn_primary);
             confirm.setTextColor(0xFFFFFFFF);
         } else {
-            confirm.setBackgroundResource(R.drawable.bg_btn_primary);
+            confirm.setBackgroundResource(R.drawable.bg_btn_safe);
+            confirm.setTextColor(0xFFF2F4F7);
         }
         PressAnim.apply(cancel);
         PressAnim.apply(confirm);
@@ -757,12 +767,20 @@ public final class OptionsSheet {
 
     /** Non-compact modal with a scrollable body for long text. */
     public static void showInfo(Context ctx, String title, String body) {
-        showInfo(ctx, title, body, null, null);
+        showInfo(ctx, title, body, null, null, false, null);
     }
 
     /** Same, with an optional external link rendered below the body. */
     public static void showInfo(Context ctx, String title, String body,
                                 String linkLabel, String linkUrl) {
+        showInfo(ctx, title, body, linkLabel, linkUrl, false, null);
+    }
+
+    /** Adds the Google UMP privacy-options entry point when required. */
+    public static void showInfo(Context ctx, String title, String body,
+                                String linkLabel, String linkUrl,
+                                boolean showPrivacyOptions,
+                                Runnable onPrivacyOptions) {
         Dialog dialog = new Dialog(ctx, R.style.TakeOneCenterDialog);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         View root = LayoutInflater.from(ctx).inflate(R.layout.dialog_privacy, null);
@@ -790,6 +808,15 @@ public final class OptionsSheet {
             });
         } else {
             link.setVisibility(View.GONE);
+        }
+        TextView privacyOptions = root.findViewById(R.id.privacyOptionsBtn);
+        if (privacyOptions != null) {
+            if (showPrivacyOptions && onPrivacyOptions != null) {
+                privacyOptions.setVisibility(View.VISIBLE);
+                privacyOptions.setOnClickListener(v -> onPrivacyOptions.run());
+            } else {
+                privacyOptions.setVisibility(View.GONE);
+            }
         }
         root.findViewById(R.id.privacyOk)
                 .setOnClickListener(v -> dialog.dismiss());
@@ -824,9 +851,10 @@ public final class OptionsSheet {
 
         FrameLayout iconBg = root.findViewById(R.id.resultIconBg);
         ImageView icon = root.findViewById(R.id.resultIcon);
-        iconBg.setBackgroundResource(R.drawable.bg_icon_danger);
+        iconBg.setBackgroundResource(success
+                ? R.drawable.bg_icon_success : R.drawable.bg_icon_danger);
         icon.setImageResource(success ? R.drawable.ic_check : R.drawable.ic_close);
-        icon.setColorFilter(0xFFFF3B30);
+        icon.setColorFilter(success ? 0xFF4ADE80 : 0xFFFF3B30);
 
         ((TextView) root.findViewById(R.id.resultTitle))
                 .setText(compactTwoWords(title));
@@ -965,17 +993,34 @@ public final class OptionsSheet {
         lp.height = WindowManager.LayoutParams.WRAP_CONTENT;
         lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
         lp.x = 0;
-        lp.y = dp(ctx, 16);
+        lp.y = dp(ctx, 84);
         w.setAttributes(lp);
         View decor = w.getDecorView();
         if (decor != null) decor.setPadding(0, 0, 0, 0);
     }
 
     public static void styleAsCentered(Dialog dialog) {
-        styleAsCenteredWithMaxWidth(dialog, MAX_DIALOG_WIDTH_DP);
+        styleCentered(dialog, MAX_DIALOG_WIDTH_DP, 330, 380);
+    }
+
+    /** Wider centred dialog for the analyser menus and their result windows. */
+    public static void styleAsWideCentered(Dialog dialog) {
+        styleCentered(dialog, 480, 420, 560);
     }
 
     public static void styleAsCenteredWithMaxWidth(Dialog dialog, int maxWidthDp) {
+        styleCentered(dialog, maxWidthDp, 330, 380);
+    }
+
+    private static void capScroll(View view, Context ctx, int capDp) {
+        if (view == null || view.getLayoutParams() == null) return;
+        ViewGroup.LayoutParams lp = view.getLayoutParams();
+        lp.height = dp(ctx, capDp);
+        view.setLayoutParams(lp);
+    }
+
+    private static void styleCentered(Dialog dialog, int maxWidthDp,
+                                      int portraitCapDp, int landscapeCapDp) {
         Window w = dialog.getWindow();
         if (w == null) return;
         Context ctx = dialog.getContext();
@@ -984,15 +1029,22 @@ public final class OptionsSheet {
         w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
         w.setDimAmount(0.62f);
         WindowManager.LayoutParams lp = w.getAttributes();
-        int cappedDp = Math.min(maxWidthDp, isLand ? 380 : 330);
+        int cappedDp = Math.min(maxWidthDp,
+                isLand ? landscapeCapDp : portraitCapDp);
         int maxW = dp(ctx, cappedDp);
-        lp.width = Math.min(Math.round(dm.widthPixels * 0.84f), maxW);
+        lp.width = Math.min(Math.round(dm.widthPixels * 0.9f), maxW);
         lp.height = WindowManager.LayoutParams.WRAP_CONTENT;
         lp.gravity = Gravity.CENTER;
         lp.horizontalMargin = 0f;
         w.setAttributes(lp);
         View decor = w.getDecorView();
         if (decor != null) {
+            int screenHdp = Math.round(dm.heightPixels
+                    / Math.max(1f, dm.density));
+            int capDp = Math.max(90, Math.min(
+                    isLand ? 150 : 260, screenHdp - 300));
+            capScroll(decor.findViewById(R.id.optScroll), ctx, capDp);
+            capScroll(decor.findViewById(R.id.privacyScroll), ctx, capDp);
             int vPad = dp(ctx, isLand ? 8 : 16);
             decor.setPadding(0, vPad, 0, vPad);
         }

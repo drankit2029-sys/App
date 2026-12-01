@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Standard & tall phone defaults (>= 560dp tall, e.g. 720x1280, 1080x2400) -->
+<resources>
+    <!-- Shared FAB bar -->
+    <dimen name="fab_wrap_size">88dp</dimen>
+    <dimen name="fab_core_size">64dp</dimen>
+    <dimen name="fab_icon_size">28dp</dimen>
+    <dimen name="fab_stop_size">64dp</dimen>
+    <dimen name="fab_stop_icon_size">26dp</dimen>
+    <dimen name="fab_bar_margin_bottom">18dp</dimen>
+
+    <!-- Studio vertical budget -->
+    <dimen name="studio_root_pad_bottom">114dp</dimen>
+    <dimen name="studio_topbar_btn_size">48dp</dimen>
+    <dimen name="studio_topbar_pad_v">6dp</dimen>
+    <dimen name="studio_settings_height">40dp</dimen>
+    <dimen name="studio_panel_min_h">180dp</dimen>
+    <dimen name="studio_db_meter_h">168dp</dimen>
+    <dimen name="studio_waveform_h">64dp</dimen>
+    <dimen name="studio_editor_strip_h">32dp</dimen>
+    <dimen name="studio_editor_chip_h">28dp</dimen>
+    <dimen name="studio_timer_size">38sp</dimen>
+    <dimen name="studio_timer_margin_top">6dp</dimen>
+    <dimen name="studio_recstrip_margin_top">8dp</dimen>
+
+    <!-- Library vertical budget -->
+    <dimen name="lib_chip_height">48dp</dimen>
+    <dimen name="lib_chip_pad_top">12dp</dimen>
+    <dimen name="lib_list_pad_bottom">130dp</dimen>
+    <dimen name="lib_empty_pad_bottom">32dp</dimen>
+
+    <!-- Dialogs -->
+    <dimen name="dialog_pad">20dp</dimen>
+    <dimen name="dialog_title_size">18sp</dimen>
+    <dimen name="dialog_pill_pad_v">12dp</dimen>
+</resources>
