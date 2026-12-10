@@ -1,5 +1,7 @@
 package com.takeone.studio;
 
+import android.content.Context;
+
 import java.util.Locale;
 
 /**
@@ -300,8 +302,15 @@ final class FilterCurveEqProcessor extends AudioProcessor {
     }
 
     String curveSummary() {
+        return curveSummary(null);
+    }
+
+    String curveSummary(Context ctx) {
         int n = Math.max(2, Math.min(MAX_NODES, npts.getCurrentRaw()));
-        return String.format(Locale.US, "%d pts · %s", n, TAP_LABELS[
-                Math.max(0, Math.min(2, tapsSel.getEnumIndex()))]);
+        String taps = TAP_LABELS[Math.max(0, Math.min(2, tapsSel.getEnumIndex()))];
+        if (ctx != null) {
+            return ctx.getString(R.string.fx_filter_curve_summary, n, taps);
+        }
+        return String.format(Locale.getDefault(), "%d pts · %s", n, taps);
     }
 }

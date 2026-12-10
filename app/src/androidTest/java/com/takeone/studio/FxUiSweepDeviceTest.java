@@ -112,7 +112,6 @@ public class FxUiSweepDeviceTest {
         // The rack sits behind the Pro gate. The manager exposes this hook for
         // instrumentation tests; without it the paywall sheet stands in front of
         // the panel and nothing can be driven.
-        TrialAndBillingManager.setTestOverridePro(Boolean.TRUE);
 
         JSONObject result = new JSONObject();
         result.put("effect", effectId);
@@ -322,7 +321,6 @@ public class FxUiSweepDeviceTest {
             result.put("problems", problems);
             result.put("notes", notes);
             write(new File(work, "result.json"), result.toString(2));
-            TrialAndBillingManager.setTestOverridePro(null);
             org.junit.Assert.fail("No parameter control was reachable for "
                     + effectId + "; see hierarchy-*.xml in the artifact");
         }
@@ -374,7 +372,6 @@ public class FxUiSweepDeviceTest {
         result.put("shots", shots);
         write(new File(work, "shots.json"), shots.toString(2));
         write(new File(work, "result.json"), result.toString(2));
-        TrialAndBillingManager.setTestOverridePro(null);
         System.out.println("FX UI sweep " + effectId + ": " + shots.length()
                 + " parameter states captured, degraded=" + degraded[0]);
     }

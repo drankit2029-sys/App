@@ -298,6 +298,7 @@ public class Stage3DeepAuditFixTest {
         assertTrue("The FX rack must be open", frag.isFxPanelOpen());
         // Stop commits the rack to the selected region.
         frag.applyEffectsToSelection();
+        awaitFxApply(frag);
 
         // 2) The source audio now carries the bake and the rack preserves the
         //    user's added effects while marking the audio as baked.
@@ -317,5 +318,16 @@ public class Stage3DeepAuditFixTest {
         assertEquals("Outer take must stay dry", 0.20f, peakFirstQuarter, 0.03f);
         assertEquals("Selected region must be baked exactly once (+6 dB)",
                 0.40f, peakMiddleHalf, 0.05f);
+    }
+
+    private static void awaitFxApply(StudioFragment frag) throws Exception {
+        long deadline = System.currentTimeMillis() + 5000L;
+        while (frag.isFxPanelOpen() && System.currentTimeMillis() < deadline) {
+            org.robolectric.shadows.ShadowLooper.idleMainLooper();
+            Robolectric.flushForegroundThreadScheduler();
+            Thread.sleep(10L);
+        }
+        org.robolectric.shadows.ShadowLooper.idleMainLooper();
+        Robolectric.flushForegroundThreadScheduler();
     }
 }

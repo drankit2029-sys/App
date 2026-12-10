@@ -7,7 +7,6 @@
       StudioFragment call graph fans out enough to make lintAnalyzeDebug run forever
       (CI: 40min-2h+). These three IDs share that visitor; severity=ignore makes
       Configuration.isEnabled() false so the detector never runs.
-      See tests.txt §37.
     -->
     <issue id="FragmentLiveDataObserve" severity="ignore" />
     <issue id="FragmentBackPressedCallback" severity="ignore" />

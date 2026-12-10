@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Refined dark hardware console surface for Teleprompter and FX Rack panels. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <gradient
+        android:angle="270"
+        android:startColor="@color/fx_rack_bg_top"
+        android:endColor="@color/fx_rack_bg_bottom"
+        android:type="linear" />
+    <corners android:radius="20dp" />
+    <stroke android:width="1dp" android:color="@color/fx_rack_border" />
+</shape>

@@ -181,7 +181,8 @@ public class StudioFlowTest {
                 Thread.sleep(600);
                 assertEquals("preset switched on a fixed-geometry session",
                         RecordPreset.MEMO.id, RecordPreset.load(ctx).id);
-                a.runOnUiThread(a::onBackPressed);
+                a.runOnUiThread(() -> ((androidx.activity.ComponentActivity) a)
+                        .getOnBackPressedDispatcher().onBackPressed());
                 InstrumentationRegistry.getInstrumentation()
                         .waitForIdleSync();
             } finally {

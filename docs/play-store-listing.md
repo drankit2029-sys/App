@@ -1,7 +1,7 @@
-# TakeOne — Google Play Listing Package
+# TakeOne — Google Play Listing & Launch Checklist
 
-Everything to paste into Play Console, plus assets still owed before pressing
-“Submit for review”.
+Everything to paste into Play Console, aligned 100% with TakeOne's free,
+ad-supported release (Google AdMob + Google UMP consent management).
 
 ## App identity
 
@@ -11,12 +11,13 @@ Everything to paste into Play Console, plus assets still owed before pressing
 | Developer / support email | Noxedus2008@gmail.com |
 | App name | TakeOne (`com.takeone.studio`) |
 | Default language | English (United States) |
-| Category | Tools (alt. Video Players & Editors) |
+| Category | Tools (alt. Music & Audio) |
 | Tags | audio editor, voice recorder, voice memo, teleprompter, audio converter |
-| Content rating | **Everyone** — no objectionable content; declares ads |
-| Pricing | Free, with optional IAP (TakeOne Pro) |
-| In-app ads | **Yes** (Google AdMob, consent-gated; never during recording/playback) |
-| In-app purchases | **Yes** (TakeOne Pro monthly subscription `takeone_pro_monthly`, one-time lifetime `takeone_pro_lifetime`) |
+| Content rating | **Everyone** — no objectionable content; declares ads (`MAX_AD_CONTENT_RATING_PG`) |
+| Pricing | **Free** (100% ad-supported, no in-app purchases) |
+| In-app ads | **Yes** (Google AdMob, UMP consent-gated for personalized/non-personalized/limited ads; muted globally; never during recording/playback) |
+| In-app purchases | **No** |
+| Developer website | https://drankit2029-sys.github.io/App/ |
 | Privacy policy URL | https://drankit2029-sys.github.io/App/privacy-policy.html |
 | Feature graphic | `store-assets/play-store-feature-1024x500.png` (1024×500) |
 | Listing icon | `store-assets/play-store-icon-512.png` (512×512) |
@@ -27,88 +28,80 @@ Ready-to-paste files live in `fastlane/metadata/android/en-US/`:
 
 - **Title (30/30):** `TakeOne: Voice Studio Recorder`
 - **Short description (75/80):** Studio-quality voice recorder with on-device FX, teleprompter, and library.
-- **Full description:** see `fastlane/metadata/android/en-US/full_description.txt`
+- **Full description:** see `fastlane/metadata/android/en-US/full_description.txt` (export formats: WAV32/WAV24/WAV16, FLAC, M4A, Opus & AMR (Android 8.0+))
+- **Release notes (`versionCode 4`):** see `fastlane/metadata/android/en-US/changelogs/4.txt`
 
-Suggested tags/search keywords: recorder, voice, audio, teleprompter, podcast,
-interview, memos, noise reduction, compressor, reverb, mastering, export, mp3,
-wav.
+## Data Safety (Google Play Console — Play SDK Index Aligned)
 
-## Screenshots (Play Console “Graphics” section)
-
-Ads are present in **none** of these (Pro entitlement suppresses them). Four
-listing screenshots per device class live in `store-assets/screenshots/<class>/`:
-
-| Device class | Min required | Our assets (via CI run) |
-|---|---|---|
-| Compact phone (720×1280, portrait) | 2 phone screenshots | `store-assets/screenshots/compact_phone_720x1280/` |
-| Normal phone (1080×2400, portrait) | — | `store-assets/screenshots/normal_phone_1080x2400/` |
-| 7-inch tablet (1200×1920, portrait) | 2 tablet screenshots | `store-assets/screenshots/tablet_7in_1200x1920/` |
-| 10-inch tablet (1600×2560, landscape) | 2 tablet screenshots | `store-assets/screenshots/tablet_10in_1600x2560/` |
-
-Screens: library (populated, favourites, varied take lengths) → studio with
-whole-file selection → FX rack with Voice Polish preset applied → teleprompter
-main view. All with Pro entitlement so **zero ad surfaces** appear.
-
-## Data Safety (Google Play Console)
-
-Fill the form using these answers (truthful as of v1.3.0):
+TakeOne itself collects **zero** user audio, scripts, or personal data.
+Because the app bundles `com.google.android.gms:play-services-ads` (AdMob) and
+`com.google.android.ump:user-messaging-platform`, declare the following SDK data
+types accurately so Play Console's automated SDK check passes without warning:
 
 | Question | Answer |
 |---|---|
-| Does your app collect or share any of the required user data types? | **Yes** |
-| Is all of the user data encrypted in transit? | **Yes** (AdMob requests use HTTPS) |
-| Data types collected/shared | **Device or other IDs** (advertising ID — used by Google AdMob, only with consent; shared) |
-| Does any collected data get shared with third parties? | **Yes** (ad identifier to Google) |
-| Can users request deletion? | **Yes** — uninstall deletes everything |
-| Is the data collection optional? | **Yes** — EEA/UK/CH users choose via consent form; other regions via system ad settings |
-| Is data used for personalization, ads? | **Yes** (non-personalized ads served to consent-refusing users) |
-| Any audio/recordings recorded in the app collected? | **No** |
+| Does your app collect or share any of the required user data types? | **Yes** (via Google AdMob SDK only) |
+| Is all of the user data collected by your app encrypted in transit? | **Yes** (HTTPS) |
+| Do you provide a way for users to request that their data is deleted? | **No** (no user accounts; all local files deleted on uninstall) |
+| **Device or other IDs** (Advertising ID / App Set ID) | Collected & Shared · Required for baseline ad serving/fraud prevention (personalization is optional via UMP/NPA) · Purposes: Advertising or marketing, Analytics, Fraud prevention & compliance |
+| **Approximate location** (inferred from IP by AdMob) | Collected & Shared · Required for baseline ad serving/fraud prevention · Purposes: Advertising or marketing, Analytics, Fraud prevention & compliance |
+| **App activity → App interactions** (ad impressions/clicks) | Collected & Shared · Required for ad measurement/fraud prevention · Purposes: Advertising or marketing, Analytics, Fraud prevention & compliance |
+| **App info and performance → Crash logs & Diagnostics** (AdMob SDK diagnostics) | Collected & Shared · Required for SDK stability/fraud prevention · Purposes: Analytics, Fraud prevention & compliance |
+| **Audio / Voice recordings / Files & docs** | **Not collected, not shared** (100% on-device) |
 | Account required? | **No** |
 
-Pro users who don’t consent: ads never load (ad container is hidden when
-entitled), so no ad-related data leaves the device in that mode.
+## Advertising ID Declaration (Play Console → App content)
+
+- **Does your app use advertising ID?** **Yes**
+- **Why?** **Advertising or marketing** and **Analytics** (Google AdMob).
+- Manifest explicitly declares `com.google.android.gms.permission.AD_ID` and strips optional Privacy Sandbox permissions (`ACCESS_ADSERVICES_*`).
 
 ## Content rating (IARC questionnaire)
 
 - Violence / sexual content / language / controlled substances / gambling: **No**
-- User interaction (chat, sharing of audio via external apps): **Yes** — user can
-  share exported files via the Android share sheet (files only, no chat).
-- Unsupervised sharing of user creations to others: **Yes**
-- Digital purchases / real money: **Yes**
+- User interaction (chat, sharing of audio via external apps): **No** in-app social/chat; users may export/share local files via Android's system share sheet.
+- Digital purchases / real money: **No**
 - Ads: **Yes**
 - Content generated by AI: **No**
+- Expected outcome: **Everyone** (ESRB Everyone, PEGI 3, USK 0).
 
-Expected outcome: **Everyone** (ESRB Everyone, PEGI 3, USK 0).
+## Target Audience & Children
+
+- Target age group: **13+ / 16+ / 18+** (NOT directed at children under 13).
+- `TAG_FOR_CHILD_DIRECTED_TREATMENT_FALSE`, `TAG_FOR_UNDER_AGE_OF_CONSENT_FALSE`, and `MAX_AD_CONTENT_RATING_PG` are enforced in `AdMobManager`.
 
 ## Permissions declared
 
-`RECORD_AUDIO`, `FOREGROUND_SERVICE_MICROPHONE`, `FOREGROUND_SERVICE_DATA_SYNC`,
-`FOREGROUND_SERVICE`, `POST_NOTIFICATIONS`, `WAKE_LOCK`, `MODIFY_AUDIO_SETTINGS`,
-`BLUETOOTH_CONNECT` (runtime-gated), `com.android.vending.BILLING`,
-`com.google.android.gms.permission.AD_ID` (manifest merged by SDK) —
-`BLUETOOTH_CONNECT` only when a BT mic is present; `WRITE_EXTERNAL_STORAGE`
-essentials are capped at `maxSdkVersion=28`.
+- `INTERNET`, `ACCESS_NETWORK_STATE`, `com.google.android.gms.permission.AD_ID` (AdMob + UMP)
+- `RECORD_AUDIO`, `MODIFY_AUDIO_SETTINGS`, `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_MICROPHONE`, `FOREGROUND_SERVICE_MEDIA_PROCESSING`, `POST_NOTIFICATIONS`, `WAKE_LOCK`
+- `BLUETOOTH` (`maxSdkVersion=30`), `BLUETOOTH_CONNECT` (runtime-gated for Bluetooth mics)
 
-## Steps still needed (Console, after this branch merges)
+## Production AdMob Wiring (`admob.properties`)
 
-1. Create/access the AdMob app entry; add 4 ad units (Native advanced, anchored
-   adaptive banner, interstitial, App open) — see AdMobManager usage.
-2. Upload icon (click **Graphics**), feature graphic, screenshots.
-3. Paste text from `fastlane/metadata/android/en-US/`.
-4. Set Data Safety, IARC questionnaire exactly as above.
-5. Declare privacy policy URL in App content → Privacy policy.
-6. Upload the release AAB (`app-release.aab`), signed with your real keystore
-   (replace the CI-test-key APKs — they cannot be published).
-7. Run the internal-testing track first; verify install + entitlement restore.
-8. If targeting EEA/UK/CH: publish the UMP consent message in AdMob first.
+Create a gitignored `admob.properties` file in the repo root (or export `TAKEONE_ADMOB_*` env vars) before running `./gradlew bundleRelease`:
 
-## Release build checklist
+```properties
+admobAppId=ca-app-pub-XXXXXXXXXXXXXXXX~YYYYYYYYYY
+admobNativeAdUnitId=ca-app-pub-XXXXXXXXXXXXXXXX/1111111111
+admobBannerAdUnitId=ca-app-pub-XXXXXXXXXXXXXXXX/2222222222
+admobInterstitialAdUnitId=ca-app-pub-XXXXXXXXXXXXXXXX/3333333333
+admobAppOpenAdUnitId=ca-app-pub-XXXXXXXXXXXXXXXX/4444444444
+```
 
-- [x] Release APK/AAB build green via CI (unit tests, lint, instrumentation, device tests)
-- [ ] Sign with production keystore (do NOT publish the CI-test-key build)
-- [x] Ads suppressed in screenshots (Pro entitlement demo path)
-- [x] Privacy policy hosted and linked from the app (Privacy & Data → View full policy online)
-- [ ] Real ad units wired into the release constants
-- [ ] AdMob account linked & review approved
-- [ ] Data Safety + IARC completed (answers above)
-- [ ] AAB uploaded, internal testing, pre-launch report reviewed
+`app/build.gradle` enforces `verifyReleaseAdMobIds` so `bundleRelease` / `assembleRelease` refuses to build with Google's test IDs (`ca-app-pub-3940256099942544`) unless `-PallowTestAdMobIds=true` is explicitly passed for CI dry-runs.
+
+## Pre-Submission Checklist
+
+- [x] UMP Consent SDK (`3.1.0`) integrated with EEA/UK/CH & US state Privacy Options form
+- [x] Audio-safe ads (`setAppMuted(true)`, `setAppVolume(0f)`), zero ads during recording/playback
+- [x] Policy-compliant Native Ad (`Ad` badge, `AdChoices` clearance, no app-icon substitution)
+- [x] Policy-compliant Interstitials (60s cooldown, never launched over system Share Sheet)
+- [x] App Open ad suppressed when returning from SAF folder/import pickers and Share Sheet
+- [x] ProGuard/R8 rules for AdMob + UMP (`com.google.android.ump.**`)
+- [x] Verified `app-ads.txt` at developer website root (`https://drankit2029-sys.github.io/app-ads.txt`) live (HTTP 200) with production publisher ID `pub-6974413429688784`
+- [ ] Complete Play Console Foreground Service declarations for `microphone` (`RecordingService`: user-initiated audio capture with persistent notification) and `mediaProcessing` (`FOREGROUND_SERVICE_MEDIA_PROCESSING` on `ConversionService`, with `shortService` fallback on Android 14: user-initiated audio conversion/export; WorkManager recovery runs in-process without FGS)
+- [x] Targets Android 16 (`compileSdk 36`, `targetSdk 36`) and strips `android.permission.ACCESS_ADSERVICES_*`
+- [ ] Publish updated `docs/privacy-policy.html` to GitHub Pages (`https://drankit2029-sys.github.io/App/privacy-policy.html`)
+- [ ] Publish European regulations + US state regulations UMP messages in AdMob Console (Privacy & messaging)
+- [ ] Add production AdMob IDs in `admob.properties` and production keystore in `keystore.properties`
+- [ ] Build signed `app-release.aab` (`./gradlew bundleRelease`), upload to Internal/Closed Testing, and verify Pre-Launch Report

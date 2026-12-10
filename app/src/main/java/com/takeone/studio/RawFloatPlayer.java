@@ -4,10 +4,13 @@ import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioTrack;
 import android.os.Build;
+import android.os.Looper;
 import android.os.SystemClock;
 
 import java.io.File;
 import java.io.RandomAccessFile;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * Plays a 32-bit float WAV straight through {@link AudioTrack} with:
@@ -28,10 +31,18 @@ public final class RawFloatPlayer {
         void onDone(boolean completed);
     }
 
+    private static final ExecutorService CLEANUP_EXEC =
+            Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "takeone-raw-cleanup");
+                t.setDaemon(true);
+                return t;
+            });
+
     private static final Object WARM_LOCK = new Object();
     private static AudioTrack warmTrack;
     private static int warmChannels;
     private static volatile boolean warmingSpeaker;
+    private static int warmGeneration = 0;
 
     /**
      * Pre-warms the hardware speaker sink on a background thread when the user
@@ -39,6 +50,7 @@ public final class RawFloatPlayer {
      */
     public static void warmUpSpeaker(final int channels) {
         final int ch = channels == 1 ? 1 : 2;
+        final int myGen;
         synchronized (WARM_LOCK) {
             if (warmTrack != null && warmChannels == ch
                     && warmTrack.getState() == AudioTrack.STATE_INITIALIZED) {
@@ -46,6 +58,7 @@ public final class RawFloatPlayer {
             }
             if (warmingSpeaker) return;
             warmingSpeaker = true;
+            myGen = warmGeneration;
         }
         new Thread(() -> {
             AudioTrack built = null;
@@ -70,6 +83,10 @@ public final class RawFloatPlayer {
             synchronized (WARM_LOCK) {
                 warmingSpeaker = false;
                 if (built != null) {
+                    if (myGen != warmGeneration) {
+                        try { built.release(); } catch (Throwable ignored) {}
+                        return;
+                    }
                     if (warmTrack != null) {
                         try { warmTrack.release(); } catch (Throwable ignored) {}
                     }
@@ -82,6 +99,7 @@ public final class RawFloatPlayer {
 
     public static void releaseWarmSpeaker() {
         synchronized (WARM_LOCK) {
+            warmGeneration++;
             if (warmTrack != null) {
                 try { warmTrack.stop(); } catch (Throwable ignored) {}
                 try { warmTrack.release(); } catch (Throwable ignored) {}
@@ -114,13 +132,16 @@ public final class RawFloatPlayer {
     private final Listener listener;
 
     private Thread thread;
+    private Thread lastStoppingThread;
     private volatile boolean stop;
     private volatile boolean paused;
     private volatile long startFramePos;
     private volatile long framePos;
     private volatile long maxReportedFrame;
     private volatile long playStartedRealtimeMs;
+    private final Object trackLock = new Object();
     private volatile AudioTrack activeTrack;
+    private boolean trackReleased;
     private volatile long generation;
     private volatile DspChain dspChain;
     private volatile long stopAtFrame = -1;
@@ -154,58 +175,78 @@ public final class RawFloatPlayer {
         return totalFrames * 1000L / RecordingEngine.SAMPLE_RATE;
     }
 
-    public synchronized void play() {
+    public void play() {
         playFrom(framePos);
     }
 
-    public synchronized void playFrom(long frame) {
-        stopLocked();
-        stop = false;
-        paused = false;
-        stopAtFrame = -1;
-        offlineOutFrames = 0;
-        framePos = Math.max(0, Math.min(totalFrames, frame));
-        startFramePos = framePos;
-        maxReportedFrame = framePos;
-        playStartedRealtimeMs = SystemClock.elapsedRealtime();
-        generation++;
-        thread = new Thread(this::run, "takeone-raw-preview");
-        thread.start();
+    public void playFrom(long frame) {
+        Thread toJoin;
+        synchronized (this) {
+            toJoin = stopLocked();
+            stop = false;
+            paused = false;
+            stopAtFrame = -1;
+            offlineOutFrames = 0;
+            framePos = Math.max(0, Math.min(totalFrames, frame));
+            startFramePos = framePos;
+            maxReportedFrame = framePos;
+            playStartedRealtimeMs = SystemClock.elapsedRealtime();
+            final long gen = ++generation;
+            startPlaybackThreadLocked(gen);
+        }
+        joinStoppingThreadOutsideLock(toJoin);
     }
 
     /** Play a specific frame range `[startFrame, endFrame)` (e.g. selection preview). */
-    public synchronized void playRange(long startFrame, long endFrame) {
-        stopLocked();
-        stop = false;
-        paused = false;
-        framePos = Math.max(0, Math.min(totalFrames, startFrame));
-        startFramePos = framePos;
-        maxReportedFrame = framePos;
-        offlineOutFrames = 0;
-        playStartedRealtimeMs = SystemClock.elapsedRealtime();
-        stopAtFrame = (endFrame > framePos && endFrame <= totalFrames)
-                ? endFrame : -1;
-        generation++;
-        thread = new Thread(this::run, "takeone-raw-preview");
+    public void playRange(long startFrame, long endFrame) {
+        Thread toJoin;
+        synchronized (this) {
+            toJoin = stopLocked();
+            stop = false;
+            paused = false;
+            framePos = Math.max(0, Math.min(totalFrames, startFrame));
+            startFramePos = framePos;
+            maxReportedFrame = framePos;
+            offlineOutFrames = 0;
+            playStartedRealtimeMs = SystemClock.elapsedRealtime();
+            stopAtFrame = (endFrame > framePos && endFrame <= totalFrames)
+                    ? endFrame : -1;
+            final long gen = ++generation;
+            startPlaybackThreadLocked(gen);
+        }
+        joinStoppingThreadOutsideLock(toJoin);
+    }
+
+    private void startPlaybackThreadLocked(final long gen) {
+        final Thread prev = lastStoppingThread;
+        thread = new Thread(() -> run(gen, prev), "takeone-raw-preview");
         thread.start();
     }
 
-    public synchronized void pause() {
-        long cur = positionFrames();
-        paused = true;
-        stopLocked();
-        framePos = cur;
-        startFramePos = cur;
-        maxReportedFrame = cur;
-        level = 0f;
+    public void pause() {
+        Thread toJoin;
+        synchronized (this) {
+            long cur = positionFrames();
+            paused = true;
+            toJoin = stopLocked();
+            framePos = cur;
+            startFramePos = cur;
+            maxReportedFrame = cur;
+            level = 0f;
+        }
+        joinStoppingThreadOutsideLock(toJoin);
     }
 
-    public synchronized void stop() {
-        stopLocked();
-        framePos = 0;
-        startFramePos = 0;
-        maxReportedFrame = 0;
-        level = 0f;
+    public void stop() {
+        Thread toJoin;
+        synchronized (this) {
+            toJoin = stopLocked();
+            framePos = 0;
+            startFramePos = 0;
+            maxReportedFrame = 0;
+            level = 0f;
+        }
+        joinStoppingThreadOutsideLock(toJoin);
     }
 
     /** Maps output-buffer playback frames onto source frames for time-stretched previews. */
@@ -250,47 +291,91 @@ public final class RawFloatPlayer {
         return positionFrames() * 1000L / RecordingEngine.SAMPLE_RATE;
     }
 
-    public synchronized void seekToMs(long ms) {
+    public void seekToMs(long ms) {
         long f = ms * RecordingEngine.SAMPLE_RATE / 1000L;
-        boolean wasPlaying = thread != null && !paused;
-        stopLocked();
-        framePos = Math.max(0, Math.min(totalFrames, f));
-        startFramePos = framePos;
-        maxReportedFrame = framePos;
-        if (wasPlaying) {
-            stop = false;
-            paused = false;
-            playStartedRealtimeMs = SystemClock.elapsedRealtime();
-            generation++;
-            thread = new Thread(this::run, "takeone-raw-preview");
-            thread.start();
+        Thread toJoin;
+        synchronized (this) {
+            boolean wasPlaying = thread != null && !paused;
+            toJoin = stopLocked();
+            framePos = Math.max(0, Math.min(totalFrames, f));
+            startFramePos = framePos;
+            maxReportedFrame = framePos;
+            if (wasPlaying) {
+                stop = false;
+                paused = false;
+                playStartedRealtimeMs = SystemClock.elapsedRealtime();
+                final long gen = ++generation;
+                startPlaybackThreadLocked(gen);
+            }
+        }
+        joinStoppingThreadOutsideLock(toJoin);
+    }
+
+    private boolean isCancelled(long gen) {
+        return stop || gen != generation;
+    }
+
+    private static void joinQuietly(Thread th) {
+        try {
+            th.join(800);
+        } catch (InterruptedException ignored) {}
+    }
+
+    private void joinStoppingThreadOutsideLock(Thread toJoin) {
+        if (Looper.myLooper() != Looper.getMainLooper()
+                && toJoin != null && toJoin != Thread.currentThread()) {
+            joinQuietly(toJoin);
+            synchronized (this) {
+                if (lastStoppingThread == toJoin) {
+                    lastStoppingThread = null;
+                }
+            }
         }
     }
 
-    private synchronized void stopLocked() {
+    private Thread stopLocked() {
         generation++;
         stop = true;
         paused = true;
         level = 0f;
-        AudioTrack t = activeTrack;
-        if (t != null) {
-            try {
-                t.pause();
-                t.flush();
-                t.stop();
-            } catch (Exception ignored) {}
+        synchronized (trackLock) {
+            AudioTrack t = activeTrack;
+            activeTrack = null;
+            if (t != null && !trackReleased) {
+                try {
+                    t.pause();
+                    t.flush();
+                    t.stop();
+                } catch (Exception ignored) {}
+            }
         }
         Thread th = thread;
         thread = null;
         if (th != null) {
-            try {
-                th.join(800);
-            } catch (InterruptedException ignored) {}
+            lastStoppingThread = th;
+            th.interrupt();
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                CLEANUP_EXEC.execute(() -> {
+                    joinQuietly(th);
+                    synchronized (RawFloatPlayer.this) {
+                        if (lastStoppingThread == th) {
+                            lastStoppingThread = null;
+                        }
+                    }
+                });
+                return null;
+            }
         }
+        return th;
     }
 
-    private void run() {
-        final long gen = generation;
+    private void run(final long gen, final Thread prevThread) {
+        if (prevThread != null && prevThread != Thread.currentThread()) {
+            joinQuietly(prevThread);
+        }
+        if (isCancelled(gen)) {
+            return;
+        }
         boolean completed = false;
         AudioTrack track = null;
         RandomAccessFile r = null;
@@ -307,9 +392,8 @@ public final class RawFloatPlayer {
             byte[] raw = new byte[buf.length * 4];
             java.nio.FloatBuffer fb = java.nio.ByteBuffer.wrap(raw)
                     .order(java.nio.ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
-            playStartedRealtimeMs = SystemClock.elapsedRealtime();
-            track.play();
-            activeTrack = track;
+            if (isCancelled(gen)) return;
+            boolean trackStarted = false;
             long writtenFrames = 0;
             DspChain preChain = this.dspChain;
             int fileSr = RecordingEngine.SAMPLE_RATE;
@@ -346,18 +430,43 @@ public final class RawFloatPlayer {
             }
             if (preChain != null && preChain.isActive()
                     && !preChain.offlineProcessors().isEmpty()) {
-                File offlineTmp = new File(file.getParentFile(),
+                File parentDir = file.getParentFile();
+                if (parentDir != null) {
+                    String prefix = file.getName() + ".live_offline_";
+                    File[] siblings = parentDir.listFiles();
+                    if (siblings != null) {
+                        long staleCutoff = System.currentTimeMillis() - 5L * 60_000L;
+                        for (File s : siblings) {
+                            if (s.isFile() && s.getName().startsWith(prefix)
+                                    && s.lastModified() < staleCutoff) {
+                                // noinspection ResultOfMethodCallIgnored
+                                s.delete();
+                            }
+                        }
+                    }
+                }
+                File offlineTmp = new File(parentDir,
                         file.getName() + ".live_offline_" + gen + ".wav");
                 try {
                     long renderedFrames = preChain.renderRegionToFile(
                             file, startFramePos, limitFrame,
-                            RecordingEngine.SAMPLE_RATE, offlineTmp);
+                            fileSr, offlineTmp);
                     if (renderedFrames > 0 && offlineTmp.exists()) {
+                        synchronized (this) {
+                            if (isCancelled(gen)) return;
+                            playStartedRealtimeMs = SystemClock.elapsedRealtime();
+                            synchronized (trackLock) {
+                                activeTrack = track;
+                                trackReleased = false;
+                            }
+                        }
+                        track.play();
+                        trackStarted = true;
                         offlineOutFrames = (int) Math.min(Integer.MAX_VALUE, renderedFrames);
                         try (RandomAccessFile offRaf = new RandomAccessFile(offlineTmp, "r")) {
                             Dsp.WavHeader oh = Dsp.parseWavHeader(offRaf);
                             long curOut = 0;
-                            while (!stop && curOut < renderedFrames) {
+                            while (!isCancelled(gen) && curOut < renderedFrames) {
                                 int want = (int) Math.min(1024L, renderedFrames - curOut);
                                 int totalSamples = want * channels;
                                 offRaf.seek(oh.dataStart + curOut * channels * 4L);
@@ -370,7 +479,7 @@ public final class RawFloatPlayer {
                                         .computeChunkPeak(buf, totalSamples);
                                 this.level = Math.min(1f, chunkPeak);
                                 int written = 0;
-                                while (written < totalSamples && !stop) {
+                                while (written < totalSamples && !isCancelled(gen)) {
                                     int n = track.write(buf, written,
                                             totalSamples - written,
                                             AudioTrack.WRITE_BLOCKING);
@@ -384,7 +493,7 @@ public final class RawFloatPlayer {
                                                 * (limitFrame - startFramePos));
                             }
                             offlineOutFrames = 0;
-                            if (!stop) {
+                            if (!isCancelled(gen)) {
                                 framePos = limitFrame;
                             }
                         }
@@ -396,7 +505,19 @@ public final class RawFloatPlayer {
                     }
                 }
             }
-            while (!stop && framePos < limitFrame) {
+            if (!trackStarted && framePos < limitFrame) {
+                synchronized (this) {
+                    if (isCancelled(gen)) return;
+                    playStartedRealtimeMs = SystemClock.elapsedRealtime();
+                    synchronized (trackLock) {
+                        activeTrack = track;
+                        trackReleased = false;
+                    }
+                }
+                track.play();
+                trackStarted = true;
+            }
+            while (!isCancelled(gen) && framePos < limitFrame) {
                 int want = (int) Math.min(1024, limitFrame - framePos);
                 long inStart = framePos + primedLatency;
                 int fromFile = (int) Math.max(0L,
@@ -428,7 +549,7 @@ public final class RawFloatPlayer {
                 this.level = Math.min(1f, chunkPeak);
 
                 int written = 0;
-                while (written < totalSamples && !stop) {
+                while (written < totalSamples && !isCancelled(gen)) {
                     int n = track.write(buf, written,
                             totalSamples - written,
                             AudioTrack.WRITE_BLOCKING);
@@ -438,13 +559,13 @@ public final class RawFloatPlayer {
                 framePos += want;
                 writtenFrames += want;
             }
-            if (!stop && framePos >= limitFrame && writtenFrames > 0) {
+            if (!isCancelled(gen) && framePos >= limitFrame && writtenFrames > 0) {
                 long drainStart = SystemClock.elapsedRealtime();
                 long maxDrainMs = Math.min(1500L,
                         (writtenFrames * 1000L / RecordingEngine.SAMPLE_RATE) + 350L);
                 long lastHead = -1;
                 long lastAdvanceAt = drainStart;
-                while (!stop) {
+                while (!isCancelled(gen)) {
                     long now = SystemClock.elapsedRealtime();
                     if (now - drainStart >= maxDrainMs) break;
                     long head = 0;
@@ -464,22 +585,29 @@ public final class RawFloatPlayer {
                         break;
                     }
                 }
-                if (!stop) {
+                if (!isCancelled(gen)) {
                     maxReportedFrame = limitFrame;
                     completed = true;
                 }
             }
         } catch (Exception ignored) {
         } finally {
-            this.level = 0f;
-            activeTrack = null;
-            if (track != null) {
-                try {
-                    track.stop();
-                } catch (Exception ignored) {}
-                try {
-                    track.release();
-                } catch (Exception ignored) {}
+            if (gen == generation) {
+                this.level = 0f;
+            }
+            synchronized (trackLock) {
+                if (activeTrack == track) {
+                    activeTrack = null;
+                    trackReleased = true;
+                }
+                if (track != null) {
+                    try {
+                        track.stop();
+                    } catch (Exception ignored) {}
+                    try {
+                        track.release();
+                    } catch (Exception ignored) {}
+                }
             }
             if (r != null) {
                 try {
@@ -487,6 +615,11 @@ public final class RawFloatPlayer {
                 } catch (Exception ignored) {}
             }
             ConversionJobs.endRawRead(file.getAbsolutePath());
+            synchronized (this) {
+                if (lastStoppingThread == Thread.currentThread()) {
+                    lastStoppingThread = null;
+                }
+            }
             if (gen == generation && listener != null) {
                 try {
                     listener.onDone(completed);

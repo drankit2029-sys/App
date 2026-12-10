@@ -66,14 +66,12 @@ public class TwoPaneAndResponsiveDeviceTest {
 
     @Before
     public void setUp() {
-        TrialAndBillingManager.setTestOverridePro(Boolean.TRUE);
         RecordingEngine.get().abortAndDelete();
     }
 
     @After
     public void tearDown() {
         RecordingEngine.get().abortAndDelete();
-        TrialAndBillingManager.setTestOverridePro(null);
     }
 
     private Activity launch() {
@@ -222,11 +220,13 @@ public class TwoPaneAndResponsiveDeviceTest {
             assertNotNull(fabStopWrap);
             if (main.isTwoPane()) {
                 FrameLayout sc = act.findViewById(R.id.studioContainer);
-                View host = act.findViewById(R.id.studioFragmentHost);
                 View tb = act.findViewById(R.id.transportBar);
-                assertNotNull(host);
-                assertTrue("transportBar must sit above studioFragmentHost in Z-order",
-                        sc.indexOfChild(tb) > sc.indexOfChild(host));
+                assertNotNull(sc);
+                assertNotNull(tb);
+                ViewGroup paneParent = (ViewGroup) sc.getParent();
+                assertNotNull(paneParent);
+                assertTrue("transportBar must sit above studioContainer in Z-order",
+                        paneParent.indexOfChild(tb) > paneParent.indexOfChild(sc));
             }
 
             // Start recording via fabWrap -> fabStopWrap should become visible!

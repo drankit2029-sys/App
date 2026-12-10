@@ -20,15 +20,13 @@ TELEPROMPTER BUILT IN
 
 LIBRARY & EXPORT
 • Organize, favourite, search and filter takes; import audio; export to
-  WAV32/WAV24/WAV16, FLAC, M4A, Opus or AMR; share straight from the app.
+  WAV32/WAV24/WAV16, FLAC, M4A, Opus & AMR (Android 8.0+); share straight from the app.
 
 PRIVACY FIRST
-• Audio never leaves your device. No cloud uploads, no accounts, no trackers.
+• Audio never leaves your device. No cloud uploads, no accounts, and no audio analytics.
   Ads are never shown during recording or playback.
-• Free tier: supported by thoughtful, interstitial-free-after-action ads.
-  Pro unlocks everything, forever, once.
-
-Privacy policy: https://drankit2029-sys.github.io/App/privacy-policy.html
+• 100% free with every Studio tool unlocked — supported by muted,
+  consent-managed ads.
 
 Privacy policy: https://drankit2029-sys.github.io/App/privacy-policy.html
 If you have any questions, contact: Noxedus2008@gmail.com

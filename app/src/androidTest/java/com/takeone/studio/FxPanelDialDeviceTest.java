@@ -120,7 +120,6 @@ public class FxPanelDialDeviceTest {
 
         // The rack sits behind the Pro gate; the manager provides this override
         // for instrumentation tests.
-        TrialAndBillingManager.setTestOverridePro(Boolean.TRUE);
 
         JSONObject result = new JSONObject();
         result.put("effect", effectId);
@@ -232,7 +231,6 @@ public class FxPanelDialDeviceTest {
         result.put("problems", problems);
         write(new File(work, "result.json"), result.toString(2));
         write(new File(work, "shots.json"), steps.toString(2));
-        TrialAndBillingManager.setTestOverridePro(null);
         assertTrue("No parameter reached a verdict for " + effectId,
                 triedTotal > 0);
         System.out.println("FX panel verification " + effectId + ": "

@@ -42,7 +42,6 @@ public class UiMenusScreenshotTest {
         instr = InstrumentationRegistry.getInstrumentation();
         ctx = instr.getTargetContext();
         device = UiDevice.getInstance(instr);
-        TrialAndBillingManager.setTestOverridePro(Boolean.TRUE);
         AdMobManager.setTestOverrideAdsEnabled(Boolean.FALSE);
 
         String deviceId = arg("menuScreensDevice");

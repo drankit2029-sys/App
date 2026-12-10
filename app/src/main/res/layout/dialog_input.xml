@@ -3,7 +3,7 @@
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:background="@drawable/bg_modal"
-    android:elevation="16dp"
+    android:elevation="20dp"
     android:orientation="vertical"
     android:padding="20dp">
 
@@ -13,6 +13,8 @@
         android:layout_height="wrap_content"
         android:fontFamily="sans-serif-medium"
         android:gravity="center"
+        android:labelFor="@id/dialogInput"
+        android:text="@string/dialog_input_title_fallback"
         android:textColor="@color/text_primary"
         android:textSize="18sp" />
 
@@ -78,7 +80,8 @@
             android:fontFamily="sans-serif-medium"
             android:gravity="center"
             android:textColor="@color/text_secondary"
-            android:textSize="14sp" />
+            android:textSize="14sp"
+            android:foreground="@drawable/ripple_rounded_16" />
 
         <TextView
             android:id="@+id/dialogSave"
@@ -92,7 +95,8 @@
             android:fontFamily="sans-serif-medium"
             android:gravity="center"
             android:textColor="@color/white"
-            android:textSize="14sp" />
+            android:textSize="14sp"
+            android:foreground="@drawable/ripple_rounded_16" />
     </LinearLayout>
 
 </LinearLayout>

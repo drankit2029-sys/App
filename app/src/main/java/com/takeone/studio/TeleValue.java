@@ -5,10 +5,21 @@ import android.app.Dialog;
 import android.content.Context;
 import android.util.AttributeSet;
 import android.graphics.Color;
+import android.graphics.Rect;
+import android.graphics.Region;
 import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.InsetDrawable;
+import android.os.Build;
+import android.os.Bundle;
 import android.text.InputType;
+import android.util.ArrayMap;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.TouchDelegate;
+import android.view.accessibility.AccessibilityEvent;
+import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.Window;
@@ -17,6 +28,13 @@ import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import androidx.annotation.NonNull;
+import androidx.annotation.RequiresApi;
+import androidx.core.content.ContextCompat;
+import androidx.core.view.accessibility.AccessibilityNodeInfoCompat;
+
+import java.text.DecimalFormatSymbols;
+import java.text.NumberFormat;
 import java.util.Locale;
 
 /**
@@ -79,6 +97,7 @@ public class TeleValue extends LinearLayout {
         if (label != null) {
             label.setText(formatValueText(value));
         }
+        updateAccessibilityDescription();
     }
 
     /**
@@ -90,6 +109,7 @@ public class TeleValue extends LinearLayout {
         if (label != null) {
             label.setText(formatValueText(value));
         }
+        updateAccessibilityDescription();
     }
 
     public int getValueScale() {
@@ -115,14 +135,16 @@ public class TeleValue extends LinearLayout {
             return String.valueOf(v / valueScale);
         }
         double d = v / (double) valueScale;
+        Locale loc = Locale.getDefault();
+        String sep = String.valueOf(DecimalFormatSymbols.getInstance(loc).getDecimalSeparator());
         if (Math.abs((long) v) >= 10L * valueScale) {
-            String s = String.format(Locale.US, "%.1f", d);
-            if (s.endsWith(".0")) s = s.substring(0, s.length() - 2);
+            String s = String.format(loc, "%.1f", d);
+            if (s.endsWith(sep + "0")) s = s.substring(0, s.length() - 2);
             return s;
         }
-        String s = String.format(Locale.US, "%.2f", d);
-        while (s.contains(".") && (s.endsWith("0") || s.endsWith("."))) {
-            if (s.endsWith(".")) {
+        String s = String.format(loc, "%.2f", d);
+        while (s.contains(sep) && (s.endsWith("0") || s.endsWith(sep))) {
+            if (s.endsWith(sep)) {
                 s = s.substring(0, s.length() - 1);
                 break;
             }
@@ -160,7 +182,6 @@ public class TeleValue extends LinearLayout {
     private float dragStartPos;
     private long lastTapAt = -DOUBLE_TAP_MS - 1;
     private boolean compact;
-    private boolean autoNarrow;
     private Dialog keyboardDialog;
 
     public TeleValue(Context context) {
@@ -176,12 +197,14 @@ public class TeleValue extends LinearLayout {
     private void build(Context ctx) {
         setOrientation(VERTICAL);
         setGravity(Gravity.CENTER_HORIZONTAL);
+        setFocusable(true);
 
         caption = new TextView(ctx);
         caption.setTextSize(8.5f);
         caption.setGravity(Gravity.CENTER);
         caption.setTextColor(0xFF8A93A0);
         caption.setSingleLine(true);
+        caption.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         caption.setVisibility(GONE);
         addView(caption, new LayoutParams(LayoutParams.MATCH_PARENT,
                 LayoutParams.WRAP_CONTENT));
@@ -189,12 +212,19 @@ public class TeleValue extends LinearLayout {
         LinearLayout row = new LinearLayout(ctx);
         row.setOrientation(HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setBackgroundResource(R.drawable.bg_search);
-        row.setPadding(dp(ctx, 2), 0, dp(ctx, 2), 0);
+        row.setPadding(0, 0, 0, 0);
         controlRow = row;
+        applyControlRowBackground(dp(ctx, 26));
 
+        int touchSize = dp(ctx, 48);
         minus = button(ctx, "−");
         plus = button(ctx, "+");
+        minus.setMinWidth(touchSize);
+        minus.setMinHeight(touchSize);
+        plus.setMinWidth(touchSize);
+        plus.setMinHeight(touchSize);
+        applyStepperVisualSize(minus, dp(ctx, 24), touchSize, touchSize);
+        applyStepperVisualSize(plus, dp(ctx, 24), touchSize, touchSize);
 
         label = new TextView(ctx);
         label.setTextColor(0xFFF2F4F7);
@@ -202,21 +232,22 @@ public class TeleValue extends LinearLayout {
         label.setGravity(Gravity.CENTER);
         label.setSingleLine(true);
         label.setMaxLines(1);
-        label.setContentDescription("value");
+        label.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         // The system long-press listener is intentionally not used: Android
         // would schedule the keyboard as soon as the finger rests, even if the
         // user then begins a scrub. A value hold is detected below instead.
         label.setLongClickable(false);
 
-        row.addView(minus, new LayoutParams(dp(ctx, 26), dp(ctx, 24)));
+        row.addView(minus, new LayoutParams(touchSize, touchSize));
         LinearLayout.LayoutParams lp =
                 new LinearLayout.LayoutParams(0,
                         LayoutParams.WRAP_CONTENT, 1f);
         row.addView(label, lp);
-        row.addView(plus, new LayoutParams(dp(ctx, 26), dp(ctx, 24)));
+        row.addView(plus, new LayoutParams(touchSize, touchSize));
 
-        addView(row, new LayoutParams(LayoutParams.MATCH_PARENT,
-                dp(ctx, 26)));
+        setMinimumHeight(touchSize);
+        addView(row, new LayoutParams(LayoutParams.MATCH_PARENT, touchSize));
+        addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or_, ob) -> updateStepperTouchDelegates());
 
         minus.setOnClickListener(v -> {
             int s = effectiveStep(value, -1);
@@ -290,8 +321,38 @@ public class TeleValue extends LinearLayout {
         t.setGravity(Gravity.CENTER);
         t.setTextColor(0xFFF2F4F7);
         t.setBackgroundResource(R.drawable.bg_round_btn);
-        t.setContentDescription(glyph.equals("+") ? "increase" : "decrease");
+        t.setContentDescription(ctx.getString(
+                glyph.equals("+") ? R.string.tele_increase : R.string.tele_decrease));
+        OptionsSheet.applyButtonRole(t);
+        PressAnim.applySoftWithRipple(t, 0.90f, R.drawable.ripple_circle);
         return t;
+    }
+
+    private void applyStepperVisualSize(TextView btn, int visualSizePx,
+            int viewWidthPx, int viewHeightPx) {
+        Context ctx = getContext();
+        if (ctx == null || btn == null) return;
+        int hInset = Math.max(0, (viewWidthPx - visualSizePx) / 2);
+        int vInset = Math.max(0, (viewHeightPx - visualSizePx) / 2);
+        Drawable bg = ContextCompat.getDrawable(ctx, R.drawable.bg_round_btn);
+        if (bg != null) {
+            btn.setBackground(new InsetDrawable(bg.mutate(), hInset, vInset, hInset, vInset));
+        }
+    }
+
+    private void applyControlRowBackground(int pillHeightPx) {
+        Context ctx = getContext();
+        if (ctx == null || controlRow == null) return;
+        if (stacked) {
+            controlRow.setBackgroundResource(R.drawable.bg_search);
+            return;
+        }
+        int touchH = dp(ctx, 48);
+        int vInset = Math.max(0, (touchH - pillHeightPx) / 2);
+        Drawable bg = ContextCompat.getDrawable(ctx, R.drawable.bg_search);
+        if (bg != null) {
+            controlRow.setBackground(new InsetDrawable(bg.mutate(), 0, vInset, 0, vInset));
+        }
     }
 
     public boolean isStacked() {
@@ -307,6 +368,7 @@ public class TeleValue extends LinearLayout {
             caption.setText(s);
             caption.setVisibility(VISIBLE);
         }
+        updateAccessibilityDescription();
     }
 
     /**
@@ -319,34 +381,55 @@ public class TeleValue extends LinearLayout {
             return;
         }
         this.stacked = stacked;
-        int button = dp(getContext(), 26);
-        int height = dp(getContext(), 24);
+        Context ctx = getContext();
+        int button = dp(ctx, stacked ? 24 : (compact ? 22 : 24));
+        int touchSize = dp(ctx, 48);
+        applyControlRowBackground(dp(ctx, compact ? 22 : 26));
         controlRow.setOrientation(stacked ? VERTICAL : HORIZONTAL);
         controlRow.setGravity(stacked ? Gravity.CENTER_HORIZONTAL
                 : Gravity.CENTER_VERTICAL);
+        detachFromParent(minus);
+        detachFromParent(label);
+        detachFromParent(plus);
         controlRow.removeAllViews();
         if (stacked) {
-            // The row must wrap its content: it was built for a single 24dp
-            // horizontal strip, which would crush a vertical stack to 2px.
-            // High-resolution labels ("0.92%") also need a slightly more
-            // compact text size to fit cleanly inside the 40dp rail.
-            // Plus sits on top, minus at the bottom, matching the drag
-            // direction (up increases, down decreases).
-            label.setTextSize(10.5f);
+            // Label spans the full width on top so values ("24sp", "140wpm",
+            // "6 wpl", "0.92%") never clip, while minus and plus sit
+            // side-by-side below with real 48dp x 48dp touch bounds (96dp total).
+            controlRow.setPadding(0, dp(ctx, 2), 0, 0);
+            minus.setMinWidth(touchSize);
+            minus.setMinHeight(touchSize);
+            plus.setMinWidth(touchSize);
+            plus.setMinHeight(touchSize);
+            applyStepperVisualSize(minus, button, touchSize, touchSize);
+            applyStepperVisualSize(plus, button, touchSize, touchSize);
+            label.setTextSize(11f);
+            label.setMinWidth(0);
+            label.setPadding(dp(ctx, 2), 0, dp(ctx, 2), 0);
             controlRow.setLayoutParams(new LayoutParams(
                     LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
-            controlRow.addView(plus, new LayoutParams(button, height));
             controlRow.addView(label, new LayoutParams(
-                    LayoutParams.MATCH_PARENT, dp(getContext(), 20)));
-            controlRow.addView(minus, new LayoutParams(button, height));
+                    LayoutParams.MATCH_PARENT, dp(ctx, 20)));
+            LinearLayout stepperRow = new LinearLayout(ctx);
+            stepperRow.setOrientation(HORIZONTAL);
+            stepperRow.setGravity(Gravity.CENTER);
+            stepperRow.addView(minus, new LayoutParams(touchSize, touchSize));
+            stepperRow.addView(plus, new LayoutParams(touchSize, touchSize));
+            controlRow.addView(stepperRow, new LayoutParams(
+                    LayoutParams.MATCH_PARENT, touchSize));
         } else {
-            label.setTextSize(12f);
+            controlRow.setPadding(0, 0, 0, 0);
+            applyStepperVisualSize(minus, button, touchSize, touchSize);
+            applyStepperVisualSize(plus, button, touchSize, touchSize);
+            label.setTextSize(compact ? 11f : 12f);
+            label.setMinWidth(dp(ctx, compact ? 40 : 44));
+            label.setPadding(dp(ctx, 3), 0, dp(ctx, 3), 0);
             controlRow.setLayoutParams(new LayoutParams(
-                    LayoutParams.MATCH_PARENT, height));
-            controlRow.addView(minus, new LayoutParams(button, height));
+                    LayoutParams.MATCH_PARENT, touchSize));
+            controlRow.addView(minus, new LayoutParams(touchSize, touchSize));
             controlRow.addView(label, new LayoutParams(0,
                     LayoutParams.WRAP_CONTENT, 1f));
-            controlRow.addView(plus, new LayoutParams(button, height));
+            controlRow.addView(plus, new LayoutParams(touchSize, touchSize));
         }
         requestLayout();
     }
@@ -364,18 +447,26 @@ public class TeleValue extends LinearLayout {
             caption.setTextSize(compact ? 8f : 8.5f);
         }
         if (label != null) {
-            label.setTextSize(autoNarrow ? 10.5f : (compact ? 11f : 12f));
+            label.setTextSize(compact ? 11f : 12f);
+            if (!stacked) {
+                label.setMinWidth(dp(ctx, compact ? 40 : 44));
+                label.setPadding(dp(ctx, 3), 0, dp(ctx, 3), 0);
+            }
         }
         if (!stacked && controlRow != null
                 && minus != null && plus != null) {
-            int btnW = dp(ctx, autoNarrow ? 20 : (compact ? 22 : 26));
-            int height = dp(ctx, compact ? 22 : 26);
-            minus.setLayoutParams(new LayoutParams(btnW, dp(ctx, compact ? 22 : 24)));
-            plus.setLayoutParams(new LayoutParams(btnW, dp(ctx, compact ? 22 : 24)));
+            int visualSize = dp(ctx, compact ? 22 : 24);
+            int pillHeight = dp(ctx, compact ? 22 : 26);
+            int touchSize = dp(ctx, 48);
+            applyStepperVisualSize(minus, visualSize, touchSize, touchSize);
+            applyStepperVisualSize(plus, visualSize, touchSize, touchSize);
+            applyControlRowBackground(pillHeight);
+            minus.setLayoutParams(new LayoutParams(touchSize, touchSize));
+            plus.setLayoutParams(new LayoutParams(touchSize, touchSize));
             if (controlRow.getLayoutParams() instanceof LayoutParams) {
                 LayoutParams rp = (LayoutParams)
                         controlRow.getLayoutParams();
-                rp.height = height;
+                rp.height = touchSize;
                 controlRow.setLayoutParams(rp);
             }
         }
@@ -491,6 +582,7 @@ public class TeleValue extends LinearLayout {
             label.setText(formatted);
         }
         updateStepperButtons();
+        updateAccessibilityDescription();
         if (notify && listener != null) listener.onValueChanged(value);
     }
 
@@ -504,7 +596,8 @@ public class TeleValue extends LinearLayout {
         return getContext().getString(R.string.tele_value_picker);
     }
 
-    private static void styleModalWindow(Dialog dialog) {
+    private void styleModalWindow(Dialog dialog) {
+        OptionsSheet.setAnchorView(this);
         OptionsSheet.styleAsCentered(dialog);
     }
 
@@ -528,8 +621,12 @@ public class TeleValue extends LinearLayout {
             HardwareApiManager.get().setElevationCompat(box, dp(ctx, 16));
             box.setPadding(pad, pad, pad, pad);
 
+            String titleText = captionTitle();
+            String minText = formatValueText(min);
+            String maxText = formatValueText(max);
+
             TextView title = new TextView(ctx);
-            title.setText(captionTitle());
+            title.setText(titleText);
             title.setGravity(Gravity.CENTER);
             title.setTextColor(0xFFF2F4F7);
             title.setTextSize(18);
@@ -539,7 +636,8 @@ public class TeleValue extends LinearLayout {
                     LayoutParams.WRAP_CONTENT));
 
             TextView sub = new TextView(ctx);
-            sub.setText(formatValueText(min) + " – " + formatValueText(max));
+            sub.setText(ctx.getString(R.string.range_dash_fmt,
+                    formatValueText(min), formatValueText(max)));
             sub.setGravity(Gravity.CENTER);
             sub.setTextColor(0xFF9AA3AF);
             sub.setTextSize(12);
@@ -558,10 +656,16 @@ public class TeleValue extends LinearLayout {
             ibLp.topMargin = dp(ctx, 16);
 
             final EditText input = new EditText(ctx);
+            input.setId(View.generateViewId());
+            title.setLabelFor(input.getId());
+            input.setHint(ctx.getString(
+                    R.string.a11y_tele_input_hint, titleText, minText, maxText));
+            input.setContentDescription(ctx.getString(
+                    R.string.a11y_tele_input_desc, titleText, minText, maxText));
             input.setBackground(null);
             input.setGravity(Gravity.CENTER);
             input.setTextColor(0xFFF2F4F7);
-            input.setHintTextColor(0xFF5D6672);
+            input.setHintTextColor(0xFF949EB3);
             input.setTextSize(16);
             input.setSingleLine(true);
             input.setMaxLines(1);
@@ -607,14 +711,16 @@ public class TeleValue extends LinearLayout {
             okBtn.setBackgroundResource(R.drawable.bg_btn_primary);
 
             LayoutParams half = new LayoutParams(0, dp(ctx, 48), 1f);
-            half.rightMargin = dp(ctx, 6);
+            half.setMarginEnd(dp(ctx, 6));
             LayoutParams half2 = new LayoutParams(0, dp(ctx, 48), 1f);
-            half2.leftMargin = dp(ctx, 6);
+            half2.setMarginStart(dp(ctx, 6));
             row.addView(cancelBtn, half);
             row.addView(okBtn, half2);
             box.addView(row, rowLp);
-            PressAnim.apply(cancelBtn);
-            PressAnim.apply(okBtn);
+            OptionsSheet.applyButtonRole(cancelBtn);
+            OptionsSheet.applyButtonRole(okBtn);
+            PressAnim.applyWithRipple(cancelBtn, R.drawable.ripple_rounded_16);
+            PressAnim.applyWithRipple(okBtn, R.drawable.ripple_rounded_16);
 
             d.setContentView(box);
             input.setImeOptions(android.view.inputmethod.EditorInfo
@@ -666,18 +772,30 @@ public class TeleValue extends LinearLayout {
                 input.setError(null);
                 return true;
             }
+            double parsed;
+            try {
+                java.text.ParsePosition pp = new java.text.ParsePosition(0);
+                Number n = NumberFormat.getInstance(Locale.getDefault()).parse(raw, pp);
+                if (n != null && pp.getIndex() == raw.length()) {
+                    parsed = n.doubleValue();
+                } else {
+                    parsed = Double.parseDouble(raw.replace(',', '.'));
+                }
+            } catch (Exception ex) {
+                parsed = Double.parseDouble(raw.replace(',', '.'));
+            }
             int v = valueScale > 1
-                    ? (int) Math.round(Double.parseDouble(raw) * valueScale)
-                    : Integer.parseInt(raw);
+                    ? (int) Math.round(parsed * valueScale)
+                    : (int) Math.round(parsed);
             // Typed entry must honor the same step grid as scrubbing.
             if (step > 1) v = Math.round(v / (float) step) * step;
             setValue(v, true);
             input.setError(null);
             return true;
         } catch (Exception e) {
-            input.setError(getContext() != null
-                    ? getContext().getString(R.string.tele_value_invalid)
-                    : "Enter a number");
+            if (getContext() != null) {
+                input.setError(getContext().getString(R.string.tele_value_invalid));
+            }
             return false;
         }
     }
@@ -858,19 +976,117 @@ public class TeleValue extends LinearLayout {
         setLiveValue(v);
     }
 
-    @Override
-    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
-        super.onSizeChanged(w, h, oldw, oldh);
+    private void updateAccessibilityDescription() {
+        String formatted = formatValueText(value);
+        CharSequence cap = caption != null ? caption.getText() : null;
         Context ctx = getContext();
-        if (ctx == null || stacked || w <= 0) return;
-        boolean wantNarrow = w < dp(ctx, 88);
-        if (wantNarrow != autoNarrow) {
-            autoNarrow = wantNarrow;
-            post(() -> {
-                if (getContext() != null && !stacked) {
-                    setCompact(compact);
-                }
-            });
+        boolean hasCap = cap != null && cap.length() > 0;
+        if (hasCap) {
+            if (ctx != null) {
+                setContentDescription(ctx.getString(
+                        R.string.a11y_tele_value_desc, cap.toString(), formatted));
+            } else {
+                setContentDescription(cap + ", " + formatted);
+            }
+        } else {
+            setContentDescription(formatted);
+        }
+        if (ctx != null) {
+            if (minus != null) {
+                minus.setContentDescription(hasCap
+                        ? ctx.getString(R.string.tele_decrease_param, cap.toString())
+                        : ctx.getString(R.string.tele_decrease));
+            }
+            if (plus != null) {
+                plus.setContentDescription(hasCap
+                        ? ctx.getString(R.string.tele_increase_param, cap.toString())
+                        : ctx.getString(R.string.tele_increase));
+            }
+        }
+    }
+
+    @Override
+    public void onInitializeAccessibilityNodeInfo(AccessibilityNodeInfo info) {
+        super.onInitializeAccessibilityNodeInfo(info);
+        updateAccessibilityDescription();
+        info.setContentDescription(getContentDescription());
+        info.setClassName(android.widget.SeekBar.class.getName());
+        info.setRangeInfo(AccessibilityNodeInfo.RangeInfo.obtain(
+                AccessibilityNodeInfo.RangeInfo.RANGE_TYPE_INT, min, max, value));
+        if (isEnabled()) {
+            info.setClickable(true);
+            AccessibilityNodeInfoCompat compat = AccessibilityNodeInfoCompat.wrap(info);
+            Context ctx = getContext();
+            if (ctx != null) {
+                compat.addAction(new AccessibilityNodeInfoCompat.AccessibilityActionCompat(
+                        AccessibilityNodeInfoCompat.ACTION_CLICK,
+                        ctx.getString(R.string.tele_enter_value)));
+            }
+            if (value < max) {
+                info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD);
+            }
+            if (value > min) {
+                info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD);
+            }
+        }
+    }
+
+    @Override
+    public boolean performAccessibilityAction(int action, Bundle arguments) {
+        if (super.performAccessibilityAction(action, arguments)) {
+            return true;
+        }
+        if (!isEnabled()) return false;
+        if (action == AccessibilityNodeInfoCompat.ACTION_CLICK) {
+            showKeyboardInput();
+            return true;
+        }
+        if (action == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) {
+            int s = effectiveStep(value, 1);
+            setValue(value + s, true);
+            sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED);
+            return true;
+        }
+        if (action == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD) {
+            int s = effectiveStep(value, -1);
+            int next = value - s;
+            if (value > min && next < min) next = min;
+            setValue(next, true);
+            sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED);
+            return true;
+        }
+        return false;
+    }
+
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (!isEnabled()) {
+            return super.onKeyDown(keyCode, event);
+        }
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_DPAD_RIGHT:
+            case KeyEvent.KEYCODE_PLUS:
+            case KeyEvent.KEYCODE_NUMPAD_ADD: {
+                int s = effectiveStep(value, 1);
+                setValue(value + s, true);
+                return true;
+            }
+            case KeyEvent.KEYCODE_DPAD_LEFT:
+            case KeyEvent.KEYCODE_MINUS:
+            case KeyEvent.KEYCODE_NUMPAD_SUBTRACT: {
+                int s = effectiveStep(value, -1);
+                int next = value - s;
+                if (value > min && next < min) next = min;
+                setValue(next, true);
+                return true;
+            }
+            case KeyEvent.KEYCODE_ENTER:
+            case KeyEvent.KEYCODE_DPAD_CENTER:
+            case KeyEvent.KEYCODE_NUMPAD_ENTER:
+                showKeyboardInput();
+                return true;
+            default:
+                return super.onKeyDown(keyCode, event);
         }
     }
 
@@ -880,6 +1096,108 @@ public class TeleValue extends LinearLayout {
         verticalScrubbing = false;
         movedBeyondSlop = false;
         super.onDetachedFromWindow();
+    }
+
+    private static void detachFromParent(View v) {
+        if (v != null && v.getParent() instanceof android.view.ViewGroup) {
+            ((android.view.ViewGroup) v.getParent()).removeView(v);
+        }
+    }
+
+    private void updateStepperTouchDelegates() {
+        if (controlRow == null || minus == null || plus == null) return;
+        // Both horizontal and stacked steppers have real 48dp x 48dp view bounds;
+        // clearing any TouchDelegate prevents clipped dispatch and label interception.
+        setTouchDelegate(null);
+    }
+
+    private static void clampRectToBounds(Rect rect, int maxW, int maxH) {
+        if (rect.left < 0) {
+            int shift = -rect.left;
+            rect.left = 0;
+            rect.right = Math.min(maxW, rect.right + shift);
+        }
+        if (rect.right > maxW) {
+            int shift = rect.right - maxW;
+            rect.right = maxW;
+            rect.left = Math.max(0, rect.left - shift);
+        }
+        if (rect.top < 0) {
+            int shift = -rect.top;
+            rect.top = 0;
+            rect.bottom = Math.min(maxH, rect.bottom + shift);
+        }
+        if (rect.bottom > maxH) {
+            int shift = rect.bottom - maxH;
+            rect.bottom = maxH;
+            rect.top = Math.max(0, rect.top - shift);
+        }
+        rect.left = Math.max(0, Math.min(maxW, rect.left));
+        rect.right = Math.max(rect.left, Math.min(maxW, rect.right));
+        rect.top = Math.max(0, Math.min(maxH, rect.top));
+        rect.bottom = Math.max(rect.top, Math.min(maxH, rect.bottom));
+    }
+
+    private static void expandRectToMinSize(Rect rect, int minSizePx) {
+        int dw = minSizePx - rect.width();
+        if (dw > 0) {
+            int half = (dw + 1) / 2;
+            rect.left -= half;
+            rect.right += half;
+        }
+        int dh = minSizePx - rect.height();
+        if (dh > 0) {
+            int half = (dh + 1) / 2;
+            rect.top -= half;
+            rect.bottom += half;
+        }
+    }
+
+    private static final class DualTouchDelegate extends TouchDelegate {
+        private final TouchDelegate first;
+        private final TouchDelegate second;
+        private final Rect firstBounds;
+        private final View firstTarget;
+        private final Rect secondBounds;
+        private final View secondTarget;
+
+        DualTouchDelegate(View parent,
+                          Rect firstBounds, View firstTarget,
+                          Rect secondBounds, View secondTarget) {
+            super(new Rect(), parent);
+            this.firstBounds = new Rect(firstBounds);
+            this.firstTarget = firstTarget;
+            this.secondBounds = new Rect(secondBounds);
+            this.secondTarget = secondTarget;
+            this.first = new TouchDelegate(this.firstBounds, firstTarget);
+            this.second = new TouchDelegate(this.secondBounds, secondTarget);
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent event) {
+            float x = event.getX();
+            float y = event.getY();
+            boolean handled = first.onTouchEvent(event);
+            if (!handled) {
+                event.setLocation(x, y);
+                handled = second.onTouchEvent(event);
+            }
+            return handled;
+        }
+
+        @NonNull
+        @Override
+        @RequiresApi(Build.VERSION_CODES.Q)
+        public AccessibilityNodeInfo.TouchDelegateInfo getTouchDelegateInfo() {
+            ArrayMap<Region, View> targetMap = new ArrayMap<>(2);
+            if (!firstBounds.isEmpty() && firstTarget != null) {
+                targetMap.put(new Region(firstBounds), firstTarget);
+            }
+            if (!secondBounds.isEmpty() && secondTarget != null) {
+                targetMap.put(new Region(secondBounds), secondTarget);
+            }
+            return new AccessibilityNodeInfo.TouchDelegateInfo(targetMap);
+        }
     }
 
     private static int dp(Context c, int v) {

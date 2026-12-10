@@ -67,18 +67,22 @@ public class TeleValueGestureTest {
         return tv;
     }
 
-    private static View findValueLabel(View root) {
-        CharSequence description = root.getContentDescription();
-        if (root instanceof android.widget.TextView
-                && description != null
-                && "value".contentEquals(description)) {
-            return root;
-        }
-        if (root instanceof android.view.ViewGroup) {
-            android.view.ViewGroup group = (android.view.ViewGroup) root;
-            for (int i = 0; i < group.getChildCount(); i++) {
-                View found = findValueLabel(group.getChildAt(i));
-                if (found != null) return found;
+    private static View findValueLabel(TeleValue tv) {
+        if (tv == null || tv.getChildCount() < 2) return null;
+        View rowView = tv.getChildAt(1);
+        if (!(rowView instanceof android.view.ViewGroup)) return null;
+        android.view.ViewGroup row = (android.view.ViewGroup) rowView;
+        for (int i = 0; i < row.getChildCount(); i++) {
+            View child = row.getChildAt(i);
+            if (child instanceof android.widget.TextView) {
+                CharSequence desc = child.getContentDescription();
+                String lower = desc != null
+                        ? desc.toString().toLowerCase(java.util.Locale.US) : "";
+                if (desc == null
+                        || (!lower.startsWith("increase")
+                                && !lower.startsWith("decrease"))) {
+                    return child;
+                }
             }
         }
         return null;
@@ -263,8 +267,9 @@ public class TeleValueGestureTest {
         for (int i = 0; i < row.getChildCount(); i++) {
             android.view.View c = row.getChildAt(i);
             CharSequence d = c.getContentDescription();
-            if (d != null && "increase".contentEquals(d)) plus = c;
-            if (d != null && "decrease".contentEquals(d)) minus = c;
+            String lower = d != null ? d.toString().toLowerCase(java.util.Locale.US) : "";
+            if (lower.startsWith("increase")) plus = c;
+            if (lower.startsWith("decrease")) minus = c;
         }
         assertTrue(plus != null && minus != null);
         plus.performClick();

@@ -147,6 +147,7 @@ public class Stage3FxAuditFixTest {
 
         // Stop asks for confirmation and then commits the rack to the audio.
         frag.applyEffectsToSelection();
+        awaitFxApply(frag);
         float[] after = readSamples(raw, frames, 1);
         double diffEnergy = 0;
         for (int i = 0; i < frames; i++) {
@@ -453,7 +454,9 @@ public class Stage3FxAuditFixTest {
                 .selectRange(0.25f, 0.75f);
         root.findViewById(R.id.btnDspFx).performClick();
 
-        View expand = findViewByContentDescription(root, "Expand effect");
+        String expectedExpandDesc = ctx.getString(
+                R.string.fx_open_inspector, DspChain.EffectType.PARAMETRIC_EQ6.title);
+        View expand = findViewByContentDescription(root, expectedExpandDesc);
         assertNotNull("Every effect pill must expose an expand button", expand);
         expand.performClick();
 
@@ -500,6 +503,9 @@ public class Stage3FxAuditFixTest {
 
         TextView showAdvanced = findTextStartingWith(root,
                 "Show advanced controls");
+        if (showAdvanced == null) {
+            showAdvanced = findTextStartingWith(root, "Options");
+        }
         assertNotNull(showAdvanced);
         showAdvanced.performClick();
 
@@ -507,10 +513,22 @@ public class Stage3FxAuditFixTest {
         assertNotNull(layout);
         layout.performClick();
 
-        assertNotNull("Changing the layout must not collapse the advanced editor",
-                findTextStartingWith(root, "Hide advanced controls"));
+        assertTrue("Changing the layout must not collapse the advanced editor",
+                findTextStartingWith(root, "Hide advanced controls") != null
+                        || findTextStartingWith(root, "Options ▴") != null);
         assertNotNull("Layout control must still be visible after the edit",
                 findTextStartingWith(root, "Layout: 31 bands"));
+    }
+
+    private static void awaitFxApply(StudioFragment frag) throws Exception {
+        long deadline = System.currentTimeMillis() + 5000L;
+        while (frag.isFxPanelOpen() && System.currentTimeMillis() < deadline) {
+            org.robolectric.shadows.ShadowLooper.idleMainLooper();
+            Robolectric.flushForegroundThreadScheduler();
+            Thread.sleep(10L);
+        }
+        org.robolectric.shadows.ShadowLooper.idleMainLooper();
+        Robolectric.flushForegroundThreadScheduler();
     }
 
     private static View findViewByContentDescription(View root, String text) {

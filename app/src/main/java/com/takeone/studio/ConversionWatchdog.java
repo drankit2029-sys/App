@@ -15,9 +15,8 @@ import java.util.concurrent.TimeUnit;
  * battery manager, a process trim or a foreground-service budget, no app code
  * runs to restart it. This one-shot WorkManager request survives process
  * death and reboots; it re-arms itself while a sidecar is unfinished and
- * starts the service with a temporary foreground allowance. WorkManager is
- * also allowed to start a foreground service when the app itself is in the
- * background, which a plain alarm or broadcast cannot do on Android 12+.
+ * executes stalled jobs directly on its WorkManager background thread without
+ * starting a foreground service.
  */
 final class ConversionWatchdog {
 
@@ -30,11 +29,11 @@ final class ConversionWatchdog {
     private ConversionWatchdog() {}
 
     static void arm(Context ctx) {
-        schedule(ctx, FIRST_DELAY_MINUTES);
+        schedule(ctx, FIRST_DELAY_MINUTES, ExistingWorkPolicy.REPLACE);
     }
 
     static void retry(Context ctx) {
-        schedule(ctx, RETRY_DELAY_MINUTES);
+        schedule(ctx, RETRY_DELAY_MINUTES, ExistingWorkPolicy.APPEND_OR_REPLACE);
     }
 
     /** Stops the chain once the queue has drained cleanly. */
@@ -48,7 +47,8 @@ final class ConversionWatchdog {
         }
     }
 
-    private static void schedule(Context ctx, long delayMinutes) {
+    private static void schedule(Context ctx, long delayMinutes,
+                                 ExistingWorkPolicy policy) {
         if (ctx == null) return;
         try {
             OneTimeWorkRequest request =
@@ -58,7 +58,7 @@ final class ConversionWatchdog {
                             .addTag(UNIQUE)
                             .build();
             WorkManager.getInstance(ctx.getApplicationContext())
-                    .enqueueUniqueWork(UNIQUE, ExistingWorkPolicy.REPLACE,
+                    .enqueueUniqueWork(UNIQUE, policy,
                             request);
         } catch (Throwable t) {
             // WorkManager can be unavailable in stripped test environments;

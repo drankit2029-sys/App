@@ -718,7 +718,11 @@ public final class Dsp {
         try {
             File trash = trashDir(takesDir);
             File dest = uniqueIn(trash, target.getName());
-            if (target.renameTo(dest)) return dest;
+            if (target.renameTo(dest)) {
+                // noinspection ResultOfMethodCallIgnored
+                dest.setLastModified(System.currentTimeMillis());
+                return dest;
+            }
             // Cross-volume fallback: copy + delete.
             java.io.FileInputStream in = new java.io.FileInputStream(target);
             java.io.FileOutputStream out = new java.io.FileOutputStream(dest);

@@ -48,6 +48,7 @@ public final class TakesRepository {
     private static final long TRASH_MAX_AGE_MS = 7L * 24 * 3600_000L;
 
     private static final List<Take> TAKES = new ArrayList<>();
+    private static final Object ID_ALLOC_LOCK = new Object();
     private static final AtomicLong IDS = new AtomicLong(100);
     private static final String PREFS = "takeone";
     private static final String KEY_SEEDED = "library_seeded_once";
@@ -85,7 +86,7 @@ public final class TakesRepository {
     }
 
     private static TakeDatabase db;
-    private static Context app;
+    private static volatile Context app;
     private static final ExecutorService IO = Executors.newSingleThreadExecutor();
     private static volatile ReconcileResult lastReconcile;
 
@@ -96,46 +97,42 @@ public final class TakesRepository {
      * recording. Persisted in SharedPreferences so allocations before Room
      * finishes loading can never collide with an existing database row.
      */
-    public static synchronized long allocateId() {
-        long next = IDS.getAndIncrement();
-        if (app != null) {
-            try {
-                SharedPreferences p = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-                long stored = p.getLong(KEY_NEXT_ID, 100L);
-                if (stored > next) {
-                    next = stored;
-                }
-                for (Take t : TAKES) {
-                    if (t.id >= next) {
-                        next = t.id + 1;
+    public static long allocateId() {
+        synchronized (ID_ALLOC_LOCK) {
+            long next = IDS.getAndIncrement();
+            Context ctx = app;
+            if (ctx != null) {
+                try {
+                    SharedPreferences p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+                    long stored = p.getLong(KEY_NEXT_ID, 100L);
+                    if (stored > next) {
+                        next = stored;
                     }
-                }
-                IDS.set(next + 1);
-                p.edit().putLong(KEY_NEXT_ID, next + 1).apply();
-                return next;
-            } catch (Exception ignored) {}
-        }
-        for (Take t : TAKES) {
-            if (t.id >= next) {
-                next = t.id + 1;
+                    IDS.set(next + 1);
+                    p.edit().putLong(KEY_NEXT_ID, next + 1).apply();
+                    return next;
+                } catch (Exception ignored) {}
             }
+            IDS.set(next + 1);
+            return next;
         }
-        IDS.set(next + 1);
-        return next;
     }
 
-    private static synchronized void ensureNextIdAtLeast(long minNext) {
-        if (minNext > IDS.get()) {
-            IDS.set(minNext);
-        }
-        if (app != null) {
-            try {
-                SharedPreferences p = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-                long stored = p.getLong(KEY_NEXT_ID, 100L);
-                if (minNext > stored) {
-                    p.edit().putLong(KEY_NEXT_ID, minNext).apply();
-                }
-            } catch (Exception ignored) {}
+    private static void ensureNextIdAtLeast(long minNext) {
+        synchronized (ID_ALLOC_LOCK) {
+            if (minNext > IDS.get()) {
+                IDS.set(minNext);
+            }
+            Context ctx = app;
+            if (ctx != null) {
+                try {
+                    SharedPreferences p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+                    long stored = p.getLong(KEY_NEXT_ID, 100L);
+                    if (minNext > stored) {
+                        p.edit().putLong(KEY_NEXT_ID, minNext).apply();
+                    }
+                } catch (Exception ignored) {}
+            }
         }
     }
 
@@ -415,6 +412,18 @@ public final class TakesRepository {
         saveFloatMasterCopy(-1L, floatWavSession, finalTakeFile);
     }
 
+    /** Deletes the cached waveform {@code .peaks} sidecar next to {@code audioFile}, if present. */
+    private static void deletePeaksSidecar(File audioFile) {
+        if (audioFile == null) return;
+        try {
+            File peaks = new File(audioFile.getPath() + ".peaks");
+            if (peaks.exists()) {
+                // noinspection ResultOfMethodCallIgnored
+                peaks.delete();
+            }
+        } catch (Exception ignored) {}
+    }
+
     /** Deletes the companion 32-bit float master for {@code recordingId} / {@code takeFile}. */
     public static void deleteFloatMaster(long recordingId, File takeFile) {
         if (takeFile != null) {
@@ -422,9 +431,12 @@ public final class TakesRepository {
             long effId = recordingId > 0 ? recordingId : findIdByFile(takeFile);
             if (parent != null && effId > 0) {
                 File byId = floatMasterForId(parent, effId);
-                if (byId != null && byId.exists()) {
-                    // noinspection ResultOfMethodCallIgnored
-                    byId.delete();
+                if (byId != null) {
+                    if (byId.exists()) {
+                        // noinspection ResultOfMethodCallIgnored
+                        byId.delete();
+                    }
+                    deletePeaksSidecar(byId);
                 }
             }
             if (parent != null) {
@@ -434,14 +446,18 @@ public final class TakesRepository {
                     // noinspection ResultOfMethodCallIgnored
                     legacy.delete();
                 }
+                deletePeaksSidecar(legacy);
             }
         } else if (recordingId > 0 && app != null) {
             try {
                 File takesDir = RecordingEngine.takesDir(app);
                 File byId = floatMasterForId(takesDir, recordingId);
-                if (byId != null && byId.exists()) {
-                    // noinspection ResultOfMethodCallIgnored
-                    byId.delete();
+                if (byId != null) {
+                    if (byId.exists()) {
+                        // noinspection ResultOfMethodCallIgnored
+                        byId.delete();
+                    }
+                    deletePeaksSidecar(byId);
                 }
             } catch (Exception ignored) {}
         }
@@ -486,9 +502,7 @@ public final class TakesRepository {
         try {
             SharedPreferences p = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
             long stored = p.getLong(KEY_NEXT_ID, 100L);
-            if (stored > IDS.get()) {
-                IDS.set(stored);
-            }
+            ensureNextIdAtLeast(stored);
         } catch (Exception ignored) {}
         IO.execute(TakesRepository::loadReconcileSeed);
     }
@@ -547,10 +561,19 @@ public final class TakesRepository {
                     persistAsync(t);
                 }
             }
-            ensureNextIdAtLeast(Math.max(IDS.get(), max + 1));
+            ensureNextIdAtLeast(max + 1);
             sortByTimestampDesc();
         }
         CrashLog.breadcrumb(app, "repo rows=" + TAKES.size());
+        // Sweep active conversion sidecars BEFORE reconcile() so .float32/
+        // master sweeping inside reconcile() sees all active conversion jobs
+        // loaded from .job sidecars on cold start.
+        List<ConversionJob> resume = new ArrayList<>();
+        try {
+            resume = ConversionJobs.sweep(app);
+        } catch (Exception e) {
+            CrashLog.breadcrumb(app, "conversion sweep FAILED: " + e);
+        }
         ReconcileResult rr = new ReconcileResult();
         try {
             CrashLog.breadcrumb(app, "reconcile start");
@@ -565,18 +588,15 @@ public final class TakesRepository {
             CrashLog.breadcrumb(app, "reconcile FAILED: " + e);
         }
         lastReconcile = rr;
-        // Interrupted background conversions resume from their sidecars;
-        // crash garbage (orphan parts) is swept here, before any capture.
         // Every resurrected job is (re)started: the worker serialises them,
         // so starting only the first would strand the rest until the next
         // process start that happens to resweep.
         try {
-            List<ConversionJob> resume = ConversionJobs.sweep(app);
             for (ConversionJob job : resume) {
                 ConversionService.startJob(app, job.jobId);
             }
         } catch (Exception e) {
-            CrashLog.breadcrumb(app, "conversion sweep FAILED: " + e);
+            CrashLog.breadcrumb(app, "conversion resume FAILED: " + e);
         }
         synchronized (TakesRepository.class) {
             ready = true;
@@ -686,10 +706,17 @@ public final class TakesRepository {
      * when the user chooses Replace in the editor, so the obsolete files are
      * removed right away before the new conversion starts.
      */
-    public static synchronized boolean deleteImmediateForReplace(long targetId) {
+    public static boolean deleteImmediateForReplace(long targetId) {
         if (targetId < 0) {
             targetId = ConversionJobs.cancelForReplace(app, targetId);
         }
+        if (targetId <= 0) return false;
+        synchronized (TakesRepository.class) {
+            return deleteImmediateForReplaceLocked(targetId);
+        }
+    }
+
+    private static boolean deleteImmediateForReplaceLocked(long targetId) {
         if (targetId <= 0) return false;
         for (int i = 0; i < TAKES.size(); i++) {
             if (TAKES.get(i).id == targetId) {
@@ -708,20 +735,22 @@ public final class TakesRepository {
      * immutable ID ({@code originalId}) so all ID-linked state (32-bit float
      * master, first-recording entitlement, etc.) remains unbroken.
      */
-    public static synchronized Take replaceRecording(long originalId,
-                                                     File saved,
-                                                     long durationMs,
-                                                     String title,
-                                                     String format) {
+    public static Take replaceRecording(long originalId,
+                                        File saved,
+                                        long durationMs,
+                                        String title,
+                                        String format) {
         long targetId = originalId;
         if (targetId < 0) {
             targetId = ConversionJobs.cancelForReplace(app, targetId);
         }
-        if (targetId > 0) {
-            deleteImmediateForReplace(targetId);
+        synchronized (TakesRepository.class) {
+            if (targetId > 0) {
+                deleteImmediateForReplaceLocked(targetId);
+            }
+            long finalId = targetId > 0 ? targetId : allocateId();
+            return addRecordingWithId(finalId, saved, durationMs, title, format);
         }
-        long finalId = targetId > 0 ? targetId : allocateId();
-        return addRecordingWithId(finalId, saved, durationMs, title, format);
     }
 
     private static Take buildTakeWithId(long id, File file, long durationMs,
@@ -830,6 +859,13 @@ public final class TakesRepository {
                 return oldFile;
             }
             if (oldFile.renameTo(target)) {
+                File oldPeaks = new File(oldFile.getPath() + ".peaks");
+                if (oldPeaks.exists()) {
+                    File newPeaks = new File(target.getPath() + ".peaks");
+                    if (!oldPeaks.renameTo(newPeaks)) {
+                        deletePeaksSidecar(oldFile);
+                    }
+                }
                 return target;
             }
         } catch (Exception ignored) {}
@@ -849,23 +885,25 @@ public final class TakesRepository {
         });
     }
 
-    public static synchronized void delete(long id) {
+    public static void delete(long id) {
         ConversionJobs.cancelForDeletedTargetTake(app, id);
-        for (int i = 0; i < TAKES.size(); i++) {
-            if (TAKES.get(i).id == id) {
-                Take t = TAKES.remove(i);
-                trashBackingFile(t);
-                deleteAsync(id);
-                return;
+        synchronized (TakesRepository.class) {
+            for (int i = 0; i < TAKES.size(); i++) {
+                if (TAKES.get(i).id == id) {
+                    Take t = TAKES.remove(i);
+                    trashBackingFile(t);
+                    deleteAsync(id);
+                    return;
+                }
             }
         }
     }
 
-    public static synchronized RestoreOp deleteMany(Set<Long> ids) {
+    public static RestoreOp deleteMany(Set<Long> ids) {
         return deleteManyInternal(ids, true);
     }
 
-    private static synchronized RestoreOp deleteManyInternal(
+    private static RestoreOp deleteManyInternal(
             Set<Long> ids, boolean cancelReplacingJobs) {
         RestoreOp op = new RestoreOp();
         if (ids == null || ids.isEmpty()) return op;
@@ -877,13 +915,15 @@ public final class TakesRepository {
             }
         }
         List<Long> gone = new ArrayList<>();
-        for (int i = TAKES.size() - 1; i >= 0; i--) {
-            if (ids.contains(TAKES.get(i).id)) {
-                op.takes.add(0, TAKES.get(i));
-                op.positions.add(0, i);
-                op.trashPaths.add(0, trashBackingFile(TAKES.get(i)));
-                gone.add(TAKES.get(i).id);
-                TAKES.remove(i);
+        synchronized (TakesRepository.class) {
+            for (int i = TAKES.size() - 1; i >= 0; i--) {
+                if (ids.contains(TAKES.get(i).id)) {
+                    op.takes.add(0, TAKES.get(i));
+                    op.positions.add(0, i);
+                    op.trashPaths.add(0, trashBackingFile(TAKES.get(i)));
+                    gone.add(TAKES.get(i).id);
+                    TAKES.remove(i);
+                }
             }
         }
         if (!gone.isEmpty()) {
@@ -984,6 +1024,7 @@ public final class TakesRepository {
         if (t.filePath == null) return null;
         File src = new File(t.filePath);
         if (!src.exists()) {
+            deletePeaksSidecar(src);
             deleteFloatMaster(t.id, src);
             return null;
         }
@@ -995,6 +1036,7 @@ public final class TakesRepository {
                     && !master.equals(src) && master.exists();
             File trashed = Dsp.moveToTrash(takesDir, src);
             if (trashed != null) {
+                deletePeaksSidecar(src);
                 if (hasSeparateMaster) {
                     File trashedMaster = new File(trashed.getParentFile(),
                             "rec_" + t.id + ".f32.wav");
@@ -1005,7 +1047,11 @@ public final class TakesRepository {
                     if (!master.renameTo(trashedMaster)) {
                         // noinspection ResultOfMethodCallIgnored
                         master.delete();
+                    } else {
+                        // noinspection ResultOfMethodCallIgnored
+                        trashedMaster.setLastModified(System.currentTimeMillis());
                     }
+                    deletePeaksSidecar(master);
                 }
                 return trashed.getAbsolutePath();
             }
@@ -1019,6 +1065,7 @@ public final class TakesRepository {
             File f = new File(t.filePath);
             // noinspection ResultOfMethodCallIgnored
             f.delete();
+            deletePeaksSidecar(f);
             deleteFloatMaster(t.id, f);
         }
     }
@@ -1184,10 +1231,45 @@ public final class TakesRepository {
             }
         }
 
-        // 3) Adopt orphans back into the library.
+        // 3) Adopt orphans back into the library (and reap crash-orphaned scratch files).
+        Set<String> liveRawPaths = new HashSet<>();
+        File activeRaw = RecordingEngine.get().rawFile;
+        if (activeRaw != null) {
+            liveRawPaths.add(activeRaw.getAbsolutePath());
+        }
+        for (ConversionJob activeJob : ConversionJobs.active()) {
+            if (activeJob != null && activeJob.rawPath != null) {
+                liveRawPaths.add(activeJob.rawPath);
+            }
+        }
         List<TakeEntity> adopted = new ArrayList<>();
+        long nowMs = System.currentTimeMillis();
         for (File f : files) {
-            if (!f.isFile() || !isAudioFile(f.getName())) continue;
+            if (!f.isFile()) continue;
+            String fname = f.getName();
+            if (fname.startsWith("takeone_lcrender_") || fname.endsWith(".edit.tmp")) {
+                // A crashed EditEngine scratch file in takes/ is never a standalone take.
+                // noinspection ResultOfMethodCallIgnored
+                f.delete();
+                continue;
+            }
+            String scratchOwner = ConversionJobs.scratchOwnerPath(f);
+            if (scratchOwner != null) {
+                if (!liveRawPaths.contains(scratchOwner)
+                        && !pendingStems.contains(stemOf(new File(scratchOwner).getName()))) {
+                    // noinspection ResultOfMethodCallIgnored
+                    f.delete();
+                }
+                continue;
+            }
+            if (!isAudioFile(fname)) continue;
+            if (fname.contains(".live_offline_")) {
+                if (nowMs - f.lastModified() > 5L * 60_000L) {
+                    // noinspection ResultOfMethodCallIgnored
+                    f.delete();
+                }
+                continue;
+            }
             if (f.getName().contains("_subrep_")) {
                 // A crashed Select & Replace snippet is never a standalone
                 // take; the parent raw remains the only source of truth.
@@ -1256,11 +1338,36 @@ public final class TakesRepository {
                 File[] remaining = mastersDir.listFiles();
                 if (remaining != null) {
                     for (File mf : remaining) {
+                        if (mf.isFile() && mf.getName().endsWith(".peaks")) {
+                            continue;
+                        }
                         if (!mf.isFile()
                                 || !validMasterNames.contains(mf.getName())
                                 || !AudioImporter.isNativeFloatWav(mf)) {
                             // noinspection ResultOfMethodCallIgnored
                             if (mf.delete()) rr.rawsCleaned++;
+                            deletePeaksSidecar(mf);
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+
+        // 4b) Sweep orphaned .peaks sidecars in takes and .float32/ directories
+        // whose corresponding base audio file no longer exists.
+        try {
+            File[] peakDirs = {dir, floatMastersDir(dir)};
+            for (File pDir : peakDirs) {
+                File[] entries = pDir != null ? pDir.listFiles() : null;
+                if (entries == null) continue;
+                for (File pf : entries) {
+                    if (pf.isFile() && pf.getName().endsWith(".peaks")) {
+                        String baseName = pf.getName().substring(
+                                0, pf.getName().length() - ".peaks".length());
+                        File base = new File(pDir, baseName);
+                        if (!base.exists()) {
+                            // noinspection ResultOfMethodCallIgnored
+                            pf.delete();
                         }
                     }
                 }
@@ -1384,7 +1491,11 @@ public final class TakesRepository {
         markProbeTried(ctx, abs, true);
         MediaMetadataRetriever r = new MediaMetadataRetriever();
         try {
-            CrashLog.breadcrumb(ctx, "probe " + abs);
+            String fn = f.getName();
+            int dot = fn.lastIndexOf('.');
+            String ext = (dot >= 0 && dot + 1 < fn.length() && fn.length() - dot - 1 <= 8)
+                    ? fn.substring(dot + 1).toLowerCase(Locale.US) : "none";
+            CrashLog.breadcrumb(ctx, "probe ext=" + ext + " bytes=" + f.length());
             r.setDataSource(abs);
             String d = r.extractMetadata(
                     MediaMetadataRetriever.METADATA_KEY_DURATION);

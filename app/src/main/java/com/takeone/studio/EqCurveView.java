@@ -25,7 +25,9 @@ abstract class EqCurveView extends View {
     final Paint spectrumFill = new Paint(Paint.ANTI_ALIAS_FLAG);
     final Paint handle = new Paint(Paint.ANTI_ALIAS_FLAG);
     final Paint label = new Paint(Paint.ANTI_ALIAS_FLAG);
+    final Paint focusRing = new Paint(Paint.ANTI_ALIAS_FLAG);
     final Path path = new Path();
+    private final Path spectrumPath = new Path();
     final float density;
 
     EqCurveView(Context ctx, DspChain.EffectSlot slot, float dbRange,
@@ -47,6 +49,9 @@ abstract class EqCurveView extends View {
         handle.setColor(0xFFF2F4F7);
         label.setColor(0xFF8A93A0);
         label.setTextSize(9f * density);
+        focusRing.setStyle(Paint.Style.STROKE);
+        focusRing.setStrokeWidth(Math.max(2f, 2f * density));
+        focusRing.setColor(0xFF4EA1FF);
     }
 
     @Override
@@ -113,6 +118,28 @@ abstract class EqCurveView extends View {
         drawSpectrum(canvas, w, h);
         drawCurve(canvas, w, h);
         onDrawHandles(canvas, w, h);
+        drawFocusRing(canvas, w, h);
+    }
+
+    @Override
+    protected void onFocusChanged(boolean gainFocus, int direction,
+                                  android.graphics.Rect previouslyFocusedRect) {
+        super.onFocusChanged(gainFocus, direction, previouslyFocusedRect);
+        invalidate();
+    }
+
+    /** Subclasses override to signal keyboard edit mode for distinct focus ring styling. */
+    protected boolean isKeyboardEditMode() {
+        return false;
+    }
+
+    private void drawFocusRing(Canvas canvas, int w, int h) {
+        if (!isFocused()) return;
+        float stroke = Math.max(2f, 2f * density);
+        focusRing.setStrokeWidth(stroke);
+        focusRing.setColor(isKeyboardEditMode() ? 0xFFFFB347 : 0xFF4EA1FF);
+        float inset = stroke * 0.5f;
+        canvas.drawRect(inset, inset, w - inset, h - inset, focusRing);
     }
 
     /** Re-reads slot parameters before painting so TeleValue edits are reflected. */
@@ -134,7 +161,8 @@ abstract class EqCurveView extends View {
             if (FxTelemetry.isEnabled()) postInvalidateDelayed(120);
             return;
         }
-        Path sp = new Path();
+        spectrumPath.reset();
+        Path sp = spectrumPath;
         sp.moveTo(0, h);
         for (int i = 0; i < spec.length; i++) {
             float f = 30f * (float) Math.pow(16000.0 / 30.0, i / (double) spec.length);

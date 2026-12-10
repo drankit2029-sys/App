@@ -30,7 +30,6 @@ public class FxToolsMenuDeviceTest {
         Instrumentation instr = InstrumentationRegistry.getInstrumentation();
         Context ctx = instr.getTargetContext();
         UiDevice device = UiDevice.getInstance(instr);
-        TrialAndBillingManager.setTestOverridePro(Boolean.TRUE);
         AdMobManager.setTestOverrideAdsEnabled(Boolean.FALSE);
 
         File work = new File(RecordingEngine.takesDir(ctx),
@@ -92,7 +91,6 @@ public class FxToolsMenuDeviceTest {
         device.takeScreenshot(new File(work, "04-diagnostics-result.jpg"));
 
         System.out.println("TOOLS-UI shots in " + work.getAbsolutePath());
-        TrialAndBillingManager.setTestOverridePro(null);
         AdMobManager.setTestOverrideAdsEnabled(null);
     }
 

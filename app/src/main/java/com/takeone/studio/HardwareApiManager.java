@@ -31,10 +31,6 @@ import androidx.core.content.ContextCompat;
 import androidx.work.ForegroundInfo;
 
 import java.util.List;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ThreadFactory;
-import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Dedicated Android version-aware API and multi-core DSP manager.
@@ -50,8 +46,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  *       Centralizes version-dependent platform calls across API 24 (Nougat) through
  *       API 35 (Android 15): {@link AudioTrack.Builder} low-latency tracks (API 26+),
  *       {@link AudioFocusRequest} (API 26+), {@link Context#startForegroundService}
- *       (API 26+), typed {@link Service#startForeground} with microphone / dataSync
- *       service types (API 29+ / 34+), {@link MicrophoneInfo} enumeration (API 28+),
+ *       (API 26+), typed {@link Service#startForeground} with microphone (API 29+)
+ *       and mediaProcessing / shortService (API 35+ / 34) service types, {@link MicrophoneInfo} enumeration (API 28+),
  *       Opus {@link MediaMuxer.OutputFormat#MUXER_OUTPUT_OGG} vs WebM selection
  *       (API 29+ vs 26–28), {@link ConnectivityManager} network callbacks (API 24+),
  *       and {@code POST_NOTIFICATIONS} runtime permission checks (API 33+).</li>
@@ -64,25 +60,13 @@ public final class HardwareApiManager {
 
     private static final HardwareApiManager INSTANCE = new HardwareApiManager();
 
+    private final Object networkCallbackLock = new Object();
+    private ConnectivityManager.NetworkCallback registeredNetworkCallback;
+
     /** Optional SDK_INT override for unit testing version-dependent branches. */
     private static volatile int testSdkIntOverride = -1;
 
-    private final ExecutorService cpuPool;
-    private final int cpuParallelism;
-
-    private HardwareApiManager() {
-        int cores = Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors()));
-        this.cpuParallelism = cores;
-        this.cpuPool = Executors.newFixedThreadPool(cores, new ThreadFactory() {
-            private final AtomicInteger id = new AtomicInteger(1);
-            @Override
-            public Thread newThread(@NonNull Runnable r) {
-                Thread t = new Thread(r, "takeone-simd-dsp-" + id.getAndIncrement());
-                t.setDaemon(true);
-                return t;
-            }
-        });
-    }
+    private HardwareApiManager() {}
 
     public static HardwareApiManager get() {
         return INSTANCE;
@@ -279,7 +263,7 @@ public final class HardwareApiManager {
                                     Handler handler,
                                     int focusGain,
                                     int contentType) {
-        if (am == null || listener == null) return Boolean.TRUE;
+        if (am == null || listener == null) return null;
         try {
             if (sdkInt() >= Build.VERSION_CODES.O) {
                 AudioFocusRequest req = new AudioFocusRequest.Builder(focusGain)
@@ -298,7 +282,7 @@ public final class HardwareApiManager {
                 return res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED ? Boolean.TRUE : null;
             }
         } catch (Throwable ignored) {
-            return Boolean.TRUE;
+            return null;
         }
     }
 
@@ -338,7 +322,7 @@ public final class HardwareApiManager {
                 ctx.startService(intent);
                 return true;
             } catch (Throwable second) {
-                CrashLog.breadcrumb(ctx, "startForegroundServiceCompat failed: "
+                CrashLog.breadcrumbAsync(ctx, "startForegroundServiceCompat failed: "
                         + first + " / " + second);
                 return false;
             }
@@ -346,9 +330,34 @@ public final class HardwareApiManager {
     }
 
     /**
+     * Returns the Google Play–compliant {@link ServiceInfo} foreground service
+     * type for background audio conversion:
+     * <ul>
+     *   <li>API 35+ ({@link Build.VERSION_CODES#VANILLA_ICE_CREAM}):
+     *       {@link ServiceInfo#FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING}</li>
+     *   <li>API 34 ({@link Build.VERSION_CODES#UPSIDE_DOWN_CAKE}):
+     *       {@link ServiceInfo#FOREGROUND_SERVICE_TYPE_SHORT_SERVICE}</li>
+     *   <li>API &lt; 34: {@code 0} (2-arg untyped {@code startForeground})</li>
+     * </ul>
+     */
+    @SuppressLint("InlinedApi")
+    public int getConversionFgsType() {
+        int sdk = sdkInt();
+        if (sdk >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            return ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING;
+        }
+        if (sdk >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            return ServiceInfo.FOREGROUND_SERVICE_TYPE_SHORT_SERVICE;
+        }
+        return 0;
+    }
+
+    /**
      * Promotes a {@link Service} to the foreground with the appropriate
-     * {@link ServiceInfo} foreground service type on API 29+ (and untyped
-     * fallback on API 24–28).
+     * {@link ServiceInfo} foreground service type:
+     * {@code microphone} on API 29+ (untyped on API 24–28), and
+     * {@link #getConversionFgsType()} for conversion services (2-arg untyped
+     * {@code startForeground} when type is {@code 0}).
      */
     @SuppressLint("NewApi")
     public boolean promoteServiceToForeground(Service service, int notifId,
@@ -356,37 +365,52 @@ public final class HardwareApiManager {
                                               boolean isMicrophone) {
         if (service == null || notif == null) return false;
         try {
-            if (sdkInt() >= Build.VERSION_CODES.Q) {
-                int type = isMicrophone
+            int type;
+            if (isMicrophone) {
+                type = sdkInt() >= Build.VERSION_CODES.Q
                         ? ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                        : ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC;
+                        : 0;
+            } else {
+                type = getConversionFgsType();
+            }
+            if (type != 0) {
                 service.startForeground(notifId, notif, type);
             } else {
                 service.startForeground(notifId, notif);
             }
             return true;
         } catch (Throwable typed) {
-            CrashLog.breadcrumb(service, "typed startForeground failed: " + typed);
+            CrashLog.breadcrumbAsync(service, "typed startForeground failed: " + typed);
+            if (sdkInt() >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                // On API 34+ (targetSdk 36), untyped startForeground() throws
+                // MissingForegroundServiceTypeException; abort cleanly instead.
+                return false;
+            }
             try {
                 service.startForeground(notifId, notif);
                 return true;
             } catch (Throwable untyped) {
-                CrashLog.breadcrumb(service, "startForeground failed: " + untyped);
+                CrashLog.breadcrumbAsync(service, "startForeground failed: " + untyped);
                 return false;
             }
         }
     }
 
     /**
-     * Builds a WorkManager {@link ForegroundInfo} with {@code dataSync} or
-     * {@code microphone} service type on API 29+ and untyped on API 24–28.
+     * Builds a WorkManager {@link ForegroundInfo} using {@code microphone} on
+     * API 29+ or {@link #getConversionFgsType()} for conversions (untyped when 0).
      */
     public ForegroundInfo createForegroundInfo(int notifId, Notification notif,
                                                boolean isMicrophone) {
-        if (sdkInt() >= Build.VERSION_CODES.Q) {
-            int type = isMicrophone
+        int type;
+        if (isMicrophone) {
+            type = sdkInt() >= Build.VERSION_CODES.Q
                     ? ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                    : ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC;
+                    : 0;
+        } else {
+            type = getConversionFgsType();
+        }
+        if (type != 0) {
             return new ForegroundInfo(notifId, notif, type);
         }
         return new ForegroundInfo(notifId, notif);
@@ -489,25 +513,63 @@ public final class HardwareApiManager {
     }
 
     /**
-     * Registers a default network callback on API 24+ (Nougat+).
+     * Registers a default network callback on API 24+ (Nougat+), unregistering
+     * any previously registered callback held by this manager first.
      */
     public boolean registerDefaultNetworkCallback(Context ctx, final Runnable onAvailable) {
         if (ctx == null || onAvailable == null || sdkInt() < Build.VERSION_CODES.N) {
             return false;
         }
         try {
+            Context appCtx = ctx.getApplicationContext() != null
+                    ? ctx.getApplicationContext() : ctx;
             ConnectivityManager cm = (ConnectivityManager)
-                    ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+                    appCtx.getSystemService(Context.CONNECTIVITY_SERVICE);
             if (cm == null) return false;
-            cm.registerDefaultNetworkCallback(new ConnectivityManager.NetworkCallback() {
+            ConnectivityManager.NetworkCallback cb = new ConnectivityManager.NetworkCallback() {
                 @Override
                 public void onAvailable(@NonNull Network network) {
                     onAvailable.run();
                 }
-            });
+            };
+            synchronized (networkCallbackLock) {
+                if (registeredNetworkCallback != null) {
+                    try {
+                        cm.unregisterNetworkCallback(registeredNetworkCallback);
+                    } catch (Throwable ignored) {}
+                    registeredNetworkCallback = null;
+                }
+                cm.registerDefaultNetworkCallback(cb);
+                registeredNetworkCallback = cb;
+            }
             return true;
         } catch (Throwable ignored) {
             return false;
+        }
+    }
+
+    /**
+     * Unregisters the currently managed default network callback, if any.
+     */
+    public void unregisterDefaultNetworkCallback(Context ctx) {
+        if (ctx == null || sdkInt() < Build.VERSION_CODES.N) {
+            return;
+        }
+        ConnectivityManager.NetworkCallback cb;
+        synchronized (networkCallbackLock) {
+            cb = registeredNetworkCallback;
+            registeredNetworkCallback = null;
+        }
+        if (cb != null) {
+            try {
+                Context appCtx = ctx.getApplicationContext() != null
+                        ? ctx.getApplicationContext() : ctx;
+                ConnectivityManager cm = (ConnectivityManager)
+                        appCtx.getSystemService(Context.CONNECTIVITY_SERVICE);
+                if (cm != null) {
+                    cm.unregisterNetworkCallback(cb);
+                }
+            } catch (Throwable ignored) {}
         }
     }
 

@@ -24,7 +24,7 @@ import org.robolectric.annotation.Config;
  * while keeping the preset/teleprompter pills equal, compact, and aligned.
  */
 @RunWith(RobolectricTestRunner.class)
-@Config(sdk = 34, qualifiers = "w400dp-h700dp-port-mdpi")
+@Config(sdk = 34)
 public class StudioLayoutTest {
 
     private Activity activity() {
@@ -64,11 +64,11 @@ public class StudioLayoutTest {
 
         View meter = root.findViewById(R.id.dbMeter);
         assertEquals("dB meter height changed",
-                Math.round(168f * metrics.density),
+                a.getResources().getDimensionPixelSize(R.dimen.studio_db_meter_h),
                 meter.getLayoutParams().height);
         TextView timer = root.findViewById(R.id.timerText);
         assertEquals("timer size changed",
-                38f * metrics.scaledDensity, timer.getTextSize(), 0.5f);
+                26f * metrics.scaledDensity, timer.getTextSize(), 0.5f);
     }
 
     @Test
@@ -80,7 +80,7 @@ public class StudioLayoutTest {
         LinearLayout preset = root.findViewById(R.id.settingsRow);
         LinearLayout toggle = root.findViewById(R.id.teleToggle);
 
-        int pill = Math.round(40f * metrics.density);
+        int pill = Math.round(48f * metrics.density);
         assertEquals("preset pill height changed", pill,
                 preset.getLayoutParams().height);
         assertEquals("teleprompter pill height changed", pill,
@@ -109,10 +109,11 @@ public class StudioLayoutTest {
         assertEquals("stacked row is still locked to the horizontal height",
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 row.getLayoutParams().height);
+        float density = a.getResources().getDisplayMetrics().density;
+        assertTrue("zoom control must meet minimum rail touch width",
+                zoom.getLayoutParams().width >= Math.round(48f * density));
         assertTrue("zoom control is too wide for the waveform rail",
-                zoom.getLayoutParams().width
-                        <= Math.round(48f * a.getResources()
-                                .getDisplayMetrics().density));
+                zoom.getLayoutParams().width <= Math.round(96f * density));
     }
 
     @Test

@@ -4,8 +4,14 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
+import android.app.Notification;
+import android.content.Context;
+import android.content.pm.ServiceInfo;
 import android.media.MediaMuxer;
 import android.os.Build;
+
+import androidx.test.core.app.ApplicationProvider;
+import androidx.work.ForegroundInfo;
 
 import org.junit.After;
 import org.junit.Test;
@@ -15,7 +21,7 @@ import org.robolectric.annotation.Config;
 
 /**
  * Unit tests for {@link HardwareApiManager} verifying Android version-specific
- * API routing across SDK tiers (API 24..35) and chunked SIMD DSP kernels.
+ * API routing across SDK tiers (API 24..36) and chunked SIMD DSP kernels.
  */
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 34)
@@ -29,8 +35,10 @@ public class HardwareApiManagerTest {
     @Test
     public void sdkVersionRoutingAdaptsAcrossAndroidVersions() {
         HardwareApiManager mgr = HardwareApiManager.get();
+        Context ctx = ApplicationProvider.getApplicationContext();
+        Notification notif = new Notification.Builder(ctx, "test_ch").build();
 
-        // API 24 (Android 7.0 Nougat)
+        // API 24 (Android 7.0 Nougat — minSdk)
         HardwareApiManager.setTestSdkIntOverride(Build.VERSION_CODES.N);
         assertEquals(24, HardwareApiManager.sdkInt());
         assertFalse(mgr.isOpusMuxerSupported());
@@ -38,28 +46,115 @@ public class HardwareApiManagerTest {
         assertEquals(MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM,
                 mgr.getOpusMuxerOutputFormat());
         assertEquals(-1, mgr.getPhysicalMicrophoneCount(null));
+        assertTrue(mgr.hasBluetoothConnectPermission(null));
+        assertFalse(mgr.requiresPostNotificationsPermission(ctx));
+        assertFalse(mgr.isAndroid15OrAbove());
+        assertEquals(0, mgr.getConversionFgsType());
+        assertEquals(0, mgr.createForegroundInfo(1, notif, true).getForegroundServiceType());
+        assertEquals(0, mgr.createForegroundInfo(2, notif, false).getForegroundServiceType());
 
-        // API 26 (Android 8.0 Oreo)
+        // API 26 (Android 8.0 Oreo — Opus WebM muxer, NotificationChannel, AudioFocusRequest)
         HardwareApiManager.setTestSdkIntOverride(Build.VERSION_CODES.O);
+        assertEquals(26, HardwareApiManager.sdkInt());
         assertTrue(mgr.isOpusMuxerSupported());
         assertEquals("webm", mgr.getOpusFileExtension());
         assertEquals(MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM,
                 mgr.getOpusMuxerOutputFormat());
+        assertEquals(0, mgr.getConversionFgsType());
+        assertEquals(0, mgr.createForegroundInfo(1, notif, false).getForegroundServiceType());
 
-        // API 29 (Android 10 Q)
+        // API 28 (Android 9 Pie — MicrophoneInfo cliff, still pre-Q untyped FGS)
+        HardwareApiManager.setTestSdkIntOverride(Build.VERSION_CODES.P);
+        assertEquals(28, HardwareApiManager.sdkInt());
+        assertTrue(mgr.isOpusMuxerSupported());
+        assertEquals("webm", mgr.getOpusFileExtension());
+        assertEquals(0, mgr.getConversionFgsType());
+        assertEquals(0, mgr.createForegroundInfo(1, notif, true).getForegroundServiceType());
+        assertTrue(mgr.hasBluetoothConnectPermission(null));
+
+        // API 29 (Android 10 Q — OGG Opus muxer + typed microphone FGS, untyped conversion FGS)
         HardwareApiManager.setTestSdkIntOverride(Build.VERSION_CODES.Q);
+        assertEquals(29, HardwareApiManager.sdkInt());
         assertTrue(mgr.isOpusMuxerSupported());
         assertEquals("opus", mgr.getOpusFileExtension());
         assertEquals(MediaMuxer.OutputFormat.MUXER_OUTPUT_OGG,
                 mgr.getOpusMuxerOutputFormat());
         assertFalse(mgr.isAndroid15OrAbove());
         assertTrue(mgr.hasBluetoothConnectPermission(null));
+        assertFalse(mgr.requiresPostNotificationsPermission(ctx));
+        assertEquals(0, mgr.getConversionFgsType());
+        ForegroundInfo micFgs29 = mgr.createForegroundInfo(1, notif, true);
+        ForegroundInfo convFgs29 = mgr.createForegroundInfo(2, notif, false);
+        assertEquals(ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+                micFgs29.getForegroundServiceType());
+        assertEquals(0, convFgs29.getForegroundServiceType());
 
-        // API 35 (Android 15 Vanilla Ice Cream)
+        // API 31 (Android 12 S — BLUETOOTH_CONNECT runtime permission cliff)
+        HardwareApiManager.setTestSdkIntOverride(Build.VERSION_CODES.S);
+        assertEquals(31, HardwareApiManager.sdkInt());
+        assertFalse(mgr.hasBluetoothConnectPermission(null));
+        assertFalse(mgr.hasBluetoothConnectPermission(ctx));
+        assertFalse(mgr.shouldRequestBluetoothConnectPermission(null, null));
+        assertFalse(mgr.requiresPostNotificationsPermission(ctx));
+        assertFalse(mgr.isAndroid15OrAbove());
+        assertEquals(0, mgr.getConversionFgsType());
+
+        // API 33 (Android 13 Tiramisu — POST_NOTIFICATIONS runtime permission cliff)
+        HardwareApiManager.setTestSdkIntOverride(Build.VERSION_CODES.TIRAMISU);
+        assertEquals(33, HardwareApiManager.sdkInt());
+        assertFalse(mgr.hasBluetoothConnectPermission(null));
+        assertFalse(mgr.hasBluetoothConnectPermission(ctx));
+        assertTrue(mgr.requiresPostNotificationsPermission(ctx));
+        assertFalse(mgr.requiresPostNotificationsPermission(null));
+        assertFalse(mgr.isAndroid15OrAbove());
+        assertEquals(0, mgr.getConversionFgsType());
+
+        // API 34 (Android 14 Upside Down Cake — strict typed FGS: microphone / shortService)
+        HardwareApiManager.setTestSdkIntOverride(Build.VERSION_CODES.UPSIDE_DOWN_CAKE);
+        assertEquals(34, HardwareApiManager.sdkInt());
+        assertFalse(mgr.isAndroid15OrAbove());
+        assertFalse(mgr.hasBluetoothConnectPermission(null));
+        assertFalse(mgr.hasBluetoothConnectPermission(ctx));
+        assertTrue(mgr.requiresPostNotificationsPermission(ctx));
+        assertEquals(ServiceInfo.FOREGROUND_SERVICE_TYPE_SHORT_SERVICE,
+                mgr.getConversionFgsType());
+        assertEquals(ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+                mgr.createForegroundInfo(1, notif, true).getForegroundServiceType());
+        assertEquals(ServiceInfo.FOREGROUND_SERVICE_TYPE_SHORT_SERVICE,
+                mgr.createForegroundInfo(2, notif, false).getForegroundServiceType());
+
+        // API 35 (Android 15 Vanilla Ice Cream — mediaProcessing FGS)
         HardwareApiManager.setTestSdkIntOverride(35);
+        assertEquals(35, HardwareApiManager.sdkInt());
         assertTrue(mgr.isAndroid15OrAbove());
         assertFalse(mgr.hasBluetoothConnectPermission(null));
+        assertFalse(mgr.hasBluetoothConnectPermission(ctx));
         assertFalse(mgr.shouldRequestBluetoothConnectPermission(null, null));
+        assertTrue(mgr.requiresPostNotificationsPermission(ctx));
+        assertEquals(ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING,
+                mgr.getConversionFgsType());
+        assertEquals(ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+                mgr.createForegroundInfo(1, notif, true).getForegroundServiceType());
+        assertEquals(ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING,
+                mgr.createForegroundInfo(2, notif, false).getForegroundServiceType());
+
+        // API 36 (Android 16 — targetSdk 36, mediaProcessing FGS)
+        HardwareApiManager.setTestSdkIntOverride(36);
+        assertEquals(36, HardwareApiManager.sdkInt());
+        assertTrue(mgr.isAndroid15OrAbove());
+        assertTrue(mgr.isOpusMuxerSupported());
+        assertEquals("opus", mgr.getOpusFileExtension());
+        assertEquals(MediaMuxer.OutputFormat.MUXER_OUTPUT_OGG,
+                mgr.getOpusMuxerOutputFormat());
+        assertFalse(mgr.hasBluetoothConnectPermission(null));
+        assertFalse(mgr.hasBluetoothConnectPermission(ctx));
+        assertTrue(mgr.requiresPostNotificationsPermission(ctx));
+        assertEquals(ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING,
+                mgr.getConversionFgsType());
+        assertEquals(ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+                mgr.createForegroundInfo(1, notif, true).getForegroundServiceType());
+        assertEquals(ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING,
+                mgr.createForegroundInfo(2, notif, false).getForegroundServiceType());
     }
 
     @Test

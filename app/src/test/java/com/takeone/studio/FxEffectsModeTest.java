@@ -120,6 +120,7 @@ public class FxEffectsModeTest {
 
         // Open the rack: now the chip is highlighted.
         btnDspFx.performClick();
+        org.robolectric.shadows.ShadowLooper.idleMainLooper(300, java.util.concurrent.TimeUnit.MILLISECONDS);
         assertTrue("The rack must be open", frag.isFxPanelOpen());
         assertEquals("An open rack must highlight the FX chip",
                 SELECTED_CHIP_TEXT, btnDspFx.getCurrentTextColor());
@@ -140,6 +141,18 @@ public class FxEffectsModeTest {
 
     /** Text colour the studio uses for a selected (highlighted) chip. */
     private static final int SELECTED_CHIP_TEXT = 0xFFFFFFFF;
+
+    /** FX commits always run on a worker and close the rack on completion. */
+    private static void awaitFxApply(StudioFragment frag) throws Exception {
+        long deadline = System.currentTimeMillis() + 5000L;
+        while (frag.isFxPanelOpen() && System.currentTimeMillis() < deadline) {
+            org.robolectric.shadows.ShadowLooper.idleMainLooper();
+            Robolectric.flushForegroundThreadScheduler();
+            Thread.sleep(10L);
+        }
+        org.robolectric.shadows.ShadowLooper.idleMainLooper();
+        Robolectric.flushForegroundThreadScheduler();
+    }
 
     /** The attached take loads its bars on a worker; wait for that handoff. */
     private static void awaitHistory(WaveformView wf) throws Exception {
@@ -190,6 +203,7 @@ public class FxEffectsModeTest {
 
         // Stop commits the rack to that region.
         frag.applyEffectsToSelection();
+        awaitFxApply(frag);
 
         float[] after = readSamples(raw, frames, 1);
         float peakFirstHalf = 0f;

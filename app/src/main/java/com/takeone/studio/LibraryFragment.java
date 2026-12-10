@@ -1,5 +1,9 @@
 package com.takeone.studio;
 
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
+import android.animation.ArgbEvaluator;
+import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.Dialog;
 import android.content.BroadcastReceiver;
@@ -10,6 +14,8 @@ import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.TransitionDrawable;
 import android.media.MediaPlayer;
 import android.net.Uri;
 import android.os.Bundle;
@@ -25,21 +31,30 @@ import android.view.ViewGroup;
 import android.view.Window;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
+import android.widget.Button;
 import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
+import androidx.core.view.AccessibilityDelegateCompat;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.accessibility.AccessibilityNodeInfoCompat;
 import androidx.documentfile.provider.DocumentFile;
 import androidx.fragment.app.Fragment;
+import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
-import androidx.recyclerview.widget.StaggeredGridLayoutManager;
+import androidx.recyclerview.widget.SimpleItemAnimator;
 
 import com.google.android.material.snackbar.Snackbar;
 
@@ -58,8 +73,18 @@ import java.util.Set;
 
 public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
 
+    /** Dedicated single-thread daemon executor for off-main-thread repository and SAF I/O. */
+    private static final java.util.concurrent.ExecutorService libIoExec =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "takeone-lib-io");
+                t.setDaemon(true);
+                return t;
+            });
+
     /** A4-12: focus holder for library playback; released in stopPlayback(). */
     private boolean openingEdit = false;
+    private int rawPreviewGen = 0;
+    private boolean refreshDeferredForLayout = false;
     private android.media.AudioManager playAudioManager;
     private android.media.AudioFocusRequest playFocusRequest;
     private android.media.AudioManager.OnAudioFocusChangeListener
@@ -118,8 +143,8 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
                 playFocusRequest = (android.media.AudioFocusRequest) token;
             }
             return token != null;
-        } catch (Exception e) {
-            return true;
+        } catch (Throwable t) {
+            return false;
         }
     }
 
@@ -142,7 +167,21 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
 
     private TakesAdapter adapter;
     private RecyclerView list;
+    private TextView libraryTitle;
     private TextView subtitle;
+    private View chipScroll;
+    private View chipRow;
+    private View importBtnView;
+    private View searchToggleView;
+    private View sortBtnView;
+    private View infoBtnView;
+    private View sidebarCollapseBtnView;
+    private View selCloseView;
+    private View.OnLayoutChangeListener rootLayoutListener;
+    private int lastResponsiveWidthPx = -1;
+    private int defaultListBottomPadPx = 0;
+    private int imeBottomInsetPx = 0;
+    private int defaultEmptyBottomPadPx = 0;
     private LinearLayout emptyState;
     private TextView emptyTitle;
     private TextView emptySub;
@@ -166,6 +205,21 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
 
     private final Set<Long> selection = new HashSet<>();
     private boolean selectionMode = false;
+
+    private static final int CHIP_TEXT_ACTIVE = 0xFFFFFFFF;
+    private static final int CHIP_TEXT_IDLE = 0xFF9AA3AF;
+    private static final long MOTION_MS = 220L;
+
+    private ValueAnimator searchBarAnimator;
+    private boolean searchOpen = false;
+    private boolean headerInSelection = false;
+    private int headerSwapToken = 0;
+    private int lastSelectionCount = -1;
+    private int activeChipIndex = 0;
+    private Boolean lastEmptyState = null;
+    private int emptySwapToken = 0;
+    private boolean hasAnimatedInitialLoad = false;
+    private String lastSubtitleText = null;
 
     // Playback: real file via MediaPlayer, raw preview via AudioTrack,
     // demo takes via simulated clock. No popups.
@@ -221,9 +275,15 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
     public void onViewCreated(@NonNull View v, @Nullable Bundle savedInstanceState) {
         sort = loadSort();
 
+        libraryTitle = v.findViewById(R.id.libraryTitle);
         subtitle = v.findViewById(R.id.librarySubtitle);
+        chipScroll = v.findViewById(R.id.chipScroll);
+        chipRow = v.findViewById(R.id.chipRow);
         list = v.findViewById(R.id.takesList);
         emptyState = v.findViewById(R.id.emptyState);
+        defaultListBottomPadPx = list != null ? list.getPaddingBottom() : 0;
+        defaultEmptyBottomPadPx = emptyState != null ? emptyState.getPaddingBottom() : 0;
+        lastResponsiveWidthPx = -1;
         emptyTitle = v.findViewById(R.id.emptyTitle);
         emptySub = v.findViewById(R.id.emptySub);
         searchBar = v.findViewById(R.id.searchBar);
@@ -232,6 +292,7 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         normalHeader = v.findViewById(R.id.normalHeader);
         selectionBar = v.findViewById(R.id.selectionBar);
         libraryAdContainer = v.findViewById(R.id.libraryAdContainer);
+        applyLibraryAdBottomMargin();
         selCount = v.findViewById(R.id.selCount);
         selAll = v.findViewById(R.id.selAll);
         selExport = v.findViewById(R.id.selExport);
@@ -246,82 +307,154 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         chipFilters = new Filter[]{Filter.ALL, Filter.FAV, Filter.DAY, Filter.WEEK,
                 Filter.SHORT, Filter.WAV, Filter.FLAC, Filter.OPUS, Filter.AMR,
                 Filter.M4A};
+        searchOpen = false;
+        headerInSelection = selectionMode;
+        headerSwapToken = 0;
+        lastSelectionCount = -1;
+        lastEmptyState = null;
+        hasAnimatedInitialLoad = false;
+        lastSubtitleText = null;
+
+        final AccessibilityDelegateCompat chipRoleDelegate =
+                new AccessibilityDelegateCompat() {
+                    @Override
+                    public void onInitializeAccessibilityNodeInfo(
+                            @NonNull View host,
+                            @NonNull androidx.core.view.accessibility.AccessibilityNodeInfoCompat info) {
+                        super.onInitializeAccessibilityNodeInfo(host, info);
+                        info.setClassName(android.widget.Button.class.getName());
+                        info.setCheckable(true);
+                        info.setChecked(host.isSelected());
+                    }
+                };
         for (int i = 0; i < chips.length; i++) {
             final Filter f = chipFilters[i];
+            androidx.core.view.ViewCompat.setAccessibilityDelegate(chips[i], chipRoleDelegate);
             chips[i].setOnClickListener(view -> {
                 if (filter == f) return;
                 filter = f;
                 paintChipsAnimated();
-                view.animate().cancel();
-                view.setScaleX(0.9f);
-                view.setScaleY(0.9f);
-                view.animate().scaleX(1f).scaleY(1f).setDuration(180).start();
+                if (adapter != null) adapter.triggerListEntrance();
                 refresh();
             });
         }
 
         adapter = new TakesAdapter(this);
-        list.setLayoutManager(createResponsiveLayoutManager());
-        list.setItemAnimator(null);
-        list.setAdapter(adapter);
-        list.addOnLayoutChangeListener((v2, l, t, r, b, ol, ot, or, ob) -> {
-            int newW = r - l;
-            int oldW = or - ol;
-            if (newW != oldW && newW > 0) {
-                list.post(() -> updateLibraryLayoutForWidth(newW));
-            }
-        });
-        v.addOnLayoutChangeListener((rootV, l, t, r, b, ol, ot, or, ob) -> {
-            int newW = r - l;
-            int oldW = or - ol;
-            if (newW != oldW && newW > 0) {
-                adaptHeaderForPaneWidth(newW);
-            }
-        });
-        Activity host = getActivity();
-        if (host instanceof MainActivity && ((MainActivity) host).isTwoPane()) {
-            list.setPadding(list.getPaddingLeft(), list.getPaddingTop(),
-                    list.getPaddingRight(), 0);
+        list.setLayoutManager(new LinearLayoutManager(requireContext()));
+        // Disable harsh change-flash animations while preserving smooth list behavior.
+        RecyclerView.ItemAnimator itemAnimator = list.getItemAnimator();
+        if (itemAnimator instanceof SimpleItemAnimator) {
+            ((SimpleItemAnimator) itemAnimator).setSupportsChangeAnimations(false);
         }
+        list.setAdapter(adapter);
+        Activity host = getActivity();
+        boolean isTwoPaneHost = host instanceof MainActivity && ((MainActivity) host).isTwoPane();
+        if (isTwoPaneHost) {
+            list.setPadding(list.getPaddingLeft(), list.getPaddingTop(),
+                    list.getPaddingRight(), Math.round(dp(28f)));
+        }
+        list.setClipToPadding(false);
+        imeBottomInsetPx = 0;
+        ViewCompat.setOnApplyWindowInsetsListener(list, (rv, insets) -> {
+            Insets sysBars = insets.getInsets(WindowInsetsCompat.Type.systemBars());
+            Insets ime = insets.getInsets(WindowInsetsCompat.Type.ime());
+            int bottomInset = Math.max(sysBars.bottom, ime.bottom);
+            imeBottomInsetPx = bottomInset;
+            Activity act = getActivity();
+            boolean twoPaneNow = act instanceof MainActivity && ((MainActivity) act).isTwoPane();
+            int baseBottom = twoPaneNow ? Math.round(dp(28f)) : defaultListBottomPadPx;
+            rv.setPadding(rv.getPaddingLeft(), rv.getPaddingTop(),
+                    rv.getPaddingRight(), baseBottom + bottomInset);
+            boolean imeVis = insets.isVisible(WindowInsetsCompat.Type.ime());
+            if (act instanceof MainActivity) {
+                ((MainActivity) act).setImeVisible(imeVis);
+            }
+            return insets;
+        });
+        ViewCompat.requestApplyInsets(list);
 
-        v.findViewById(R.id.searchToggle).setOnClickListener(view -> toggleSearch());
-        v.findViewById(R.id.sortBtn).setOnClickListener(this::showSortMenu);
-        v.findViewById(R.id.infoBtn).setOnClickListener(btn -> {
-            AdMobManager ads = AdMobManager.get(requireContext());
-            OptionsSheet.showInfo(requireContext(),
+        searchToggleView = v.findViewById(R.id.searchToggle);
+        sortBtnView = v.findViewById(R.id.sortBtn);
+        infoBtnView = v.findViewById(R.id.infoBtn);
+        selCloseView = v.findViewById(R.id.selClose);
+        searchToggleView.setOnClickListener(view -> toggleSearch());
+        sortBtnView.setOnClickListener(this::showSortMenu);
+        infoBtnView.setOnClickListener(btn -> {
+            Activity act = getActivity();
+            if (act == null || act.isFinishing() || act.isDestroyed()) return;
+            AdMobManager ads = AdMobManager.get(act);
+            OptionsSheet.setAnchorView(getView());
+            boolean showUmpOptions = ads.isPrivacyOptionsRequired();
+            OptionsSheet.showInfo(act,
                     getString(R.string.privacy_title),
                     getString(R.string.privacy_body),
                     getString(R.string.privacy_policy_link_label),
                     getString(R.string.privacy_policy_url),
-                    ads.isPrivacyOptionsRequired(),
-                    () -> ads.showPrivacyOptionsForm(requireActivity(), null));
+                    showUmpOptions,
+                    getString(R.string.privacy_options),
+                    showUmpOptions ? (b -> ads.showPrivacyOptionsForm(act, ok -> {
+                        if (!ok && isAdded()) {
+                            android.widget.Toast.makeText(act,
+                                    R.string.privacy_options_unavailable,
+                                    android.widget.Toast.LENGTH_SHORT).show();
+                        }
+                    })) : null);
         });
         View importBtn = v.findViewById(R.id.importBtn);
+        importBtnView = importBtn;
         if (importBtn != null) {
             importBtn.setOnClickListener(view -> {
                 if (openImportLauncher != null) {
+                    AdMobManager.get(requireContext()).suppressNextAppOpen();
                     openImportLauncher.launch(new String[]{
                             "audio/*", "application/ogg"});
                 }
             });
         }
+        View sidebarCollapseBtn = v.findViewById(R.id.sidebarCollapseBtn);
+        sidebarCollapseBtnView = sidebarCollapseBtn;
+        if (sidebarCollapseBtn != null) {
+            boolean showCollapse = host instanceof MainActivity
+                    && ((MainActivity) host).isTwoPane();
+            sidebarCollapseBtn.setVisibility(showCollapse ? View.VISIBLE : View.GONE);
+            sidebarCollapseBtn.setOnClickListener(view -> {
+                Activity a = getActivity();
+                if (a instanceof MainActivity) {
+                    ((MainActivity) a).setLibraryCollapsed(true);
+                }
+            });
+            PressAnim.applySoft(sidebarCollapseBtn, 0.92f);
+        }
+
+        // Accessibility button roles on header and selection controls.
+        OptionsSheet.applyButtonRole(importBtn);
+        OptionsSheet.applyButtonRole(searchToggleView);
+        OptionsSheet.applyButtonRole(sortBtnView);
+        OptionsSheet.applyButtonRole(infoBtnView);
+        OptionsSheet.applyButtonRole(sidebarCollapseBtn);
+        OptionsSheet.applyButtonRole(selCloseView);
+        OptionsSheet.applyButtonRole(selExport);
+        OptionsSheet.applyButtonRole(selDelete);
+        OptionsSheet.applyButtonRole(selAll);
+        OptionsSheet.applyButtonRole(searchClear);
 
         // Press feedback on every tappable header / selection control.
-        PressAnim.apply(v.findViewById(R.id.searchToggle));
-        PressAnim.apply(v.findViewById(R.id.sortBtn));
-        if (importBtn != null) PressAnim.apply(importBtn);
-        PressAnim.apply(v.findViewById(R.id.selClose));
+        PressAnim.applySoft(v.findViewById(R.id.searchToggle), 0.92f);
+        PressAnim.applySoft(v.findViewById(R.id.sortBtn), 0.92f);
+        PressAnim.applySoft(v.findViewById(R.id.infoBtn), 0.92f);
+        if (importBtn != null) PressAnim.applySoft(importBtn, 0.92f);
+        PressAnim.applySoft(v.findViewById(R.id.selClose), 0.92f);
         PressAnim.apply(selAll);
-        PressAnim.apply(selExport);
-        PressAnim.apply(selDelete);
-        PressAnim.apply(searchClear);
-        for (TextView chip : chips) PressAnim.apply(chip);
+        PressAnim.applySoft(selExport, 0.92f);
+        PressAnim.applySoft(selDelete, 0.92f);
+        PressAnim.applySoft(searchClear, 0.92f);
+        for (TextView chip : chips) PressAnim.applySoft(chip, 0.96f);
 
         searchInput.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int st, int c, int a) {}
             @Override public void onTextChanged(CharSequence s, int st, int b, int c) {
-                query = s.toString().trim().toLowerCase();
-                searchClear.setVisibility(query.isEmpty() ? View.GONE : View.VISIBLE);
+                query = s.toString().trim().toLowerCase(Locale.ROOT);
+                animateSearchClear(!query.isEmpty());
                 refresh();
             }
             @Override public void afterTextChanged(Editable s) {}
@@ -340,6 +473,64 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         selAll.setOnClickListener(view -> toggleSelectAll());
         selDelete.setOnClickListener(view -> deleteSelected());
         selExport.setOnClickListener(view -> showMassExportOptions());
+
+        rootLayoutListener = (view, left, top, right, bottom,
+                oldLeft, oldTop, oldRight, oldBottom) -> {
+            int w = right - left;
+            if (w > 0 && w != lastResponsiveWidthPx) {
+                applyResponsiveLayout(w);
+            }
+        };
+        v.addOnLayoutChangeListener(rootLayoutListener);
+        v.post(() -> {
+            if (isAdded() && getView() != null && getView().getWidth() > 0) {
+                applyResponsiveLayout(getView().getWidth());
+            }
+        });
+
+        if (savedInstanceState != null) {
+            String savedFilter = savedInstanceState.getString("lib_filter", null);
+            if (savedFilter != null) {
+                try {
+                    filter = Filter.valueOf(savedFilter);
+                } catch (IllegalArgumentException ignored) {
+                    filter = Filter.ALL;
+                }
+            }
+            boolean savedSelMode = savedInstanceState.getBoolean("lib_sel_mode", false);
+            long[] savedIds = savedInstanceState.getLongArray("lib_sel_ids");
+            selection.clear();
+            if (savedIds != null) {
+                for (long id : savedIds) selection.add(id);
+            }
+            selectionMode = savedSelMode;
+            headerInSelection = selectionMode;
+            if (normalHeader != null && selectionBar != null) {
+                normalHeader.setVisibility(selectionMode ? View.GONE : View.VISIBLE);
+                selectionBar.setVisibility(selectionMode ? View.VISIBLE : View.GONE);
+            }
+            setSelectionFabVisibility(selectionMode);
+
+            boolean savedSearchOpen = savedInstanceState.getBoolean("lib_search_open", false);
+            String savedQuery = savedInstanceState.getString("lib_query", "");
+            if (savedQuery == null) savedQuery = "";
+            searchOpen = savedSearchOpen;
+            if (searchOpen && searchBar != null) {
+                searchBar.setVisibility(View.VISIBLE);
+                searchBar.setAlpha(1f);
+                if (!savedQuery.isEmpty() && searchInput != null) {
+                    searchInput.setText(savedQuery);
+                    searchInput.setSelection(savedQuery.length());
+                }
+                query = savedQuery.trim().toLowerCase(Locale.ROOT);
+                if (searchClear != null) {
+                    searchClear.setVisibility(query.isEmpty() ? View.GONE : View.VISIBLE);
+                    searchClear.setAlpha(query.isEmpty() ? 0f : 1f);
+                }
+            } else {
+                query = savedQuery.trim().toLowerCase(Locale.ROOT);
+            }
+        }
 
         paintChips();
         refresh();
@@ -371,13 +562,35 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
     };
 
     @Override
+    public void onSaveInstanceState(@NonNull Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putString("lib_filter", filter != null ? filter.name() : Filter.ALL.name());
+        outState.putBoolean("lib_search_open", searchOpen);
+        outState.putString("lib_query", query != null ? query : "");
+        outState.putBoolean("lib_sel_mode", selectionMode);
+        long[] ids = new long[selection.size()];
+        int idx = 0;
+        for (Long id : selection) {
+            if (id != null) ids[idx++] = id;
+        }
+        outState.putLongArray("lib_sel_ids", ids);
+    }
+
+    @Override
     public void onResume() {
         super.onResume();
         TakesRepository.addListener(repoListener);
         ConversionJobs.addListener(jobsListener);
         registerConvReceiver();
-        AdMobManager.get(requireContext()).onLibraryResumed();
+        AdMobManager ads = AdMobManager.get(requireContext());
+        ads.onLibraryResumed();
+        if (libraryAdContainer != null && getActivity() != null
+                && !ads.isLibraryAdLoaded() && !ads.isLibraryAdLoading()) {
+            ads.bindLibraryAd(requireActivity(), libraryAdContainer,
+                    selectionMode || isSearchOpen());
+        }
         refresh();
+        notifyHostBackStateChanged();
     }
 
     @Override
@@ -511,8 +724,9 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
                             // notification shade); it is not a failure and
                             // must not claim the raw was kept.
                         } else {
+                            OptionsSheet.setAnchorView(getView());
                             OptionsSheet.showResult(requireContext(), false,
-                                    "Save failed", null);
+                                    getString(R.string.err_save_failed), null);
                         }
                     });
                 }
@@ -538,9 +752,27 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
 
     @Override
     public void onDestroyView() {
+        handler.removeCallbacksAndMessages(null);
+        structuralPending = false;
+        View rootView = getView();
+        if (rootView != null && rootLayoutListener != null) {
+            rootView.removeOnLayoutChangeListener(rootLayoutListener);
+        }
+        rootLayoutListener = null;
+        lastResponsiveWidthPx = -1;
+        if (searchBarAnimator != null) {
+            searchBarAnimator.cancel();
+            searchBarAnimator = null;
+        }
+        headerSwapToken++;
         stopPlayback();
         if (getContext() != null) {
             AdMobManager.get(getContext()).onLibraryDestroyed();
+        }
+        imeBottomInsetPx = 0;
+        Activity destroyHost = getActivity();
+        if (destroyHost instanceof MainActivity) {
+            ((MainActivity) destroyHost).setImeVisible(false);
         }
         libraryAdContainer = null;
         super.onDestroyView();
@@ -548,24 +780,302 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
 
     // ---- search ----
 
+    private float dp(float value) {
+        return value * getResources().getDisplayMetrics().density;
+    }
+
+    private int computeLibraryAdBottomMarginPx(boolean twoPane) {
+        if (!twoPane) {
+            return getResources().getDimensionPixelSize(R.dimen.fab_wrap_size)
+                    + getResources().getDimensionPixelSize(R.dimen.fab_bar_margin_bottom)
+                    + Math.round(dp(12f));
+        }
+        return Math.round(dp(8f));
+    }
+
+    private void applyLibraryAdBottomMargin() {
+        if (!isAdded() || libraryAdContainer == null
+                || !(libraryAdContainer.getLayoutParams() instanceof ViewGroup.MarginLayoutParams)) {
+            return;
+        }
+        Activity host = getActivity();
+        boolean twoPane = host instanceof MainActivity && ((MainActivity) host).isTwoPane();
+        ViewGroup.MarginLayoutParams mlp =
+                (ViewGroup.MarginLayoutParams) libraryAdContainer.getLayoutParams();
+        int bottom = computeLibraryAdBottomMarginPx(twoPane);
+        if (mlp.bottomMargin != bottom) {
+            mlp.bottomMargin = bottom;
+            libraryAdContainer.setLayoutParams(mlp);
+        }
+    }
+
+    /**
+     * Adapts header chrome, search bar, chip strip, list margins, and empty
+     * state to the actual Library pane width: sleek and non-truncating inside
+     * 300-360dp desktop sidebars, balanced on phones, and cleanly centered
+     * (max 560dp content column) when shown full-width on wide tablets.
+     */
+    private void applyResponsiveLayout(int widthPx) {
+        if (widthPx <= 0 || widthPx == lastResponsiveWidthPx
+                || !isAdded() || getView() == null) {
+            return;
+        }
+        lastResponsiveWidthPx = widthPx;
+        float density = Math.max(1f, getResources().getDisplayMetrics().density);
+        int widthDp = Math.round(widthPx / density);
+
+        if (adapter != null) {
+            adapter.setPaneWidthDp(widthDp);
+        }
+
+        Activity host = getActivity();
+        boolean twoPane = host instanceof MainActivity
+                && ((MainActivity) host).isTwoPane();
+        boolean narrow = widthDp < 380;
+        boolean wideStandalone = !twoPane && widthDp >= 560;
+
+        int sidePadPx;
+        if (wideStandalone) {
+            int maxContentPx = Math.round(dp(560f));
+            sidePadPx = Math.max(Math.round(dp(24f)), (widthPx - maxContentPx) / 2);
+        } else if (narrow) {
+            sidePadPx = Math.round(dp(12f));
+        } else {
+            sidePadPx = Math.round(dp(16f));
+        }
+
+        if (normalHeader != null) {
+            int hdrStart = narrow
+                    ? Math.max(Math.round(dp(8f)), sidePadPx - Math.round(dp(2f)))
+                    : sidePadPx + Math.round(dp(4f));
+            int hdrEnd = narrow ? Math.round(dp(8f)) : sidePadPx;
+            normalHeader.setPaddingRelative(hdrStart, normalHeader.getPaddingTop(),
+                    hdrEnd, normalHeader.getPaddingBottom());
+        }
+        if (selectionBar != null) {
+            int selStart = Math.max(Math.round(dp(8f)), sidePadPx - Math.round(dp(4f)));
+            int selEnd = narrow ? Math.round(dp(8f)) : sidePadPx;
+            selectionBar.setPaddingRelative(selStart, selectionBar.getPaddingTop(),
+                    selEnd, selectionBar.getPaddingBottom());
+        }
+
+        int btnSize = Math.round(dp(48f));
+        int btnPad = Math.round(dp(narrow ? 14f : 13f));
+        int btnGap = narrow ? Math.round(dp(widthDp < 340 ? 0f : 2f)) : Math.round(dp(6f));
+        View[] headerBtns = new View[]{
+                importBtnView, searchToggleView, sortBtnView,
+                infoBtnView, sidebarCollapseBtnView
+        };
+        for (View b : headerBtns) {
+            if (b == null) continue;
+            ViewGroup.LayoutParams lp = b.getLayoutParams();
+            if (lp != null) {
+                lp.width = btnSize;
+                lp.height = btnSize;
+                if (lp instanceof ViewGroup.MarginLayoutParams) {
+                    ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) lp;
+                    if (b == importBtnView) {
+                        mlp.setMarginEnd(btnGap);
+                    } else if (b != searchToggleView) {
+                        mlp.setMarginStart(btnGap);
+                    }
+                }
+                b.setLayoutParams(lp);
+            }
+            b.setPadding(btnPad, btnPad, btnPad, btnPad);
+        }
+
+        View[] selBtns = new View[]{selCloseView, selExport, selDelete};
+        for (View b : selBtns) {
+            if (b == null) continue;
+            ViewGroup.LayoutParams lp = b.getLayoutParams();
+            if (lp != null) {
+                lp.width = btnSize;
+                lp.height = btnSize;
+                if (b == selDelete && lp instanceof ViewGroup.MarginLayoutParams) {
+                    ((ViewGroup.MarginLayoutParams) lp).setMarginStart(btnGap);
+                }
+                b.setLayoutParams(lp);
+            }
+            b.setPadding(btnPad, btnPad, btnPad, btnPad);
+        }
+
+        if (libraryTitle != null) {
+            float titleSp = widthDp < 340 ? 20f
+                    : (narrow ? 21f : (wideStandalone ? 26f : 24f));
+            libraryTitle.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, titleSp);
+        }
+
+        if (searchBar != null
+                && searchBar.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+            ViewGroup.MarginLayoutParams mlp =
+                    (ViewGroup.MarginLayoutParams) searchBar.getLayoutParams();
+            mlp.leftMargin = sidePadPx;
+            mlp.rightMargin = sidePadPx;
+            searchBar.setLayoutParams(mlp);
+        }
+
+        if (chipRow != null) {
+            chipRow.setPadding(sidePadPx, chipRow.getPaddingTop(),
+                    sidePadPx, chipRow.getPaddingBottom());
+        }
+
+        if (libraryAdContainer != null
+                && libraryAdContainer.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+            ViewGroup.MarginLayoutParams mlp =
+                    (ViewGroup.MarginLayoutParams) libraryAdContainer.getLayoutParams();
+            mlp.leftMargin = sidePadPx;
+            mlp.rightMargin = sidePadPx;
+            mlp.bottomMargin = computeLibraryAdBottomMarginPx(twoPane);
+            libraryAdContainer.setLayoutParams(mlp);
+        }
+
+        if (list != null) {
+            int listSidePad = wideStandalone
+                    ? Math.max(0, sidePadPx - Math.round(dp(16f))) : 0;
+            int listBottomPad = twoPane ? Math.round(dp(28f)) : defaultListBottomPadPx;
+            list.setPadding(listSidePad, list.getPaddingTop(),
+                    listSidePad, listBottomPad + imeBottomInsetPx);
+        }
+
+        if (emptyState != null) {
+            int emptySidePad = Math.max(Math.round(dp(24f)), sidePadPx);
+            int emptyBottomPad = twoPane ? Math.round(dp(28f)) : defaultEmptyBottomPadPx;
+            emptyState.setPadding(emptySidePad, emptyState.getPaddingTop(),
+                    emptySidePad, emptyBottomPad);
+        }
+    }
+
+    private void animateSearchClear(boolean show) {
+        if (searchClear == null) return;
+        boolean visibleNow = searchClear.getVisibility() == View.VISIBLE
+                && searchClear.getAlpha() > 0.5f;
+        if (show == visibleNow) return;
+        searchClear.animate().cancel();
+        if (show) {
+            if (searchClear.getVisibility() != View.VISIBLE) {
+                searchClear.setAlpha(0f);
+                searchClear.setScaleX(0.85f);
+                searchClear.setScaleY(0.85f);
+                searchClear.setVisibility(View.VISIBLE);
+            }
+            searchClear.animate()
+                    .alpha(1f).scaleX(1f).scaleY(1f)
+                    .setDuration(150L)
+                    .setInterpolator(PressAnim.SMOOTH_OUT)
+                    .start();
+        } else {
+            searchClear.animate()
+                    .alpha(0f).scaleX(0.85f).scaleY(0.85f)
+                    .setDuration(130L)
+                    .setInterpolator(PressAnim.FAST_OUT_SLOW_IN)
+                    .withEndAction(() -> {
+                        if (query.isEmpty() && searchClear != null) {
+                            searchClear.setVisibility(View.GONE);
+                            searchClear.setAlpha(1f);
+                            searchClear.setScaleX(1f);
+                            searchClear.setScaleY(1f);
+                        }
+                    })
+                    .start();
+        }
+    }
+
     private void toggleSearch() {
-        if (searchBar.getVisibility() == View.VISIBLE) {
+        if (searchOpen) {
             closeSearch();
         } else {
-            searchBar.setVisibility(View.VISIBLE);
-            searchBar.setAlpha(0f);
-            searchBar.setTranslationY(-18f);
-            searchBar.animate().cancel();
-            searchBar.animate()
-                    .alpha(1f).translationY(0f)
-                    .setDuration(260)
-                    .setInterpolator(new android.view.animation.DecelerateInterpolator(1.4f))
-                    .start();
-            searchInput.requestFocus();
-            InputMethodManager imm = (InputMethodManager)
-                    requireContext().getSystemService(Context.INPUT_METHOD_SERVICE);
-            if (imm != null) imm.showSoftInput(searchInput, InputMethodManager.SHOW_IMPLICIT);
+            openSearch();
         }
+    }
+
+    private void openSearch() {
+        if (searchBar == null) return;
+        searchOpen = true;
+        notifyHostBackStateChanged();
+        if (searchBarAnimator != null) {
+            searchBarAnimator.cancel();
+            searchBarAnimator = null;
+        }
+        final boolean wasVisible = searchBar.getVisibility() == View.VISIBLE
+                && searchBar.getHeight() > 0;
+        final int startH = wasVisible ? searchBar.getHeight() : 0;
+        final float startAlpha = wasVisible ? searchBar.getAlpha() : 0f;
+        final float slidePx = dp(6f);
+
+        searchBar.setVisibility(View.VISIBLE);
+        int widthSpec;
+        View root = getView();
+        if (root != null && root.getWidth() > 0) {
+            int margins = 0;
+            ViewGroup.LayoutParams lp = searchBar.getLayoutParams();
+            if (lp instanceof ViewGroup.MarginLayoutParams) {
+                ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) lp;
+                margins = mlp.leftMargin + mlp.rightMargin;
+            }
+            int availW = Math.max(0, root.getWidth() - margins);
+            widthSpec = View.MeasureSpec.makeMeasureSpec(availW, View.MeasureSpec.EXACTLY);
+        } else {
+            widthSpec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED);
+        }
+        searchBar.measure(widthSpec,
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        final int targetH = searchBar.getMeasuredHeight();
+
+        if (targetH > 0) {
+            searchBar.getLayoutParams().height = startH;
+            searchBar.setAlpha(startAlpha);
+            searchBar.setTranslationY(wasVisible ? searchBar.getTranslationY() : -slidePx);
+            searchBar.requestLayout();
+            final float startTy = searchBar.getTranslationY();
+
+            ValueAnimator anim = ValueAnimator.ofInt(startH, targetH);
+            anim.setDuration(MOTION_MS);
+            anim.setInterpolator(PressAnim.SMOOTH_OUT);
+            anim.addUpdateListener(a -> {
+                if (searchBar == null) return;
+                int val = (int) a.getAnimatedValue();
+                float frac = a.getAnimatedFraction();
+                searchBar.getLayoutParams().height = val;
+                float alphaFrac = Math.max(0f, Math.min(1f, (frac - 0.25f) / 0.75f));
+                searchBar.setAlpha(startAlpha + (1f - startAlpha) * alphaFrac);
+                searchBar.setTranslationY(startTy * (1f - frac));
+                searchBar.requestLayout();
+            });
+            anim.addListener(new AnimatorListenerAdapter() {
+                private boolean cancelled = false;
+
+                @Override
+                public void onAnimationCancel(Animator animation) {
+                    cancelled = true;
+                }
+
+                @Override
+                public void onAnimationEnd(Animator animation) {
+                    if (cancelled || searchBar == null) return;
+                    searchBar.getLayoutParams().height = ViewGroup.LayoutParams.WRAP_CONTENT;
+                    searchBar.setAlpha(1f);
+                    searchBar.setTranslationY(0f);
+                    searchBar.requestLayout();
+                    searchBarAnimator = null;
+                }
+            });
+            searchBarAnimator = anim;
+            anim.start();
+        } else {
+            searchBar.getLayoutParams().height = ViewGroup.LayoutParams.WRAP_CONTENT;
+            searchBar.setAlpha(1f);
+            searchBar.setTranslationY(0f);
+        }
+
+        if (getContext() != null && libraryAdContainer != null) {
+            AdMobManager.get(getContext()).updateLibraryAdVisibility(
+                    libraryAdContainer, true);
+        }
+        searchInput.requestFocus();
+        InputMethodManager imm = (InputMethodManager)
+                requireContext().getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (imm != null) imm.showSoftInput(searchInput, InputMethodManager.SHOW_IMPLICIT);
     }
 
     private void closeSearch() {
@@ -573,23 +1083,87 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         try {
             searchInput.clearFocus();
         } catch (Exception ignored) {}
-        if (searchBar.getVisibility() != View.VISIBLE) return;
-        searchBar.animate().cancel();
-        searchBar.animate()
-                .alpha(0f).translationY(-14f)
-                .setDuration(190)
-                .setInterpolator(new android.view.animation.AccelerateInterpolator())
-                .withEndAction(() -> {
-                    searchBar.setVisibility(View.GONE);
-                    searchBar.setAlpha(1f);
-                    searchBar.setTranslationY(0f);
-                })
-                .start();
+        if (searchBar == null) {
+            searchOpen = false;
+            notifyHostBackStateChanged();
+            return;
+        }
+        if (!searchOpen && searchBar.getVisibility() != View.VISIBLE) return;
+        searchOpen = false;
+        notifyHostBackStateChanged();
+        if (searchBarAnimator != null) {
+            searchBarAnimator.cancel();
+            searchBarAnimator = null;
+        }
         if (!query.isEmpty()) searchInput.setText("");
+        if (getContext() != null && libraryAdContainer != null) {
+            AdMobManager ads = AdMobManager.get(getContext());
+            if (!selectionMode && getActivity() != null
+                    && !ads.isLibraryAdLoaded() && !ads.isLibraryAdLoading()) {
+                ads.bindLibraryAd(requireActivity(), libraryAdContainer, false);
+            } else {
+                ads.updateLibraryAdVisibility(libraryAdContainer, selectionMode);
+            }
+        }
+        final int startH = searchBar.getHeight() > 0
+                ? searchBar.getHeight() : searchBar.getMeasuredHeight();
+        final float startAlpha = searchBar.getAlpha();
+        final float slidePx = dp(6f);
+        if (startH <= 0) {
+            searchBar.setVisibility(View.GONE);
+            searchBar.getLayoutParams().height = ViewGroup.LayoutParams.WRAP_CONTENT;
+            searchBar.setAlpha(1f);
+            searchBar.setTranslationY(0f);
+            return;
+        }
+        ValueAnimator anim = ValueAnimator.ofInt(startH, 0);
+        anim.setDuration(200L);
+        anim.setInterpolator(PressAnim.SMOOTH_OUT);
+        anim.addUpdateListener(a -> {
+            if (searchBar == null) return;
+            int val = (int) a.getAnimatedValue();
+            float frac = a.getAnimatedFraction();
+            searchBar.getLayoutParams().height = val;
+            searchBar.setAlpha(startAlpha * (1f - frac));
+            searchBar.setTranslationY(-slidePx * frac);
+            searchBar.requestLayout();
+        });
+        anim.addListener(new AnimatorListenerAdapter() {
+            private boolean cancelled = false;
+
+            @Override
+            public void onAnimationCancel(Animator animation) {
+                cancelled = true;
+            }
+
+            @Override
+            public void onAnimationEnd(Animator animation) {
+                if (cancelled || searchBar == null) return;
+                searchBar.setVisibility(View.GONE);
+                searchBar.getLayoutParams().height = ViewGroup.LayoutParams.WRAP_CONTENT;
+                searchBar.setAlpha(1f);
+                searchBar.setTranslationY(0f);
+                searchBar.requestLayout();
+                searchBarAnimator = null;
+            }
+        });
+        searchBarAnimator = anim;
+        anim.start();
     }
 
     private boolean isSearchOpen() {
-        return searchBar != null && searchBar.getVisibility() == View.VISIBLE;
+        return searchBar != null && searchOpen;
+    }
+
+    public boolean hasBackConsumableState() {
+        return selectionMode || isSearchOpen();
+    }
+
+    private void notifyHostBackStateChanged() {
+        Activity host = getActivity();
+        if (host instanceof MainActivity) {
+            ((MainActivity) host).updateBackCallbackEnabled();
+        }
     }
 
     private void hideKeyboard() {
@@ -600,146 +1174,82 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         }
     }
 
-    private static final int CARD_MIN_WIDTH_DP = 290;
-
-    private RecyclerView.LayoutManager createResponsiveLayoutManager() {
-        float density = getResources().getDisplayMetrics().density;
-        int widthPx = getResources().getDisplayMetrics().widthPixels;
-        Activity host = getActivity();
-        if (host instanceof MainActivity && ((MainActivity) host).isTwoPane()) {
-            View libPane = host.findViewById(R.id.libraryPane);
-            if (libPane != null && libPane.getWidth() > 0) {
-                widthPx = libPane.getWidth();
-            } else {
-                widthPx = widthPx / 2;
-            }
-        }
-        int span = computeSpanCount(widthPx);
-        int cardW = Math.round((widthPx / (float) span) / density);
-        if (adapter != null) adapter.setGridMetrics(span, cardW);
-        StaggeredGridLayoutManager sgm = new StaggeredGridLayoutManager(
-                span, StaggeredGridLayoutManager.VERTICAL);
-        sgm.setGapStrategy(StaggeredGridLayoutManager.GAP_HANDLING_NONE);
-        return sgm;
-    }
-
-    private void updateLibraryLayoutForWidth(int widthPx) {
-        if (!isAdded() || list == null || adapter == null) return;
-        float density = getResources().getDisplayMetrics().density;
-        int span = computeSpanCount(widthPx);
-        RecyclerView.LayoutManager lm = list.getLayoutManager();
-        if (lm instanceof StaggeredGridLayoutManager
-                && span != ((StaggeredGridLayoutManager) lm).getSpanCount()) {
-            ((StaggeredGridLayoutManager) lm).setSpanCount(span);
-        }
-        int hPad = span > 1 ? Math.round(10 * density) : 0;
-        if (list.getPaddingLeft() != hPad || list.getPaddingRight() != hPad) {
-            list.setPadding(hPad, list.getPaddingTop(), hPad, list.getPaddingBottom());
-        }
-        int cardW = Math.round(((widthPx - hPad * 2) / (float) span) / density);
-        if (adapter.setGridMetrics(span, cardW)) {
-            adapter.notifyDataSetChanged();
-        }
-    }
-
-    private void adaptHeaderForPaneWidth(int widthPx) {
-        if (!isAdded() || normalHeader == null) return;
-        float density = getResources().getDisplayMetrics().density;
-        float widthDp = widthPx / density;
-        boolean tight = widthDp < 340f;
-        int pStart = Math.round((tight ? 12 : 20) * density);
-        int pEnd = Math.round((tight ? 8 : 12) * density);
-        if (normalHeader.getPaddingLeft() != pStart || normalHeader.getPaddingRight() != pEnd) {
-            normalHeader.setPadding(pStart, normalHeader.getPaddingTop(),
-                    pEnd, normalHeader.getPaddingBottom());
-        }
-        View root = getView();
-        if (root == null) return;
-        TextView libTitle = root.findViewById(R.id.libraryTitle);
-        if (libTitle != null) {
-            libTitle.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, tight ? 18f : 26f);
-        }
-        if (subtitle != null) {
-            subtitle.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, tight ? 11f : 13f);
-        }
-        int btnSize = tight
-                ? Math.round(36 * density)
-                : getResources().getDimensionPixelSize(R.dimen.lib_header_btn_size);
-        int btnPad = tight
-                ? Math.round(8 * density)
-                : getResources().getDimensionPixelSize(R.dimen.lib_header_btn_pad);
-        int btnGap = tight
-                ? Math.round(3 * density)
-                : getResources().getDimensionPixelSize(R.dimen.lib_header_btn_gap);
-        int[] btnIds = {R.id.importBtn, R.id.searchToggle, R.id.sortBtn, R.id.infoBtn};
-        for (int i = 0; i < btnIds.length; i++) {
-            View b = root.findViewById(btnIds[i]);
-            if (b == null) continue;
-            ViewGroup.LayoutParams lp = b.getLayoutParams();
-            if (lp instanceof ViewGroup.MarginLayoutParams) {
-                ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) lp;
-                boolean changed = mlp.width != btnSize || mlp.height != btnSize;
-                mlp.width = btnSize;
-                mlp.height = btnSize;
-                if (i == 0 && mlp.rightMargin != btnGap) {
-                    mlp.rightMargin = btnGap;
-                    changed = true;
-                } else if (i >= 2 && mlp.leftMargin != btnGap) {
-                    mlp.leftMargin = btnGap;
-                    changed = true;
-                }
-                if (changed) b.setLayoutParams(mlp);
-            }
-            if (b.getPaddingLeft() != btnPad) {
-                b.setPadding(btnPad, btnPad, btnPad, btnPad);
-            }
-        }
-    }
-
-    private int computeSpanCount(int widthPx) {
-        float density = getResources().getDisplayMetrics().density;
-        int minCardPx = Math.round(CARD_MIN_WIDTH_DP * density);
-        return Math.max(1, widthPx / minCardPx);
-    }
-
     // ---- filtering / sorting ----
 
     private void paintChips() {
         for (int i = 0; i < chips.length; i++) {
             boolean active = chipFilters[i] == filter;
+            if (active) activeChipIndex = i;
+            chips[i].setSelected(active);
+            Object tag = chips[i].getTag();
+            if (tag instanceof ValueAnimator) ((ValueAnimator) tag).cancel();
+            chips[i].setTag(null);
             chips[i].setBackgroundResource(active
                     ? R.drawable.bg_chip_selected : R.drawable.bg_chip);
-            chips[i].setTextColor(active ? 0xFFFFFFFF : 0xFF9AA3AF);
+            chips[i].setTextColor(active ? CHIP_TEXT_ACTIVE : CHIP_TEXT_IDLE);
             chips[i].setAlpha(1f);
         }
     }
 
     private void paintChipsAnimated() {
+        Context ctx = getContext();
+        int prevIndex = activeChipIndex;
+        int nextIndex = prevIndex;
         for (int i = 0; i < chips.length; i++) {
-            boolean active = chipFilters[i] == filter;
-            chips[i].setBackgroundResource(active
-                    ? R.drawable.bg_chip_selected : R.drawable.bg_chip);
-            chips[i].setTextColor(active ? 0xFFFFFFFF : 0xFF9AA3AF);
-            if (active) {
-                chips[i].animate().cancel();
-                chips[i].setScaleX(0.92f);
-                chips[i].setScaleY(0.92f);
-                chips[i].animate()
-                        .scaleX(1f).scaleY(1f)
-                        .setDuration(220)
-                        .setInterpolator(
-                                new android.view.animation.OvershootInterpolator(2.2f))
-                        .start();
+            if (chipFilters[i] == filter) {
+                nextIndex = i;
+                break;
             }
+        }
+        activeChipIndex = nextIndex;
+        for (int i = 0; i < chips.length; i++) {
+            TextView chip = chips[i];
+            boolean active = i == nextIndex;
+            chip.setSelected(active);
+            boolean changed = (i == prevIndex || i == nextIndex) && prevIndex != nextIndex;
+            if (!changed || ctx == null) {
+                chip.setBackgroundResource(active
+                        ? R.drawable.bg_chip_selected : R.drawable.bg_chip);
+                chip.setTextColor(active ? CHIP_TEXT_ACTIVE : CHIP_TEXT_IDLE);
+                continue;
+            }
+            Drawable fromBg = ContextCompat.getDrawable(ctx,
+                    active ? R.drawable.bg_chip : R.drawable.bg_chip_selected);
+            Drawable toBg = ContextCompat.getDrawable(ctx,
+                    active ? R.drawable.bg_chip_selected : R.drawable.bg_chip);
+            if (fromBg != null && toBg != null) {
+                TransitionDrawable td = new TransitionDrawable(
+                        new Drawable[]{fromBg.mutate(), toBg.mutate()});
+                td.setCrossFadeEnabled(true);
+                chip.setBackground(td);
+                td.startTransition(200);
+            } else {
+                chip.setBackgroundResource(active
+                        ? R.drawable.bg_chip_selected : R.drawable.bg_chip);
+            }
+            Object prevAnim = chip.getTag();
+            if (prevAnim instanceof ValueAnimator) {
+                ((ValueAnimator) prevAnim).cancel();
+            }
+            int fromColor = chip.getCurrentTextColor();
+            int toColor = active ? CHIP_TEXT_ACTIVE : CHIP_TEXT_IDLE;
+            ValueAnimator colorAnim = ValueAnimator.ofObject(
+                    new ArgbEvaluator(), fromColor, toColor);
+            colorAnim.setDuration(200L);
+            colorAnim.setInterpolator(PressAnim.SMOOTH_OUT);
+            colorAnim.addUpdateListener(a -> chip.setTextColor((int) a.getAnimatedValue()));
+            colorAnim.addListener(new AnimatorListenerAdapter() {
+                @Override
+                public void onAnimationEnd(Animator animation) {
+                    if (chip.getTag() == animation) chip.setTag(null);
+                }
+            });
+            chip.setTag(colorAnim);
+            colorAnim.start();
         }
     }
 
     private void showSortMenu(View anchor) {
-        // Press bounce on the anchor for tactile feedback.
-        anchor.animate().cancel();
-        anchor.setScaleX(0.85f);
-        anchor.setScaleY(0.85f);
-        anchor.animate().scaleX(1f).scaleY(1f).setDuration(180).start();
 
         Sort[] values = Sort.values();
         List<OptionsSheet.Item> items = new ArrayList<>();
@@ -750,11 +1260,14 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
                     () -> {
                         sort = option;
                         saveSort();
+                        if (adapter != null) adapter.triggerListEntrance();
                         refresh();
-                        OptionsSheet.showTopPopup(requireContext(), "List sorted");
+                        OptionsSheet.setAnchorView(getView());
+                        OptionsSheet.showTopPopup(requireContext(), getString(R.string.library_list_sorted));
                     }));
         }
         int total = TakesRepository.all().size();
+        OptionsSheet.setAnchorView(getView());
         OptionsSheet.showOptions(requireContext(),
                 getString(R.string.sort_by),
                 getString(R.string.sort_subtitle, total),
@@ -826,18 +1339,75 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
                 if (!isAdded() || getView() == null) return;
                 refresh();
                 if (imported != null) {
-                    OptionsSheet.showTopPopup(requireContext(), "Audio imported");
+                    OptionsSheet.setAnchorView(getView());
+                    OptionsSheet.showTopPopup(requireContext(), getString(R.string.library_audio_imported));
                 } else {
+                    OptionsSheet.setAnchorView(getView());
                     OptionsSheet.showResult(requireContext(), false,
-                            "Import failed", null);
+                            getString(R.string.err_import_failed), null);
                 }
             });
         }, "takeone-import").start();
     }
 
-    /** External refresh (e.g. MainActivity after library init). */
+    /** External refresh (e.g. MainActivity after library init or Studio save). */
     public void refreshExternal() {
-        if (isAdded() && getView() != null) refresh();
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            handler.post(this::refreshExternal);
+            return;
+        }
+        if (isAdded() && getView() != null && adapter != null) refresh();
+    }
+
+    /** Stops any active or paused Library playback (called when Studio starts audio). */
+    public void stopPlaybackIfActive() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            handler.post(this::stopPlaybackIfActive);
+            return;
+        }
+        if (playingId != -1 || player != null || rawPlayer != null) {
+            stopPlayback();
+        }
+    }
+
+    private boolean isStudioActivelyRecording() {
+        if (RecordingEngine.get().isActivelyRecording()) {
+            return true;
+        }
+        Activity host = getActivity();
+        return host instanceof MainActivity
+                && ((MainActivity) host).isStudioActivelyRecording();
+    }
+
+    private void showCannotPlayWhileRecordingToast() {
+        Context ctx = getContext();
+        if (ctx != null) {
+            Toast.makeText(ctx, ctx.getString(R.string.err_cannot_play_while_recording),
+                    Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void notifyLibraryPlaybackStarted() {
+        Activity host = getActivity();
+        if (host instanceof MainActivity) {
+            ((MainActivity) host).onLibraryPlaybackStarted();
+        }
+    }
+
+    private void notifyTakesDeleted(Set<Long> deletedIds) {
+        if (deletedIds == null || deletedIds.isEmpty()) return;
+        Activity host = getActivity();
+        if (host instanceof MainActivity) {
+            ((MainActivity) host).onTakesDeletedFromLibrary(deletedIds);
+        }
+    }
+
+    private void notifyTakeRenamed(long takeId, String newTitle) {
+        if (newTitle == null || newTitle.trim().isEmpty()) return;
+        Activity host = getActivity();
+        if (host instanceof MainActivity) {
+            ((MainActivity) host).onTakeRenamedInLibrary(takeId, newTitle.trim());
+        }
     }
 
     private void refresh() {
@@ -846,6 +1416,18 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         // repository callback racing a destroyed view). Never let a render
         // helper take the process down.
         if (adapter == null || getView() == null) return;
+        if (list != null && list.isComputingLayout()) {
+            if (!refreshDeferredForLayout) {
+                refreshDeferredForLayout = true;
+                list.post(() -> {
+                    refreshDeferredForLayout = false;
+                    if (isAdded() && getView() != null && adapter != null) {
+                        refresh();
+                    }
+                });
+            }
+            return;
+        }
         long now = System.currentTimeMillis();
         List<Take> converting = convertingCards();
         List<Take> shownConverting = new ArrayList<>();
@@ -877,7 +1459,10 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         Set<Long> alive = new HashSet<>();
         for (Take t : TakesRepository.all()) alive.add(t.id);
         selection.retainAll(alive);
-        if (selectionMode && selection.isEmpty()) selectionMode = false;
+        if (selectionMode && selection.isEmpty()) {
+            selectionMode = false;
+            setSelectionFabVisibility(false);
+        }
 
         // A finished conversion replaces a synthetic card (negative id) with
         // its real take (positive id). Under stable ids RecyclerView treats
@@ -891,9 +1476,29 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
                     && ConversionJobs.forTakeId(playingId) == null) {
                 stopPlayback();
             }
+        } else if (!rawMode && playingId != -1
+                && TakesRepository.find(playingId) == null) {
+            stopPlayback();
         }
-        adapter.setTakesAndState(out, playingId, playPaused,
-                selection, selectionMode);
+        if (!hasAnimatedInitialLoad && !out.isEmpty()) {
+            hasAnimatedInitialLoad = true;
+            adapter.triggerListEntrance();
+        }
+        final boolean deferEmptyClear = out.isEmpty()
+                && Boolean.FALSE.equals(lastEmptyState)
+                && list != null && list.getVisibility() == View.VISIBLE
+                && getView() != null && getView().isLaidOut()
+                && PressAnim.areAnimatorsEnabled(getContext());
+        final List<Take> applyOut = out;
+        final Runnable applyListState = () -> {
+            if (adapter != null) {
+                adapter.setTakesAndState(applyOut, playingId, playPaused,
+                        selection, selectionMode);
+            }
+        };
+        if (!deferEmptyClear) {
+            applyListState.run();
+        }
 
         int total = TakesRepository.all().size();
         boolean scoped = !query.isEmpty() || filter != Filter.ALL;
@@ -904,13 +1509,25 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
                 ? getString(R.string.search_count, out.size() - conv, total)
                 : getString(total == 1 ? R.string.take_count_one
                         : R.string.take_count, total);
-        subtitle.setText(base + "  •  " + sortLabel(sort)
+        String nextSubtitle = base + "  •  " + sortLabel(sort)
                 + (conv > 0 ? "  •  " + getString(R.string.conv_active, conv)
-                        : ""));
+                        : "");
+        if (!nextSubtitle.equals(lastSubtitleText)) {
+            boolean shouldFadeSub = lastSubtitleText != null && subtitle.isLaidOut();
+            lastSubtitleText = nextSubtitle;
+            subtitle.setText(nextSubtitle);
+            if (shouldFadeSub) {
+                subtitle.animate().cancel();
+                subtitle.setAlpha(0.6f);
+                subtitle.animate()
+                        .alpha(1f)
+                        .setDuration(160L)
+                        .setInterpolator(PressAnim.SMOOTH_OUT)
+                        .start();
+            }
+        }
 
         boolean empty = out.isEmpty();
-        list.setVisibility(empty ? View.GONE : View.VISIBLE);
-        emptyState.setVisibility(empty ? View.VISIBLE : View.GONE);
         if (empty) {
             if (total == 0) {
                 emptyTitle.setText(R.string.library_empty_title);
@@ -922,10 +1539,99 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
                         : getString(R.string.no_matches_sub, query));
             }
         }
+        updateEmptyStateVisibility(empty, deferEmptyClear ? applyListState : null);
         paintSelectionBar();
         if (getContext() != null && libraryAdContainer != null) {
-            AdMobManager.get(getContext()).updateLibraryAdVisibility(
-                    libraryAdContainer, selectionMode || isSearchOpen());
+            AdMobManager ads = AdMobManager.get(getContext());
+            boolean hideForUi = selectionMode || isSearchOpen();
+            if (!hideForUi && getActivity() != null
+                    && !ads.isLibraryAdLoaded() && !ads.isLibraryAdLoading()) {
+                ads.bindLibraryAd(requireActivity(), libraryAdContainer, false);
+            } else {
+                ads.updateLibraryAdVisibility(libraryAdContainer, hideForUi);
+            }
+        }
+    }
+
+    private void updateEmptyStateVisibility(boolean empty, Runnable onListHidden) {
+        if (list == null || emptyState == null) return;
+        boolean animate = lastEmptyState != null && lastEmptyState != empty
+                && getView() != null && getView().isLaidOut()
+                && PressAnim.areAnimatorsEnabled(getContext());
+        lastEmptyState = empty;
+        final int token = ++emptySwapToken;
+        list.animate().withEndAction(null).cancel();
+        emptyState.animate().withEndAction(null).cancel();
+        if (!animate) {
+            list.setAlpha(1f);
+            list.setVisibility(empty ? View.GONE : View.VISIBLE);
+            emptyState.setAlpha(1f);
+            emptyState.setTranslationY(0f);
+            emptyState.setVisibility(empty ? View.VISIBLE : View.GONE);
+            return;
+        }
+        if (empty) {
+            Runnable showEmpty = () -> {
+                if (token != emptySwapToken || emptyState == null) return;
+                emptyState.setAlpha(0f);
+                emptyState.setTranslationY(dp(8f));
+                emptyState.setVisibility(View.VISIBLE);
+                emptyState.animate()
+                        .alpha(1f)
+                        .translationY(0f)
+                        .setDuration(180L)
+                        .setInterpolator(PressAnim.SMOOTH_OUT)
+                        .start();
+            };
+            if (list.getVisibility() == View.VISIBLE) {
+                list.animate()
+                        .alpha(0f)
+                        .setDuration(110L)
+                        .setInterpolator(PressAnim.FAST_OUT_SLOW_IN)
+                        .withEndAction(() -> {
+                            if (token != emptySwapToken || list == null) return;
+                            if (onListHidden != null) onListHidden.run();
+                            list.setVisibility(View.GONE);
+                            list.setAlpha(1f);
+                            showEmpty.run();
+                        })
+                        .start();
+            } else {
+                if (onListHidden != null) onListHidden.run();
+                list.setVisibility(View.GONE);
+                list.setAlpha(1f);
+                showEmpty.run();
+            }
+        } else {
+            Runnable showList = () -> {
+                if (token != emptySwapToken || list == null) return;
+                list.setAlpha(0f);
+                list.setVisibility(View.VISIBLE);
+                list.animate()
+                        .alpha(1f)
+                        .setDuration(180L)
+                        .setInterpolator(PressAnim.SMOOTH_OUT)
+                        .start();
+            };
+            if (emptyState.getVisibility() == View.VISIBLE) {
+                emptyState.animate()
+                        .alpha(0f)
+                        .setDuration(110L)
+                        .setInterpolator(PressAnim.FAST_OUT_SLOW_IN)
+                        .withEndAction(() -> {
+                            if (token != emptySwapToken || emptyState == null) return;
+                            emptyState.setVisibility(View.GONE);
+                            emptyState.setAlpha(1f);
+                            emptyState.setTranslationY(0f);
+                            showList.run();
+                        })
+                        .start();
+            } else {
+                emptyState.setVisibility(View.GONE);
+                emptyState.setAlpha(1f);
+                emptyState.setTranslationY(0f);
+                showList.run();
+            }
         }
     }
 
@@ -994,7 +1700,7 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
             default: break;
         }
         if (!query.isEmpty() && (t.title == null
-                || !t.title.toLowerCase().contains(query))) return false;
+                || !t.title.toLowerCase(Locale.ROOT).contains(query))) return false;
         return true;
     }
 
@@ -1017,7 +1723,7 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
             }
             String size;
             try {
-                size = Dsp.sizeLabel(new File(job.rawPath).length());
+                size = job.rawBytes > 0L ? Dsp.sizeLabel(job.rawBytes) : "";
             } catch (Exception e) {
                 size = "";
             }
@@ -1068,6 +1774,16 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         selection.clear();
         adapter.setSelection(selection, false);
         paintSelectionBar();
+        if (getContext() != null && libraryAdContainer != null) {
+            AdMobManager ads = AdMobManager.get(getContext());
+            boolean hideForUi = isSearchOpen();
+            if (!hideForUi && getActivity() != null
+                    && !ads.isLibraryAdLoaded() && !ads.isLibraryAdLoading()) {
+                ads.bindLibraryAd(requireActivity(), libraryAdContainer, false);
+            } else {
+                ads.updateLibraryAdVisibility(libraryAdContainer, hideForUi);
+            }
+        }
     }
 
     private void toggleSelection(Take take) {
@@ -1109,38 +1825,66 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
 
     private void paintSelectionBar() {
         boolean showSel = selectionMode;
-        if (showSel && selectionBar.getVisibility() != View.VISIBLE) {
-            normalHeader.setVisibility(View.GONE);
-            selectionBar.setVisibility(View.VISIBLE);
-            selectionBar.setAlpha(0f);
-            selectionBar.setTranslationY(-12f);
-            selectionBar.animate().cancel();
-            selectionBar.animate().alpha(1f).translationY(0f)
-                    .setDuration(240)
-                    .setInterpolator(
-                            new android.view.animation.DecelerateInterpolator(1.4f))
-                    .start();
-        } else if (!showSel && normalHeader.getVisibility() != View.VISIBLE) {
-            selectionBar.setVisibility(View.GONE);
-            normalHeader.setVisibility(View.VISIBLE);
-            normalHeader.setAlpha(0f);
-            normalHeader.setTranslationY(-12f);
-            normalHeader.animate().cancel();
-            normalHeader.animate().alpha(1f).translationY(0f)
-                    .setDuration(240)
-                    .setInterpolator(
-                            new android.view.animation.DecelerateInterpolator(1.4f))
-                    .start();
-        } else {
-            normalHeader.setVisibility(selectionMode ? View.GONE : View.VISIBLE);
-            selectionBar.setVisibility(selectionMode ? View.VISIBLE : View.GONE);
+        if (showSel != headerInSelection) {
+            headerInSelection = showSel;
+            final int token = ++headerSwapToken;
+            final View outgoing = showSel ? normalHeader : selectionBar;
+            final View incoming = showSel ? selectionBar : normalHeader;
+            final float slidePx = dp(6f);
+            final float outDy = showSel ? -slidePx : slidePx;
+            final float inStartDy = showSel ? slidePx : -slidePx;
+
+            outgoing.animate().cancel();
+            incoming.animate().cancel();
+            if (outgoing.getVisibility() == View.VISIBLE && getView() != null
+                    && getView().isLaidOut()) {
+                outgoing.animate()
+                        .alpha(0f)
+                        .translationY(outDy)
+                        .setDuration(100L)
+                        .setInterpolator(PressAnim.FAST_OUT_SLOW_IN)
+                        .withEndAction(() -> {
+                            if (token != headerSwapToken) return;
+                            outgoing.setVisibility(View.GONE);
+                            outgoing.setAlpha(1f);
+                            outgoing.setTranslationY(0f);
+                            incoming.setVisibility(View.VISIBLE);
+                            incoming.setAlpha(0f);
+                            incoming.setTranslationY(inStartDy);
+                            incoming.animate()
+                                    .alpha(1f)
+                                    .translationY(0f)
+                                    .setDuration(180L)
+                                    .setInterpolator(PressAnim.SMOOTH_OUT)
+                                    .start();
+                        })
+                        .start();
+            } else {
+                outgoing.setVisibility(View.GONE);
+                outgoing.setAlpha(1f);
+                outgoing.setTranslationY(0f);
+                incoming.setVisibility(View.VISIBLE);
+                incoming.setAlpha(1f);
+                incoming.setTranslationY(0f);
+            }
         }
-        if (!selectionMode) return;
-        selCount.setText(getString(R.string.selected_count, selection.size()));
-        // Pop the count on every change so selection feels alive.
-        selCount.setScaleX(0.85f);
-        selCount.setScaleY(0.85f);
-        selCount.animate().scaleX(1f).scaleY(1f).setDuration(180).start();
+        if (!selectionMode) {
+            lastSelectionCount = -1;
+            return;
+        }
+        int count = selection.size();
+        selCount.setText(getString(R.string.selected_count, count));
+        if (count != lastSelectionCount) {
+            lastSelectionCount = count;
+            selCount.animate().cancel();
+            selCount.setScaleX(0.94f);
+            selCount.setScaleY(0.94f);
+            selCount.animate()
+                    .scaleX(1f).scaleY(1f)
+                    .setDuration(160L)
+                    .setInterpolator(PressAnim.SMOOTH_OUT)
+                    .start();
+        }
         boolean hasFile = false;
         for (Take t : TakesRepository.all()) {
             if (selection.contains(t.id) && t.hasFile()) {
@@ -1148,9 +1892,20 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
                 break;
             }
         }
-        selExport.setAlpha(hasFile ? 1f : 0.35f);
+        float targetExportAlpha = hasFile ? 1f : 0.35f;
+        float targetDeleteAlpha = selection.isEmpty() ? 0.35f : 1f;
         selExport.setClickable(hasFile);
-        selDelete.setAlpha(selection.isEmpty() ? 0.35f : 1f);
+        if (selExport.isLaidOut()) {
+            selExport.animate().cancel();
+            selExport.animate().alpha(targetExportAlpha)
+                    .setDuration(150L).setInterpolator(PressAnim.SMOOTH_OUT).start();
+            selDelete.animate().cancel();
+            selDelete.animate().alpha(targetDeleteAlpha)
+                    .setDuration(150L).setInterpolator(PressAnim.SMOOTH_OUT).start();
+        } else {
+            selExport.setAlpha(targetExportAlpha);
+            selDelete.setAlpha(targetDeleteAlpha);
+        }
     }
 
     // ---- playback (silent: no popups) ----
@@ -1159,6 +1914,11 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
     public void onPlay(Take take) {
         if (selectionMode) {
             toggleSelection(take);
+            return;
+        }
+        boolean pausingCurrent = (playingId == take.id && !playPaused);
+        if (!pausingCurrent && isStudioActivelyRecording()) {
+            showCannotPlayWhileRecordingToast();
             return;
         }
         // Focus is acquired inside startRawPreview()/startPlayback(), AFTER
@@ -1193,48 +1953,80 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
             else pausePlayback();
             return;
         }
+        if (isStudioActivelyRecording()) {
+            showCannotPlayWhileRecordingToast();
+            return;
+        }
         stopPlayback();
         if (!acquirePlaybackFocus()) {
             snackText(getString(R.string.playback_busy));
             return;
         }
-        File raw = new File(take.convRawPath);
-        if (!raw.exists()) {
-            releasePlaybackFocus();
-            snackText(getString(R.string.edit_no_audio));
-            return;
-        }
-        try {
-            final long id = take.id;
-            rawPlayer = new RawFloatPlayer(raw, completed -> handler.post(() -> {
-                // Pause/seek completions report completed=false: only a real
-                // end-of-stream should snap the scrubber and tear down.
-                if (!completed) return;
-                if (playingId == id && rawMode) {
-                    Take t = findVisible(id);
-                    if (t != null) {
-                        adapter.paintProgress(list, id, t.durationMs);
-                    }
-                    stopPlayback();
-                    refresh();
+        final int gen = ++rawPreviewGen;
+        final long id = take.id;
+        final String rawPath = take.convRawPath;
+        final String convFmt = take.convFormat;
+        libIoExec.execute(() -> {
+            RawFloatPlayer created = null;
+            try {
+                File raw = rawPath != null ? new File(rawPath) : null;
+                if (raw != null && raw.exists()) {
+                    created = new RawFloatPlayer(raw, completed -> handler.post(() -> {
+                        // Pause/seek completions report completed=false: only a real
+                        // end-of-stream should snap the scrubber and tear down.
+                        if (!completed || !isAdded()) return;
+                        if (playingId == id && rawMode) {
+                            Take t = findVisible(id);
+                            if (t != null) {
+                                adapter.paintProgress(list, id, t.durationMs);
+                            }
+                            stopPlayback();
+                            refresh();
+                        }
+                    }));
                 }
-            }));
-        } catch (Exception e) {
-            rawPlayer = null;
-            releasePlaybackFocus();
-            snackText(getString(R.string.edit_no_audio));
-            return;
-        }
-        rawMode = true;
-        playingId = take.id;
-        playPaused = false;
-        adapter.setProgress(list, take.id, 0);
-        adapter.expandDirectIfNeeded(list, take.id);
-        adapter.paintPlayState(list, playingId, false);
-        rawPlayer.play();
-        AdMobManager.get(requireContext()).setAudioPlaybackActive(true);
-        handler.post(progressTick);
-        snackText(getString(R.string.conv_preview_hint, take.convFormat));
+            } catch (Exception ignored) {
+                created = null;
+            }
+            final RawFloatPlayer readyPlayer = created;
+            handler.post(() -> {
+                if (!isAdded() || gen != rawPreviewGen) {
+                    if (readyPlayer != null) {
+                        try {
+                            readyPlayer.stop();
+                        } catch (Exception ignored) {}
+                    }
+                    return;
+                }
+                if (readyPlayer == null) {
+                    rawPlayer = null;
+                    releasePlaybackFocus();
+                    snackText(getString(R.string.edit_no_audio));
+                    return;
+                }
+                if (isStudioActivelyRecording()) {
+                    try {
+                        readyPlayer.stop();
+                    } catch (Exception ignored) {}
+                    releasePlaybackFocus();
+                    showCannotPlayWhileRecordingToast();
+                    return;
+                }
+                rawPlayer = readyPlayer;
+                rawMode = true;
+                playingId = id;
+                playPaused = false;
+                adapter.setProgress(list, id, 0);
+                adapter.expandDirectIfNeeded(list, id);
+                adapter.paintPlayState(list, playingId, false);
+                notifyLibraryPlaybackStarted();
+                rawPlayer.play();
+                AdMobManager.get(requireContext()).setAudioPlaybackActive(true);
+                AdMobManager.get(requireContext()).updateLibraryAdVisibility(libraryAdContainer, true);
+                handler.post(progressTick);
+                snackText(getString(R.string.conv_preview_hint, convFmt));
+            });
+        });
     }
 
     private Take findVisible(long id) {
@@ -1245,6 +2037,10 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
     }
 
     private void startPlayback(Take take, long startPos) {
+        if (isStudioActivelyRecording()) {
+            showCannotPlayWhileRecordingToast();
+            return;
+        }
         stopPlayback();
         if (take.hasFile()) {
             if (!acquirePlaybackFocus()) {
@@ -1284,6 +2080,12 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
                             completePlayback(id);
                         }
                     });
+                    if (isStudioActivelyRecording()) {
+                        stopPlayback();
+                        showCannotPlayWhileRecordingToast();
+                        return;
+                    }
+                    notifyLibraryPlaybackStarted();
                     mp.start();
                     simMode = false;
                     finalizePlaybackStart(id, startPos);
@@ -1309,6 +2111,7 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         adapter.expandDirectIfNeeded(list, takeId);
         adapter.paintPlayState(list, playingId, false);
         AdMobManager.get(requireContext()).setAudioPlaybackActive(true);
+        AdMobManager.get(requireContext()).updateLibraryAdVisibility(libraryAdContainer, true);
         handler.post(progressTick);
     }
 
@@ -1329,17 +2132,24 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         playPaused = true;
         if (getContext() != null) {
             AdMobManager.get(getContext()).setAudioPlaybackActive(false);
+            AdMobManager.get(getContext()).updateLibraryAdVisibility(libraryAdContainer, selectionMode || isSearchOpen());
         }
         adapter.paintPlayState(list, playingId, true);
         handler.removeCallbacks(progressTick);
+        releasePlaybackFocus();
     }
 
     private void resumePlayback() {
         if (playingId == -1 || !playPaused) return;
+        if (isStudioActivelyRecording()) {
+            showCannotPlayWhileRecordingToast();
+            return;
+        }
         if (!simMode && !acquirePlaybackFocus()) {
             snackText(getString(R.string.playback_busy));
             return;
         }
+        notifyLibraryPlaybackStarted();
         if (rawMode && rawPlayer != null) {
             try {
                 rawPlayer.play();
@@ -1354,6 +2164,7 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         playPaused = false;
         if (getContext() != null) {
             AdMobManager.get(getContext()).setAudioPlaybackActive(true);
+            AdMobManager.get(getContext()).updateLibraryAdVisibility(libraryAdContainer, true);
         }
         adapter.paintPlayState(list, playingId, false);
         handler.post(progressTick);
@@ -1375,6 +2186,7 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
     }
 
     private void stopPlayback() {
+        rawPreviewGen++;
         persistCurrentPosition();
         handler.removeCallbacks(progressTick);
         playingId = -1;
@@ -1382,6 +2194,7 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         rawMode = false;
         if (getContext() != null) {
             AdMobManager.get(getContext()).setAudioPlaybackActive(false);
+            AdMobManager.get(getContext()).updateLibraryAdVisibility(libraryAdContainer, selectionMode || isSearchOpen());
         }
         if (rawPlayer != null) {
             try {
@@ -1577,31 +2390,79 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         // only identifiers in the dialog callback: if the job is still active
         // the helper updates it, and if it already finished the helper renames
         // the completed take instead of silently dropping the new name.
+        OptionsSheet.setAnchorView(getView());
         OptionsSheet.showInput(requireContext(), getString(R.string.rename_title),
                 take.title, getString(R.string.rename_save), text -> {
                     try {
                         String clean = text != null ? text.trim() : "";
                         if (take.converting || take.id < 0) {
-                            String applied =
-                                    ConversionJobs.renameConvertingOrCompleted(
-                                            take.convJobId, take.id,
-                                            take.convRawPath, clean);
-                            if (applied.isEmpty()) {
-                                OptionsSheet.showResult(requireContext(), false,
-                                        getString(R.string.rename_failed_title),
-                                        getString(R.string.rename_failed_msg));
-                                return;
-                            }
-                            refreshImmediate();
-                            OptionsSheet.showTopPopup(requireContext(),
-                                    "Take renamed");
+                            final String jobId = take.convJobId;
+                            final long takeId = take.id;
+                            final String rawPath = take.convRawPath;
+                            libIoExec.execute(() -> {
+                                String applied = "";
+                                Long doneId = null;
+                                try {
+                                    applied = ConversionJobs.renameConvertingOrCompleted(
+                                            jobId, takeId, rawPath, clean);
+                                    if (!applied.isEmpty()) {
+                                        doneId = ConversionJobs.completedTakeIdForRaw(rawPath);
+                                    }
+                                } catch (Exception ignored) {
+                                    applied = "";
+                                }
+                                final String finalApplied = applied;
+                                final Long finalDoneId = doneId;
+                                handler.post(() -> {
+                                    if (!isAdded()) return;
+                                    if (finalApplied.isEmpty()) {
+                                        OptionsSheet.setAnchorView(getView());
+                                        OptionsSheet.showResult(requireContext(), false,
+                                                getString(R.string.rename_failed_title),
+                                                getString(R.string.rename_failed_msg));
+                                        return;
+                                    }
+                                    notifyTakeRenamed(takeId, finalApplied);
+                                    if (finalDoneId != null && finalDoneId > 0) {
+                                        notifyTakeRenamed(finalDoneId, finalApplied);
+                                    }
+                                    refreshImmediate();
+                                    OptionsSheet.setAnchorView(getView());
+                                    OptionsSheet.showTopPopup(requireContext(),
+                                            getString(R.string.library_take_renamed));
+                                });
+                            });
                             return;
                         }
-                        TakesRepository.rename(take.id, clean);
-                        refresh();
-                        OptionsSheet.showTopPopup(requireContext(),
-                                "Take renamed");
+                        final long takeId = take.id;
+                        libIoExec.execute(() -> {
+                            boolean ok = true;
+                            try {
+                                TakesRepository.rename(takeId, clean);
+                            } catch (Exception e) {
+                                ok = false;
+                            }
+                            final boolean success = ok;
+                            handler.post(() -> {
+                                if (!isAdded()) return;
+                                if (success) {
+                                    if (!clean.isEmpty()) {
+                                        notifyTakeRenamed(takeId, clean);
+                                    }
+                                    refresh();
+                                    OptionsSheet.setAnchorView(getView());
+                                    OptionsSheet.showTopPopup(requireContext(),
+                                            getString(R.string.library_take_renamed));
+                                } else {
+                                    OptionsSheet.setAnchorView(getView());
+                                    OptionsSheet.showResult(requireContext(), false,
+                                            getString(R.string.rename_failed_title),
+                                            getString(R.string.rename_failed_msg));
+                                }
+                            });
+                        });
                     } catch (Exception e) {
+                        OptionsSheet.setAnchorView(getView());
                         OptionsSheet.showResult(requireContext(), false,
                                 getString(R.string.rename_failed_title),
                                 getString(R.string.rename_failed_msg));
@@ -1714,6 +2575,7 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
                 ConversionJobs.removeListener(progressPaint);
             } catch (Exception ignored) {}
         });
+        OptionsSheet.setAnchorView(getView());
         OptionsSheet.styleAsCentered(dialog);
         dialog.show();
     }
@@ -1727,11 +2589,26 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         final Context app = requireContext().getApplicationContext();
         final File dir = new File(app.getCacheDir(), "shared");
         final File copy = new File(dir, "take_" + take.id + ".wav");
+        final String rawPath = raw.getAbsolutePath();
         new Thread(() -> {
             boolean ok = false;
+            ConversionJobs.beginRawRead(rawPath);
             try {
-                if (!dir.exists()) //noinspection ResultOfMethodCallIgnored
+                if (!dir.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
                     dir.mkdirs();
+                } else {
+                    long cutoff = System.currentTimeMillis() - 3600_000L;
+                    File[] stale = dir.listFiles();
+                    if (stale != null) {
+                        for (File f : stale) {
+                            if (f != null && f.isFile() && f.lastModified() < cutoff) {
+                                //noinspection ResultOfMethodCallIgnored
+                                f.delete();
+                            }
+                        }
+                    }
+                }
                 try (java.io.InputStream in = new FileInputStream(raw);
                      java.io.OutputStream out = new FileOutputStream(copy)) {
                     byte[] buf = new byte[65536];
@@ -1739,7 +2616,10 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
                     while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
                 }
                 ok = copy.length() > 0;
-            } catch (Exception ignored) {}
+            } catch (Exception ignored) {
+            } finally {
+                ConversionJobs.endRawRead(rawPath);
+            }
             final boolean success = ok;
             handler.post(() -> {
                 if (!isAdded()) return;
@@ -1762,11 +2642,16 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         b.setGravity(android.view.Gravity.CENTER);
         b.setTextColor(0xFFF2F4F7);
         b.setBackgroundResource(R.drawable.bg_btn_ghost);
+        int minH = Math.round(dp(48f));
+        b.setMinHeight(minH);
+        b.setMinimumHeight(minH);
         int v = Math.round(10 * getResources().getDisplayMetrics().density);
         int h = Math.round(6 * getResources().getDisplayMetrics().density);
         b.setPadding(h, v, h, v);
         b.setSingleLine(true);
         b.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        OptionsSheet.applyButtonRole(b);
+        PressAnim.applyWithRipple(b, R.drawable.ripple_rounded_16);
         return b;
     }
 
@@ -1785,6 +2670,7 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
                 getString(R.string.export_share), () -> shareFiles(singleton(take))));
         items.add(OptionsSheet.Item.of(R.drawable.ic_folder,
                 getString(R.string.export_save), () -> launchFolderPicker(singleton(take))));
+        OptionsSheet.setAnchorView(getView());
         OptionsSheet.showOptions(requireContext(), getString(R.string.action_export),
                 take.title + "\n" + getString(R.string.export_current_location,
                         currentTakesDirLabel()),
@@ -1797,32 +2683,38 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
             toggleSelection(take);
             return;
         }
+        final File src;
         if (take.converting) {
             // Edit from the stored raw: the punch-in copies bytes out, so
             // the running conversion is never invalidated. The negative
             // source id lets the replace flow resolve the original later.
+            src = new File(take.convRawPath);
+            if (!src.exists()) {
+                snackText(getString(R.string.edit_no_audio));
+                return;
+            }
+        } else {
+            if (!take.hasFile()) {
+                snackText(getString(R.string.edit_no_audio));
+                return;
+            }
+            src = new File(take.filePath);
+        }
+        Runnable launchEdit = () -> {
+            if (!isAdded()) return;
+            if (playingId == take.id) stopPlayback();
+            startEditFromFile(src, take.id, take.title);
+        };
+        Activity host = getActivity();
+        if (host instanceof MainActivity) {
+            ((MainActivity) host).requestEditTakeFromLibrary(take.id, launchEdit);
+        } else {
             if (RecordingEngine.get().hasSession()) {
                 snackText(getString(R.string.edit_busy));
                 return;
             }
-            File raw = new File(take.convRawPath);
-            if (!raw.exists()) {
-                snackText(getString(R.string.edit_no_audio));
-                return;
-            }
-            startEditFromFile(raw, take.id, take.title);
-            return;
+            launchEdit.run();
         }
-        if (!take.hasFile()) {
-            snackText(getString(R.string.edit_no_audio));
-            return;
-        }
-        if (RecordingEngine.get().hasSession()) {
-            snackText(getString(R.string.edit_busy));
-            return;
-        }
-        if (playingId == take.id) stopPlayback();
-        startEditFromFile(new File(take.filePath), take.id, take.title);
     }
 
     /**
@@ -1851,121 +2743,131 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         // already written a session file.
         final android.content.Context appCtx =
                 requireContext().getApplicationContext();
-        // Resolve the persistent 32-bit float master for this take (available
-        // for all recordings and for any imported take already edited once).
-        // When present, preparing the edit session is a fast kernel-level copy.
+        // Resolve the persistent 32-bit float master and probe its WAV header
+        // off the main thread so large takes never stall the UI.
         final long immutableRecordingId =
                 ConversionJobs.resolveRecordingId(sourceId);
-        final File floatSrc = TakesRepository.resolveFloatMaster(
-                immutableRecordingId, src);
-        final boolean alreadyFloat = AudioImporter.isNativeFloatWav(floatSrc);
-        final boolean showProgress = !alreadyFloat
-                || (floatSrc != null && floatSrc.length() > 16L * 1024L * 1024L);
-        // Decode a copy to 32-bit float (or fast-copy from the stored 32-bit
-        // float master) and punch in from its end. The original stays in the
-        // library until the user picks replace/new.
-        final Dialog progress;
-        final ProgressBar bar;
-        final TextView msg;
-        if (showProgress) {
-            progress = showDeterminateProgress(
-                    alreadyFloat ? "Opening editor" : getString(R.string.importing_title),
-                    alreadyFloat ? "Preparing audio… 0%" : getString(R.string.importing_msg, 0));
-            ProgressBar b;
-            TextView m;
-            try {
-                b = progress.findViewById(R.id.progressBar);
-                m = progress.findViewById(R.id.progressMessage);
-            } catch (Exception e) {
-                openingEdit = false;
-                try {
-                    progress.dismiss();
-                } catch (Exception ignored) {}
-                return;
-            }
-            bar = b;
-            msg = m;
-        } else {
-            progress = null;
-            bar = null;
-            msg = null;
-        }
-        new Thread(() -> {
-            File session = null;
-            String fail = null;
-            try {
-                // STU-03: hold the raw while we decode it so the conversion
-                // worker cannot delete/move it mid-import.
-                ConversionJobs.beginRawRead(src.getAbsolutePath());
-                session = AudioImporter.takeToFloatWav(floatSrc,
-                        RecordingEngine.takesDir(appCtx),
-                        RecordingEngine.sanitize(sourceTitle),
-                        !showProgress ? null : pct -> handler.post(() -> {
-                            try {
-                                if (bar != null) bar.setProgress(pct);
-                                if (msg != null) {
-                                    msg.setText(alreadyFloat
-                                            ? ("Preparing audio… " + pct + "%")
-                                            : getString(R.string.importing_msg, pct));
-                                }
-                            } catch (Exception ignored) {}
-                        }));
-                // For imported recordings (or any legacy take without a float32
-                // master), persist the newly created 32-bit float file on the
-                // first Edit so subsequent edits reuse it without converting.
-                if (alreadyFloat && floatSrc != null) {
-                    WaveformView.copyPeaksSidecar(floatSrc, session);
-                }
-                if (!alreadyFloat && immutableRecordingId > 0 && src.exists()) {
-                    TakesRepository.saveFloatMasterCopy(
-                            immutableRecordingId, session, src);
-                }
-                RecordingEngine.get().attachExisting(
-                        appCtx, session,
-                        sourceTitle, sessionChannels(session),
-                        RecordingEngine.payloadBytesOf(session));
-                // Stash the lineage here on the worker thread: if the
-                // fragment detaches before the UI post below runs, the
-                // session must still carry its edit link or all later edits
-                // and recordings are blocked.
-                EditLink.save(appCtx, sourceId, sourceTitle,
-                        session.getAbsolutePath());
-            } catch (Exception e) {
-                fail = e.getMessage();
-                if (session != null && session.exists()) {
-                    // noinspection ResultOfMethodCallIgnored
-                    session.delete();
-                }
-            } finally {
-                ConversionJobs.endRawRead(src.getAbsolutePath());
-            }
-            final File done = session;
-            final String failure = fail;
+        libIoExec.execute(() -> {
+            final File floatSrc = TakesRepository.resolveFloatMaster(
+                    immutableRecordingId, src);
+            final boolean alreadyFloat = AudioImporter.isNativeFloatWav(floatSrc);
+            final boolean showProgress = !alreadyFloat
+                    || (floatSrc != null && floatSrc.length() > 16L * 1024L * 1024L);
             handler.post(() -> {
-                openingEdit = false;
-                if (progress != null) {
-                    try {
-                        progress.dismiss();
-                    } catch (Exception ignored) {}
+                if (!isAdded()) {
+                    openingEdit = false;
+                    return;
                 }
-                if (!isAdded()) return;
-                if (done != null && failure == null) {
+                // Decode a copy to 32-bit float (or fast-copy from the stored 32-bit
+                // float master) and punch in from its end. The original stays in the
+                // library until the user picks replace/new.
+                final Dialog progress;
+                final ProgressBar bar;
+                final TextView msg;
+                if (showProgress) {
+                    progress = showDeterminateProgress(
+                            alreadyFloat ? getString(R.string.library_opening_editor_title) : getString(R.string.importing_title),
+                            alreadyFloat ? getString(R.string.library_preparing_audio_pct, 0) : getString(R.string.importing_msg, 0));
+                    ProgressBar b;
+                    TextView m;
                     try {
-                        ((MainActivity) requireActivity())
-                                .openStudioWithEdit(done, sourceId, sourceTitle);
+                        b = progress.findViewById(R.id.progressBar);
+                        m = progress.findViewById(R.id.progressMessage);
                     } catch (Exception e) {
-                        RecordingEngine.get().abortAndDelete();
-                        OptionsSheet.showResult(requireContext(), false,
-                                getString(R.string.import_failed_title),
-                                getString(R.string.import_failed_msg, sourceTitle));
+                        openingEdit = false;
+                        try {
+                            progress.dismiss();
+                        } catch (Exception ignored) {}
+                        return;
                     }
+                    bar = b;
+                    msg = m;
                 } else {
-                    OptionsSheet.showResult(requireContext(), false,
-                            getString(R.string.import_failed_title),
-                            getString(R.string.import_failed_msg, sourceTitle));
+                    progress = null;
+                    bar = null;
+                    msg = null;
                 }
+                new Thread(() -> {
+                    File session = null;
+                    String fail = null;
+                    try {
+                        // STU-03: hold the raw while we decode it so the conversion
+                        // worker cannot delete/move it mid-import.
+                        ConversionJobs.beginRawRead(src.getAbsolutePath());
+                        session = AudioImporter.takeToFloatWav(floatSrc,
+                                RecordingEngine.takesDir(appCtx),
+                                RecordingEngine.sanitize(sourceTitle),
+                                !showProgress ? null : pct -> handler.post(() -> {
+                                    if (!isAdded()) return;
+                                    try {
+                                        if (bar != null) bar.setProgress(pct);
+                                        if (msg != null) {
+                                            msg.setText(alreadyFloat
+                                                    ? getString(R.string.library_preparing_audio_pct, pct)
+                                                    : getString(R.string.importing_msg, pct));
+                                        }
+                                    } catch (Exception ignored) {}
+                                }));
+                        // For imported recordings (or any legacy take without a float32
+                        // master), persist the newly created 32-bit float file on the
+                        // first Edit so subsequent edits reuse it without converting.
+                        if (alreadyFloat && floatSrc != null) {
+                            WaveformView.copyPeaksSidecar(floatSrc, session);
+                        }
+                        if (!alreadyFloat && immutableRecordingId > 0 && src.exists()) {
+                            TakesRepository.saveFloatMasterCopy(
+                                    immutableRecordingId, session, src);
+                        }
+                        RecordingEngine.get().attachExisting(
+                                appCtx, session,
+                                sourceTitle, sessionChannels(session),
+                                RecordingEngine.payloadBytesOf(session));
+                        // Stash the lineage here on the worker thread: if the
+                        // fragment detaches before the UI post below runs, the
+                        // session must still carry its edit link or all later edits
+                        // and recordings are blocked.
+                        EditLink.save(appCtx, sourceId, sourceTitle,
+                                session.getAbsolutePath());
+                    } catch (Exception e) {
+                        fail = e.getMessage();
+                        if (session != null && session.exists()) {
+                            // noinspection ResultOfMethodCallIgnored
+                            session.delete();
+                        }
+                    } finally {
+                        ConversionJobs.endRawRead(src.getAbsolutePath());
+                    }
+                    final File done = session;
+                    final String failure = fail;
+                    handler.post(() -> {
+                        openingEdit = false;
+                        if (progress != null) {
+                            try {
+                                progress.dismiss();
+                            } catch (Exception ignored) {}
+                        }
+                        if (!isAdded()) return;
+                        if (done != null && failure == null) {
+                            try {
+                                ((MainActivity) requireActivity())
+                                        .openStudioWithEdit(done, sourceId, sourceTitle);
+                            } catch (Exception e) {
+                                RecordingEngine.get().abortAndDelete();
+                                OptionsSheet.setAnchorView(getView());
+                                OptionsSheet.showResult(requireContext(), false,
+                                        getString(R.string.import_failed_title),
+                                        getString(R.string.import_failed_msg, sourceTitle));
+                            }
+                        } else {
+                            OptionsSheet.setAnchorView(getView());
+                            OptionsSheet.showResult(requireContext(), false,
+                                    getString(R.string.import_failed_title),
+                                    getString(R.string.import_failed_msg, sourceTitle));
+                        }
+                    });
+                }, "takeone-edit-prep").start();
             });
-        }).start();
+        });
     }
 
     /** Styled determinate progress dialog (import / conversion prep). */
@@ -1978,6 +2880,7 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         ((TextView) root.findViewById(R.id.progressTitle)).setText(title);
         ((TextView) root.findViewById(R.id.progressMessage)).setText(message);
         dialog.setCancelable(false);
+        OptionsSheet.setAnchorView(getView());
         OptionsSheet.styleAsCentered(dialog);
         dialog.show();
         return dialog;
@@ -1993,6 +2896,7 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
             showCancelConversionConfirm(take);
             return;
         }
+        OptionsSheet.setAnchorView(getView());
         OptionsSheet.showConfirm(requireContext(),
                 getString(R.string.delete_one_title),
                 getString(R.string.delete_one_msg, take.title),
@@ -2005,6 +2909,7 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
     private void showCancelConversionConfirm(Take take) {
         ConversionJob job = ConversionJobs.forTakeId(take.id);
         String target = take.convFormat != null ? take.convFormat : "";
+        OptionsSheet.setAnchorView(getView());
         OptionsSheet.showConfirm(requireContext(),
                 getString(R.string.conv_cancel_title),
                 getString(R.string.conv_cancel_msg, take.title, target),
@@ -2012,79 +2917,135 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
                 R.drawable.ic_trash, true,
                 () -> {
                     if (playingId == take.id) stopPlayback();
+                    Set<Long> deletedIds = new HashSet<>();
+                    deletedIds.add(take.id);
+                    notifyTakesDeleted(deletedIds);
                     if (job != null) {
-                        // Tell the worker first so it stops touching a raw we
-                        // are about to delete, then cancel the registry entry.
-                        try {
-                            ConversionService.cancelJob(requireContext()
-                                    .getApplicationContext(), job.jobId);
-                        } catch (Exception ignored) {}
-                        if (!ConversionJobs.cancel(job.jobId, true)) {
-                            // The conversion finished while this dialog was
-                            // open: cancel() found nothing to cancel, so
-                            // delete the finished take instead of orphaning it
-                            // under a "cancelled" message.
-                            Long doneId =
-                                    ConversionJobs.completedTakeIdForRaw(
-                                            take.convRawPath);
-                            if (doneId != null) {
-                                TakesRepository.delete(doneId);
-                            }
-                        }
-                        if (job.jobId != null) {
+                        final String jobId = job.jobId;
+                        final String rawPath = take.convRawPath;
+                        if (jobId != null) {
                             // Stop the done-broadcast from painting a false
                             // "couldn't save" over the confirmed cancel.
-                            cancelledJobs.add(job.jobId);
+                            cancelledJobs.add(jobId);
                         }
+                        // Tell the worker first so it stops touching a raw we
+                        // are about to delete, then cancel the registry entry off-main.
+                        try {
+                            ConversionService.cancelJob(requireContext()
+                                    .getApplicationContext(), jobId);
+                        } catch (Exception ignored) {}
+                        libIoExec.execute(() -> {
+                            Long deletedDoneId = null;
+                            try {
+                                if (!ConversionJobs.cancel(jobId, true)) {
+                                    // The conversion finished while this dialog was
+                                    // open: cancel() found nothing to cancel, so
+                                    // delete the finished take instead of orphaning it
+                                    // under a "cancelled" message.
+                                    Long doneId = ConversionJobs.completedTakeIdForRaw(rawPath);
+                                    if (doneId != null) {
+                                        deletedDoneId = doneId;
+                                        TakesRepository.delete(doneId);
+                                    }
+                                }
+                            } catch (Exception ignored) {}
+                            final Long finalDoneId = deletedDoneId;
+                            handler.post(() -> {
+                                if (!isAdded()) return;
+                                if (finalDoneId != null) {
+                                    Set<Long> doneSet = new HashSet<>();
+                                    doneSet.add(finalDoneId);
+                                    notifyTakesDeleted(doneSet);
+                                }
+                                refresh();
+                                OptionsSheet.setAnchorView(getView());
+                                OptionsSheet.showTopPopup(requireContext(),
+                                        getString(R.string.library_conversion_cancelled));
+                            });
+                        });
+                    } else {
+                        refresh();
+                        OptionsSheet.setAnchorView(getView());
+                        OptionsSheet.showTopPopup(requireContext(),
+                                getString(R.string.library_conversion_cancelled));
                     }
-                    refresh();
-                    OptionsSheet.showTopPopup(requireContext(),
-                            "Conversion cancelled");
                 });
     }
 
     private void performDeleteSingle(Take take) {
-        try {
-            if (playingId == take.id) stopPlayback();
-            Set<Long> ids = new HashSet<>();
-            ids.add(take.id);
-            String name = take.title;
-            TakesRepository.RestoreOp op = TakesRepository.deleteMany(ids);
-            selection.remove(take.id);
-            if (selectionMode && selection.isEmpty()) selectionMode = false;
-            refresh();
-            snackUndo(getString(R.string.take_deleted), op);
-            OptionsSheet.showTopPopup(requireContext(), "Take deleted");
-        } catch (Exception e) {
-            OptionsSheet.showResult(requireContext(), false,
-                    getString(R.string.delete_failed_title),
-                    getString(R.string.delete_failed_msg));
+        if (playingId == take.id) stopPlayback();
+        final Set<Long> ids = new HashSet<>();
+        ids.add(take.id);
+        notifyTakesDeleted(ids);
+        selection.remove(take.id);
+        if (selectionMode && selection.isEmpty()) {
+            selectionMode = false;
+            setSelectionFabVisibility(false);
         }
+        libIoExec.execute(() -> {
+            TakesRepository.RestoreOp op = null;
+            boolean failed = false;
+            try {
+                op = TakesRepository.deleteMany(ids);
+            } catch (Exception e) {
+                failed = true;
+            }
+            final TakesRepository.RestoreOp restoreOp = op;
+            final boolean isFailed = failed;
+            handler.post(() -> {
+                if (!isAdded()) return;
+                if (isFailed) {
+                    OptionsSheet.setAnchorView(getView());
+                    OptionsSheet.showResult(requireContext(), false,
+                            getString(R.string.delete_failed_title),
+                            getString(R.string.delete_failed_msg));
+                } else {
+                    refresh();
+                    snackUndo(getString(R.string.take_deleted), restoreOp);
+                }
+            });
+        });
     }
 
     private void deleteSelected() {
         if (selection.isEmpty()) return;
         final int n = selection.size();
+        OptionsSheet.setAnchorView(getView());
         OptionsSheet.showConfirm(requireContext(),
                 getString(R.string.delete_many_title, n),
                 getString(R.string.delete_many_msg),
                 getString(R.string.delete_confirm),
                 R.drawable.ic_trash, true,
                 () -> {
-                    try {
-                        if (selection.contains(playingId)) stopPlayback();
-                        TakesRepository.RestoreOp op =
-                                TakesRepository.deleteMany(selection);
-                        selection.clear();
-                        selectionMode = false;
-                        refresh();
-                        snackUndo(getString(R.string.takes_deleted, n), op);
-                        OptionsSheet.showTopPopup(requireContext(), "Takes deleted");
-                    } catch (Exception e) {
-                        OptionsSheet.showResult(requireContext(), false,
-                                getString(R.string.delete_failed_title),
-                                getString(R.string.delete_failed_msg));
-                    }
+                    if (selection.contains(playingId)) stopPlayback();
+                    final Set<Long> deletedIds = new HashSet<>(selection);
+                    notifyTakesDeleted(deletedIds);
+                    selection.clear();
+                    selectionMode = false;
+                    setSelectionFabVisibility(false);
+                    libIoExec.execute(() -> {
+                        TakesRepository.RestoreOp op = null;
+                        boolean failed = false;
+                        try {
+                            op = TakesRepository.deleteMany(deletedIds);
+                        } catch (Exception e) {
+                            failed = true;
+                        }
+                        final TakesRepository.RestoreOp restoreOp = op;
+                        final boolean isFailed = failed;
+                        handler.post(() -> {
+                            if (!isAdded()) return;
+                            if (isFailed) {
+                                OptionsSheet.setAnchorView(getView());
+                                OptionsSheet.showResult(requireContext(), false,
+                                        getString(R.string.delete_failed_title),
+                                        getString(R.string.delete_failed_msg));
+                            } else {
+                                refresh();
+                                snackUndo(getString(R.string.takes_deleted, n), restoreOp);
+                            }
+                        });
+                    });
                 });
     }
 
@@ -2092,10 +3053,13 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         View root = getView();
         if (root == null) return;
         Snackbar sb = Snackbar.make(root, text, Snackbar.LENGTH_LONG)
-                .setAction(R.string.undo, v -> {
+                .setAction(R.string.undo, v -> libIoExec.execute(() -> {
                     TakesRepository.restore(op);
-                    refresh();
-                });
+                    handler.post(() -> {
+                        if (!isAdded()) return;
+                        refresh();
+                    });
+                }));
         styleSnack(sb);
         sb.show();
     }
@@ -2118,16 +3082,11 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
 
     private void styleSnack(Snackbar sb) {
         try {
+            sb.setAnimationMode(com.google.android.material.snackbar
+                    .BaseTransientBottomBar.ANIMATION_MODE_SLIDE);
             View sbView = sb.getView();
             sbView.setBackgroundResource(R.drawable.bg_btn_ghost);
-            sbView.setAlpha(0f);
-            sbView.setTranslationY(24f);
-            sbView.animate().alpha(1f).translationY(0f)
-                    .setDuration(260)
-                    .setInterpolator(
-                            new android.view.animation.DecelerateInterpolator(1.4f))
-                    .start();
-            sb.setActionTextColor(0xFFFF3B30);
+            sb.setActionTextColor(0xFFFF6961);
         } catch (Exception ignored) {}
     }
 
@@ -2152,6 +3111,7 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         items.add(OptionsSheet.Item.of(R.drawable.ic_folder,
                 getString(R.string.export_save_multi, n),
                 () -> launchFolderPicker(files)));
+        OptionsSheet.setAnchorView(getView());
         OptionsSheet.showOptions(requireContext(), getString(R.string.action_export),
                 getString(R.string.export_subtitle, n) + "\n"
                         + getString(R.string.export_current_location,
@@ -2188,20 +3148,26 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
                 AdMobManager.get(requireContext()).onShareRequested(
                         getActivity(),
                         () -> {
-                            if (!isAdded()) return;
+                            if (!isAdded()) {
+                                AdMobManager.get(requireContext()).clearSuppressNextAppOpen();
+                                return;
+                            }
                             try {
                                 startActivity(chooser);
                             } catch (Exception e) {
+                                AdMobManager.get(requireContext()).clearSuppressNextAppOpen();
+                                OptionsSheet.setAnchorView(getView());
                                 OptionsSheet.showResult(requireContext(), false,
-                                        "Export failed", null);
+                                        getString(R.string.library_export_failed), null);
                             }
                         });
             } else {
                 startActivity(chooser);
             }
         } catch (Exception e) {
+            OptionsSheet.setAnchorView(getView());
             OptionsSheet.showResult(requireContext(), false,
-                    "Export failed", null);
+                    getString(R.string.library_export_failed), null);
         }
     }
 
@@ -2214,6 +3180,7 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
             if (t != null && t.hasFile()) withFiles.add(t);
         }
         if (withFiles.isEmpty()) {
+            OptionsSheet.setAnchorView(getView());
             OptionsSheet.showResult(requireContext(), false,
                     getString(R.string.couldnt_save_title),
                     getString(R.string.couldnt_save));
@@ -2221,9 +3188,12 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         }
         pendingExportTakes = withFiles;
         try {
+            AdMobManager.get(requireContext()).suppressNextAppOpen();
             openTreeLauncher.launch(null);
         } catch (Exception e) {
+            AdMobManager.get(requireContext()).clearSuppressNextAppOpen();
             pendingExportTakes = null;
+            OptionsSheet.setAnchorView(getView());
             OptionsSheet.showResult(requireContext(), false,
                     getString(R.string.couldnt_save_title),
                     getString(R.string.couldnt_export));
@@ -2233,8 +3203,8 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
     private void exportTakesToFolder(List<Take> takes, Uri treeUri) {
         final Context app = requireContext().getApplicationContext();
         final List<Take> copy = new ArrayList<>(takes);
-        final String folderLabel = resolveFolderLabel(treeUri);
-        new Thread(() -> {
+        libIoExec.execute(() -> {
+            final String folderLabel = resolveFolderLabel(app, treeUri);
             final List<String> savedNames = new ArrayList<>();
             for (Take t : copy) {
                 String name = saveOneToTree(app, t, treeUri);
@@ -2245,20 +3215,27 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
             handler.post(() -> {
                 if (getView() == null || !isAdded()) return;
                 if (n == total) {
-                    OptionsSheet.showTopPopup(requireContext(), "Export complete");
+                    OptionsSheet.setAnchorView(getView());
+                    OptionsSheet.showTopPopup(requireContext(), getString(R.string.export_complete_title));
                     if (getActivity() != null) {
-                        AdMobManager.get(requireContext())
-                                .onExportCompleted(getActivity());
+                        final Activity act = getActivity();
+                        handler.postDelayed(() -> {
+                            if (isAdded() && AdMobManager.isActivityInForeground(act)) {
+                                AdMobManager.get(act).onExportCompleted(act);
+                            }
+                        }, 350L);
                     }
                 } else if (n > 0) {
+                    OptionsSheet.setAnchorView(getView());
                     OptionsSheet.showResult(requireContext(), false,
-                            "Export partial", null);
+                            getString(R.string.library_export_partial), null);
                 } else {
+                    OptionsSheet.setAnchorView(getView());
                     OptionsSheet.showResult(requireContext(), false,
-                            "Export failed", null);
+                            getString(R.string.library_export_failed), null);
                 }
             });
-        }).start();
+        });
     }
 
     /**
@@ -2348,11 +3325,11 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
     }
 
     /** Best-effort human-readable label for the picked folder. */
-    private String resolveFolderLabel(Uri treeUri) {
+    private String resolveFolderLabel(Context ctx, Uri treeUri) {
         if (treeUri == null) return "";
         String name = null;
         try {
-            try (Cursor c = requireContext().getContentResolver().query(
+            try (Cursor c = ctx.getContentResolver().query(
                     treeUri, new String[]{OpenableColumns.DISPLAY_NAME},
                     null, null, null)) {
                 if (c != null && c.moveToFirst()) {
@@ -2410,10 +3387,7 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
             return false; // let the activity exit
         }
         lastBackPress = now;
-        View root = getView();
-        if (root != null) {
-            Snackbar.make(root, R.string.press_back_exit, Snackbar.LENGTH_SHORT).show();
-        }
+        snack(R.string.press_back_exit);
         return true;
     }
 }

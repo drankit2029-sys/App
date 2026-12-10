@@ -7,15 +7,13 @@ import java.io.DataOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayDeque;
 import java.util.Deque;
-import java.util.zip.Deflater;
-import java.util.zip.DeflaterOutputStream;
 import java.util.zip.Inflater;
-import java.util.zip.InflaterInputStream;
 
 /**
  * Low-memory, click-free non-linear editing operations on 48 kHz 32-bit float
@@ -96,7 +94,7 @@ public final class EditEngine {
      *
      * <p>Unlike the legacy implementation (which had a 30 MB per-file cap that
      * refused takes longer than ~20 seconds), this journal streams snapshots
-     * in 64 KB chunks through {@link Deflater#BEST_SPEED} and uses byte-range
+     * in 64 KB chunks and uses byte-range
      * delta snapshots for in-place DSP edits, supporting entire takes of any
      * length across all 5 undo/redo steps.
      */
@@ -111,8 +109,7 @@ public final class EditEngine {
         private final byte[] zBuf = new byte[IO_BUF_BYTES];
         private final byte[] shiftBuf = new byte[IO_BUF_BYTES];
         private final byte[] hdrBuf = new byte[MAX_HEADER_BYTES];
-        private final Deflater deflater = new Deflater(Deflater.BEST_SPEED);
-        private final Inflater inflater = new Inflater();
+
         private int seq = 0;
 
         public UndoJournal(File takesDir) {
@@ -287,6 +284,7 @@ public final class EditEngine {
             if (snap == null || !snap.exists()) return false;
 
             File redoSnap = null;
+            boolean restored = false;
             try {
                 if (wouldRecord(raw)) {
                     // noinspection ResultOfMethodCallIgnored
@@ -312,6 +310,7 @@ public final class EditEngine {
                     }
                     return false;
                 }
+                restored = true;
                 if (redoSnap != null) {
                     redoStack.addFirst(redoSnap);
                 }
@@ -323,8 +322,12 @@ public final class EditEngine {
                 }
                 return false;
             } finally {
-                // noinspection ResultOfMethodCallIgnored
-                snap.delete();
+                if (restored) {
+                    // noinspection ResultOfMethodCallIgnored
+                    snap.delete();
+                } else {
+                    stack.addFirst(snap);
+                }
             }
         }
 
@@ -336,6 +339,7 @@ public final class EditEngine {
             if (redoSnap == null || !redoSnap.exists()) return false;
 
             File undoSnap = null;
+            boolean restored = false;
             try {
                 if (wouldRecord(raw)) {
                     // noinspection ResultOfMethodCallIgnored
@@ -361,6 +365,7 @@ public final class EditEngine {
                     }
                     return false;
                 }
+                restored = true;
                 if (undoSnap != null) {
                     stack.addFirst(undoSnap);
                 }
@@ -372,8 +377,21 @@ public final class EditEngine {
                 }
                 return false;
             } finally {
+                if (restored) {
+                    // noinspection ResultOfMethodCallIgnored
+                    redoSnap.delete();
+                } else {
+                    redoStack.addFirst(redoSnap);
+                }
+            }
+        }
+
+        /** Discards the most recent undo snapshot without touching {@code raw}. */
+        public synchronized void discardTopUndo() {
+            File top = stack.pollFirst();
+            if (top != null) {
                 // noinspection ResultOfMethodCallIgnored
-                redoSnap.delete();
+                top.delete();
             }
         }
 
@@ -383,36 +401,6 @@ public final class EditEngine {
                 stack.pollFirst().delete();
             }
             clearRedo();
-        }
-
-        private void deflateStream(RandomAccessFile src, long startPos,
-                                   long byteCount, RandomAccessFile dst)
-                throws Exception {
-            deflater.reset();
-            src.seek(startPos);
-            long remaining = byteCount;
-            while (remaining > 0L) {
-                int want = (int) Math.min((long) ioBuf.length, remaining);
-                int n = src.read(ioBuf, 0, want);
-                if (n <= 0) break;
-                remaining -= n;
-                deflater.setInput(ioBuf, 0, n);
-                while (!deflater.needsInput()) {
-                    int c = deflater.deflate(zBuf, 0, zBuf.length);
-                    if (c > 0) {
-                        dst.write(zBuf, 0, c);
-                    }
-                }
-            }
-            deflater.finish();
-            while (!deflater.finished()) {
-                int c = deflater.deflate(zBuf, 0, zBuf.length);
-                if (c > 0) {
-                    dst.write(zBuf, 0, c);
-                } else {
-                    break;
-                }
-            }
         }
 
         private void copyRangeRaw(RandomAccessFile src, long startPos,
@@ -434,7 +422,10 @@ public final class EditEngine {
                     while (rem > 0L) {
                         int want = (int) Math.min((long) ioBuf.length, rem);
                         int n = src.read(ioBuf, 0, want);
-                        if (n <= 0) break;
+                        if (n <= 0) {
+                            throw new java.io.EOFException(
+                                    "premature EOF in copyRangeRaw: missing " + rem + " bytes");
+                        }
                         dst.write(ioBuf, 0, n);
                         rem -= n;
                     }
@@ -448,25 +439,32 @@ public final class EditEngine {
                                    RandomAccessFile dstRaw,
                                    long dstStartPos,
                                    long expectedBytes) throws Exception {
-            inflater.reset();
-            dstRaw.seek(dstStartPos);
-            long written = 0L;
-            while (written < expectedBytes && !inflater.finished()) {
-                if (inflater.needsInput()) {
-                    int n = srcSnap.read(zBuf, 0, zBuf.length);
-                    if (n <= 0) break;
-                    inflater.setInput(zBuf, 0, n);
+            Inflater inf = new Inflater();
+            try {
+                dstRaw.seek(dstStartPos);
+                long written = 0L;
+                while (written < expectedBytes && !inf.finished()) {
+                    if (inf.needsInput()) {
+                        int n = srcSnap.read(zBuf, 0, zBuf.length);
+                        if (n <= 0) break;
+                        inf.setInput(zBuf, 0, n);
+                    }
+                    int maxOut = (int) Math.min(
+                            (long) ioBuf.length, expectedBytes - written);
+                    int dc = inf.inflate(ioBuf, 0, maxOut);
+                    if (dc > 0) {
+                        dstRaw.write(ioBuf, 0, dc);
+                        written += dc;
+                    } else if (inf.needsDictionary()
+                            || (dc == 0 && !inf.needsInput())) {
+                        break;
+                    }
                 }
-                int maxOut = (int) Math.min(
-                        (long) ioBuf.length, expectedBytes - written);
-                int dc = inflater.inflate(ioBuf, 0, maxOut);
-                if (dc > 0) {
-                    dstRaw.write(ioBuf, 0, dc);
-                    written += dc;
-                } else if (inflater.needsDictionary()
-                        || (dc == 0 && !inflater.needsInput())) {
-                    break;
+                if (written != expectedBytes) {
+                    throw new IOException("Truncated undo snapshot: " + written + " != " + expectedBytes);
                 }
+            } finally {
+                inf.end();
             }
         }
 
@@ -557,99 +555,121 @@ public final class EditEngine {
 
         private boolean restoreSnapshotToFile(File snap, File raw)
                 throws Exception {
-            try (RandomAccessFile in = new RandomAccessFile(snap, "r");
-                 RandomAccessFile out = new RandomAccessFile(raw, "rw")) {
-                long snapLen = in.length();
-                if (snapLen >= 13L) {
-                    byte b0 = in.readByte();
-                    byte b1 = in.readByte();
-                    byte b2 = in.readByte();
-                    byte b3 = in.readByte();
-                    if (b0 == SNAP_MAGIC_0 && b1 == SNAP_MAGIC_1
-                            && b2 == SNAP_MAGIC_2 && b3 == SNAP_MAGIC_3) {
-                        byte mode = in.readByte();
-                        long origLen = in.readLong();
-                        if (mode == SNAP_MODE_FULL || mode == SNAP_MODE_FULL_RAW) {
-                            out.setLength(0L);
-                            if (mode == SNAP_MODE_FULL_RAW) {
-                                copyRangeRaw(in, in.getFilePointer(), origLen, out, 0L);
-                            } else {
-                                inflateStream(in, out, 0L, origLen);
-                            }
-                            out.setLength(origLen);
-                            return true;
-                        } else if (mode == SNAP_MODE_DELTA || mode == SNAP_MODE_DELTA_RAW) {
-                            int hdrLen = in.readInt();
-                            if (hdrLen < 0 || hdrLen > MAX_HEADER_BYTES) {
-                                return false;
-                            }
-                            in.readFully(hdrBuf, 0, hdrLen);
-                            long deltaOff = in.readLong();
-                            long origDeltaLen = in.readLong();
-                            long snapDataPos = in.getFilePointer();
-
-                            long curLen = out.length();
-                            long tailLen = Math.max(0L,
-                                    origLen - (deltaOff + origDeltaLen));
-                            long curDeltaLen = curLen - deltaOff - tailLen;
-
-                            if (tailLen > 0L && origDeltaLen != curDeltaLen
-                                    && curDeltaLen >= 0L) {
-                                long srcTailOff = deltaOff + curDeltaLen;
-                                long dstTailOff = deltaOff + origDeltaLen;
-                                if (dstTailOff < srcTailOff) {
-                                    // Shrinking splice: shift untouched tail forward in 16 KB chunks
-                                    long moved = 0L;
-                                    while (moved < tailLen) {
-                                        int step = (int) Math.min(
-                                                (long) shiftBuf.length,
-                                                tailLen - moved);
-                                        out.seek(srcTailOff + moved);
-                                        out.readFully(shiftBuf, 0, step);
-                                        out.seek(dstTailOff + moved);
-                                        out.write(shiftBuf, 0, step);
-                                        moved += step;
-                                    }
+            File parent = raw.getParentFile();
+            File restoreTmp = parent != null
+                    ? File.createTempFile("takeone_restore_", ".tmp", parent)
+                    : File.createTempFile("takeone_restore_", ".tmp");
+            try {
+                boolean built = false;
+                try (RandomAccessFile in = new RandomAccessFile(snap, "r");
+                     RandomAccessFile out = new RandomAccessFile(restoreTmp, "rw")) {
+                    long snapLen = in.length();
+                    if (snapLen >= 13L) {
+                        byte b0 = in.readByte();
+                        byte b1 = in.readByte();
+                        byte b2 = in.readByte();
+                        byte b3 = in.readByte();
+                        if (b0 == SNAP_MAGIC_0 && b1 == SNAP_MAGIC_1
+                                && b2 == SNAP_MAGIC_2 && b3 == SNAP_MAGIC_3) {
+                            byte mode = in.readByte();
+                            long origLen = in.readLong();
+                            if (mode == SNAP_MODE_FULL || mode == SNAP_MODE_FULL_RAW) {
+                                out.setLength(0L);
+                                if (mode == SNAP_MODE_FULL_RAW) {
+                                    copyRangeRaw(in, in.getFilePointer(), origLen, out, 0L);
                                 } else {
-                                    // Growing splice: extend file and shift untouched tail backward from EOF
-                                    out.setLength(origLen);
-                                    long rem = tailLen;
-                                    while (rem > 0L) {
-                                        int step = (int) Math.min(
-                                                (long) shiftBuf.length, rem);
-                                        long off = rem - step;
-                                        out.seek(srcTailOff + off);
-                                        out.readFully(shiftBuf, 0, step);
-                                        out.seek(dstTailOff + off);
-                                        out.write(shiftBuf, 0, step);
-                                        rem -= step;
+                                    inflateStream(in, out, 0L, origLen);
+                                }
+                                out.setLength(origLen);
+                                out.getFD().sync();
+                                built = true;
+                            } else if (mode == SNAP_MODE_DELTA || mode == SNAP_MODE_DELTA_RAW) {
+                                int hdrLen = in.readInt();
+                                if (hdrLen < 0 || hdrLen > MAX_HEADER_BYTES) {
+                                    return false;
+                                }
+                                in.readFully(hdrBuf, 0, hdrLen);
+                                long deltaOff = in.readLong();
+                                long origDeltaLen = in.readLong();
+                                long snapDataPos = in.getFilePointer();
+
+                                out.setLength(0L);
+                                out.seek(0L);
+                                out.write(hdrBuf, 0, hdrLen);
+
+                                try (RandomAccessFile rawIn = new RandomAccessFile(raw, "r")) {
+                                    long curLen = rawIn.length();
+                                    long tailLen = Math.max(0L,
+                                            origLen - (deltaOff + origDeltaLen));
+                                    long curDeltaLen = curLen - deltaOff - tailLen;
+                                    if (curDeltaLen < 0L) {
+                                        return false;
+                                    }
+                                    // Copy untouched head [hdrLen, deltaOff) from raw
+                                    if (deltaOff > hdrLen) {
+                                        long headLen = deltaOff - hdrLen;
+                                        if (headLen > 0L) {
+                                            copyRangeRaw(rawIn, hdrLen, headLen, out, hdrLen);
+                                        }
+                                    }
+                                    // Write restored delta range [deltaOff, deltaOff + origDeltaLen)
+                                    if (origDeltaLen > 0L) {
+                                        if (mode == SNAP_MODE_DELTA_RAW) {
+                                            copyRangeRaw(in, snapDataPos, origDeltaLen,
+                                                    out, deltaOff);
+                                        } else {
+                                            in.seek(snapDataPos);
+                                            inflateStream(in, out, deltaOff, origDeltaLen);
+                                        }
+                                    }
+                                    // Copy untouched tail [deltaOff + origDeltaLen, origLen) from raw
+                                    if (tailLen > 0L) {
+                                        long srcTailOff = deltaOff + curDeltaLen;
+                                        long dstTailOff = deltaOff + origDeltaLen;
+                                        copyRangeRaw(rawIn, srcTailOff, tailLen, out, dstTailOff);
                                     }
                                 }
+                                out.setLength(origLen);
+                                out.getFD().sync();
+                                built = true;
                             }
-
-                            out.seek(0L);
-                            out.write(hdrBuf, 0, hdrLen);
-                            if (origDeltaLen > 0L) {
-                                if (mode == SNAP_MODE_DELTA_RAW) {
-                                    copyRangeRaw(in, snapDataPos, origDeltaLen, out, deltaOff);
-                                } else {
-                                    in.seek(snapDataPos);
-                                    inflateStream(in, out, deltaOff, origDeltaLen);
-                                }
-                            }
-                            out.setLength(origLen);
-                            return true;
                         }
                     }
+                    if (!built) {
+                        // Fallback for legacy uncompressed snapshots:
+                        in.seek(0L);
+                        out.setLength(0L);
+                        int n;
+                        while ((n = in.read(ioBuf)) > 0) {
+                            out.write(ioBuf, 0, n);
+                        }
+                        out.getFD().sync();
+                    }
                 }
-                // Fallback for legacy uncompressed snapshots:
-                in.seek(0L);
-                out.setLength(0L);
-                int n;
-                while ((n = in.read(ioBuf)) > 0) {
-                    out.write(ioBuf, 0, n);
+                // Atomically swap reconstructed temp file over raw so raw is
+                // never truncated or mutated in place on an I/O failure.
+                if (!restoreTmp.renameTo(raw)) {
+                    File bak = new File(raw.getAbsolutePath() + ".restorebak");
+                    if (bak.exists()) {
+                        // noinspection ResultOfMethodCallIgnored
+                        bak.delete();
+                    }
+                    if (!raw.renameTo(bak) || !restoreTmp.renameTo(raw)) {
+                        if (!raw.exists() && bak.exists()) {
+                            // noinspection ResultOfMethodCallIgnored
+                            bak.renameTo(raw);
+                        }
+                        throw new IOException("atomic restore swap failed");
+                    }
+                    // noinspection ResultOfMethodCallIgnored
+                    bak.delete();
                 }
                 return true;
+            } finally {
+                if (restoreTmp.exists()) {
+                    // noinspection ResultOfMethodCallIgnored
+                    restoreTmp.delete();
+                }
             }
         }
     }
@@ -708,6 +728,68 @@ public final class EditEngine {
      *
      * @return the new total payload bytes of `raw`.
      */
+    /**
+     * Atomically swaps {@code tmp} onto {@code target}. Tries a single
+     * POSIX-atomic {@code tmp.renameTo(target)} first (matching
+     * {@link UndoJournal#restoreSnapshotToFile}) to avoid any kill-window
+     * where {@code target} is absent, falling back to a sibling {@code .bak}
+     * two-step rename only if the direct atomic rename returns {@code false}.
+     */
+    private static void atomicReplaceFile(File tmp, File target) throws IOException {
+        if (tmp.renameTo(target)) {
+            return;
+        }
+        File bak = new File(target.getParentFile(), target.getName() + ".bak");
+        if (bak.exists()) {
+            // noinspection ResultOfMethodCallIgnored
+            bak.delete();
+        }
+        boolean hadTarget = target.exists();
+        if (hadTarget && !target.renameTo(bak)) {
+            throw new IOException("atomic replace backup rename failed");
+        }
+        if (!tmp.renameTo(target)) {
+            if (hadTarget && bak.exists()) {
+                // noinspection ResultOfMethodCallIgnored
+                bak.renameTo(target);
+            }
+            throw new IOException("atomic replace rename failed");
+        }
+        if (bak.exists()) {
+            // noinspection ResultOfMethodCallIgnored
+            bak.delete();
+        }
+    }
+
+    private static void deleteQuietly(File file) {
+        if (file != null && file.exists()) {
+            // noinspection ResultOfMethodCallIgnored
+            file.delete();
+        }
+    }
+
+    private static void rethrowThrowable(Throwable t) throws Exception {
+        if (t instanceof Exception) throw (Exception) t;
+        if (t instanceof Error) throw (Error) t;
+        throw new RuntimeException(t);
+    }
+
+    private static void copyRafBytes(RandomAccessFile src, long srcPos,
+                                     RandomAccessFile dst, long dstPos,
+                                     long byteCount) throws IOException {
+        if (byteCount <= 0L) return;
+        byte[] buf = new byte[CHUNK_BYTES];
+        src.seek(srcPos);
+        dst.seek(dstPos);
+        long moved = 0L;
+        while (moved < byteCount) {
+            int want = (int) Math.min((long) buf.length, byteCount - moved);
+            src.readFully(buf, 0, want);
+            dst.write(buf, 0, want);
+            moved += want;
+        }
+    }
+
     public static long spliceTailAfterReplace(File raw, long replaceEndFrame,
                                               File savedTail) throws Exception {
         if (savedTail == null || !savedTail.exists()) {
@@ -722,51 +804,70 @@ public final class EditEngine {
         long tailTotalFrames = tailInfo.dataBytes / frameBytes;
         replaceEndFrame = Math.max(0, Math.min(rawTotalFrames, replaceEndFrame));
 
-        if (tailTotalFrames <= 0) {
-            try (RandomAccessFile raf = new RandomAccessFile(raw, "rw")) {
+        File tmp = new File(raw.getParentFile(), raw.getName() + ".edit.tmp");
+        try {
+            long newPayloadBytes;
+            if (tailTotalFrames <= 0) {
                 long newBytes = replaceEndFrame * frameBytes;
-                raf.setLength(rawInfo.dataStart + newBytes);
-                raf.seek(0);
-                raf.write(Dsp.wavFloatHeader(ch, rawInfo.sampleRate, newBytes));
-                return newBytes;
+                try (RandomAccessFile src = new RandomAccessFile(raw, "r");
+                     RandomAccessFile out = new RandomAccessFile(tmp, "rw")) {
+                    out.setLength(0);
+                    out.write(Dsp.wavFloatHeader(ch, rawInfo.sampleRate, newBytes));
+                    copyRafBytes(src, rawInfo.dataStart, out, 44L, newBytes);
+                    out.setLength(44L + newBytes);
+                    out.getFD().sync();
+                }
+                newPayloadBytes = newBytes;
+            } else {
+                try (RandomAccessFile src = new RandomAccessFile(raw, "r");
+                     RandomAccessFile traf = new RandomAccessFile(savedTail, "r");
+                     RandomAccessFile out = new RandomAccessFile(tmp, "rw")) {
+                    int fade = (int) Math.min(Dsp.CROSSFADE_FRAMES,
+                            Math.min(replaceEndFrame, tailTotalFrames));
+                    long prefixBytes = (replaceEndFrame - fade) * frameBytes;
+                    out.setLength(0);
+                    out.write(Dsp.wavFloatHeader(ch, rawInfo.sampleRate, 0));
+                    copyRafBytes(src, rawInfo.dataStart, out, 44L, prefixBytes);
+                    long writePos = 44L + prefixBytes;
+                    if (fade > 0) {
+                        float[] pre = readFloatFrames(src,
+                                rawInfo.dataStart + prefixBytes, fade, ch);
+                        float[] post = readFloatFrames(traf, tailInfo.dataStart, fade, ch);
+                        float[] blended = new float[fade * ch];
+                        Dsp.crossfadeFrames(pre, 0, post, 0, blended, 0, fade, ch);
+                        out.seek(writePos);
+                        Dsp.writeFloatsLE(out, blended, 0, blended.length);
+                        writePos += fade * frameBytes;
+                    }
+                    long remTailFrames = Math.max(0, tailTotalFrames - fade);
+                    long remTailBytes = remTailFrames * frameBytes;
+                    traf.seek(tailInfo.dataStart + fade * frameBytes);
+                    out.seek(writePos);
+                    byte[] buf = new byte[CHUNK_BYTES];
+                    long moved = 0;
+                    while (moved < remTailBytes) {
+                        int want = (int) Math.min(buf.length, remTailBytes - moved);
+                        int n = traf.read(buf, 0, want);
+                        if (n <= 0) break;
+                        out.write(buf, 0, n);
+                        moved += n;
+                    }
+                    newPayloadBytes = (writePos - 44L) + moved;
+                    out.setLength(44L + newPayloadBytes);
+                    out.seek(0);
+                    out.write(Dsp.wavFloatHeader(ch, rawInfo.sampleRate, newPayloadBytes));
+                    out.getFD().sync();
+                }
             }
-        }
-
-        try (RandomAccessFile raf = new RandomAccessFile(raw, "rw");
-             RandomAccessFile traf = new RandomAccessFile(savedTail, "r")) {
-            int fade = (int) Math.min(Dsp.CROSSFADE_FRAMES,
-                    Math.min(replaceEndFrame, tailTotalFrames));
-            long writePos = rawInfo.dataStart + (replaceEndFrame - fade) * frameBytes;
-            if (fade > 0) {
-                float[] pre = readFloatFrames(raf, writePos, fade, ch);
-                float[] post = readFloatFrames(traf, tailInfo.dataStart, fade, ch);
-                float[] blended = new float[fade * ch];
-                Dsp.crossfadeFrames(pre, 0, post, 0, blended, 0, fade, ch);
-                raf.seek(writePos);
-                Dsp.writeFloatsLE(raf, blended, 0, blended.length);
-                writePos += fade * frameBytes;
-            }
-            long remTailFrames = Math.max(0, tailTotalFrames - fade);
-            long remTailBytes = remTailFrames * frameBytes;
-            traf.seek(tailInfo.dataStart + fade * frameBytes);
-            raf.seek(writePos);
-            byte[] buf = new byte[CHUNK_BYTES];
-            long moved = 0;
-            while (moved < remTailBytes) {
-                int want = (int) Math.min(buf.length, remTailBytes - moved);
-                int n = traf.read(buf, 0, want);
-                if (n <= 0) break;
-                raf.write(buf, 0, n);
-                moved += n;
-            }
-            long newPayloadBytes = (writePos - rawInfo.dataStart) + moved;
-            raf.setLength(rawInfo.dataStart + newPayloadBytes);
-            raf.seek(0);
-            raf.write(Dsp.wavFloatHeader(ch, rawInfo.sampleRate, newPayloadBytes));
-            return newPayloadBytes;
-        } finally {
+            atomicReplaceFile(tmp, raw);
+            // Only delete savedTail AFTER atomicReplaceFile succeeds so .reptail is preserved on failure.
             // noinspection ResultOfMethodCallIgnored
             savedTail.delete();
+            return newPayloadBytes;
+        } catch (Throwable t) {
+            deleteQuietly(tmp);
+            rethrowThrowable(t);
+            return 0L; // unreachable
         }
     }
 
@@ -781,33 +882,49 @@ public final class EditEngine {
         normalizeFloatDataStart(parentRaw);
         FormatConverter.WavInfo pInfo = FormatConverter.readFloatWav(parentRaw);
         FormatConverter.WavInfo rInfo = FormatConverter.readFloatWav(repWav);
+        if (rInfo.channels != pInfo.channels) {
+            throw new IOException("replacement channel mismatch: parent="
+                    + pInfo.channels + " rep=" + rInfo.channels);
+        }
         int ch = pInfo.channels;
         long frameBytes = ch * 4L;
         long pTotalFrames = pInfo.dataBytes / frameBytes;
-        long rTotalFrames = rInfo.dataBytes / (rInfo.channels * 4L);
+        long rTotalFrames = rInfo.dataBytes / frameBytes;
         if (rTotalFrames <= 0) return pInfo.dataBytes;
 
         selStartFrame = Math.max(0, Math.min(pTotalFrames, selStartFrame));
         selEndFrame = Math.max(selStartFrame, Math.min(pTotalFrames, selEndFrame));
 
-        if (undo != null) {
-            long touchStart = Math.max(0L, selStartFrame - Dsp.CROSSFADE_FRAMES);
-            long touchEnd = Math.min(pTotalFrames,
-                    selEndFrame + 2L * Dsp.CROSSFADE_FRAMES);
-            undo.recordRangeSnapshot(parentRaw,
-                    pInfo.dataStart + touchStart * frameBytes,
-                    Math.max(0L, (touchEnd - touchStart) * frameBytes));
-        }
-
-        File tailTmp = new File(parentRaw.getParentFile(),
-                parentRaw.getName() + ".subtail");
+        boolean snapshotRecorded = false;
+        File spliceTmp = new File(parentRaw.getParentFile(),
+                parentRaw.getName() + ".splice.tmp");
         try {
-            saveTailFrom(parentRaw, selEndFrame, tailTmp);
-            try (RandomAccessFile praf = new RandomAccessFile(parentRaw, "rw");
-                 RandomAccessFile rraf = new RandomAccessFile(repWav, "r")) {
+            long newPayloadBytes;
+            try (RandomAccessFile praf = new RandomAccessFile(parentRaw, "r");
+                 RandomAccessFile rraf = new RandomAccessFile(repWav, "r");
+                 RandomAccessFile out = new RandomAccessFile(spliceTmp, "rw")) {
+                long tailStartFrame = Dsp.snapToZeroCrossing(praf, pInfo.dataStart, ch,
+                        selEndFrame, pTotalFrames, Dsp.CROSSFADE_FRAMES);
+                long tailTotalFrames = Math.max(0L, pTotalFrames - tailStartFrame);
+
+                out.setLength(0);
+                out.write(Dsp.wavFloatHeader(ch, pInfo.sampleRate, 0));
+
                 int fadeIn = (int) Math.min(Dsp.CROSSFADE_FRAMES,
                         Math.min(selStartFrame, rTotalFrames));
-                long writePos = pInfo.dataStart + selStartFrame * frameBytes;
+                long headCopyBytes = (selStartFrame - fadeIn) * frameBytes;
+                byte[] buf = new byte[CHUNK_BYTES];
+                if (headCopyBytes > 0) {
+                    praf.seek(pInfo.dataStart);
+                    long left = headCopyBytes;
+                    while (left > 0) {
+                        int want = (int) Math.min(buf.length, left);
+                        int n = praf.read(buf, 0, want);
+                        if (n <= 0) break;
+                        out.write(buf, 0, n);
+                        left -= n;
+                    }
+                }
                 if (fadeIn > 0) {
                     float[] pre = readFloatFrames(praf,
                             pInfo.dataStart + (selStartFrame - fadeIn) * frameBytes,
@@ -815,36 +932,87 @@ public final class EditEngine {
                     float[] inc = readFloatFrames(rraf, rInfo.dataStart, fadeIn, ch);
                     float[] blended = new float[fadeIn * ch];
                     Dsp.crossfadeFrames(pre, 0, inc, 0, blended, 0, fadeIn, ch);
-                    praf.seek(pInfo.dataStart + (selStartFrame - fadeIn) * frameBytes);
-                    Dsp.writeFloatsLE(praf, blended, 0, blended.length);
+                    Dsp.writeFloatsLE(out, blended, 0, blended.length);
                 }
-                long remRepFrames = Math.max(0, rTotalFrames - fadeIn);
+
+                long remRepFrames = Math.max(0L, rTotalFrames - fadeIn);
                 long remRepBytes = remRepFrames * frameBytes;
                 rraf.seek(rInfo.dataStart + fadeIn * frameBytes);
-                praf.seek(writePos);
-                byte[] buf = new byte[CHUNK_BYTES];
                 long copied = 0;
                 while (copied < remRepBytes) {
                     int want = (int) Math.min(buf.length, remRepBytes - copied);
                     int n = rraf.read(buf, 0, want);
                     if (n <= 0) break;
-                    praf.write(buf, 0, n);
+                    out.write(buf, 0, n);
                     copied += n;
                 }
-                long repEndFrame = selStartFrame + remRepFrames;
-                long curPayload = repEndFrame * frameBytes;
-                praf.setLength(pInfo.dataStart + curPayload);
-                praf.seek(0);
-                praf.write(Dsp.wavFloatHeader(ch, pInfo.sampleRate, curPayload));
+                long replaceEndFrame = selStartFrame + (copied / frameBytes);
+
+                if (tailTotalFrames > 0) {
+                    int fadeOut = (int) Math.min(Dsp.CROSSFADE_FRAMES,
+                            Math.min(replaceEndFrame, tailTotalFrames));
+                    long writePos = 44L + (replaceEndFrame - fadeOut) * frameBytes;
+                    if (fadeOut > 0) {
+                        float[] preTail = readFloatFrames(out, writePos, fadeOut, ch);
+                        float[] postTail = readFloatFrames(praf,
+                                pInfo.dataStart + tailStartFrame * frameBytes,
+                                fadeOut, ch);
+                        float[] blendedTail = new float[fadeOut * ch];
+                        Dsp.crossfadeFrames(preTail, 0, postTail, 0,
+                                blendedTail, 0, fadeOut, ch);
+                        out.seek(writePos);
+                        Dsp.writeFloatsLE(out, blendedTail, 0, blendedTail.length);
+                        writePos += fadeOut * frameBytes;
+                    }
+                    long remTailFrames = Math.max(0L, tailTotalFrames - fadeOut);
+                    long remTailBytes = remTailFrames * frameBytes;
+                    praf.seek(pInfo.dataStart + (tailStartFrame + fadeOut) * frameBytes);
+                    out.seek(writePos);
+                    long moved = 0;
+                    while (moved < remTailBytes) {
+                        int want = (int) Math.min(buf.length, remTailBytes - moved);
+                        int n = praf.read(buf, 0, want);
+                        if (n <= 0) break;
+                        out.write(buf, 0, n);
+                        moved += n;
+                    }
+                    newPayloadBytes = (writePos - 44L) + moved;
+                } else {
+                    newPayloadBytes = replaceEndFrame * frameBytes;
+                }
+
+                out.setLength(44L + newPayloadBytes);
+                out.seek(0);
+                out.write(Dsp.wavFloatHeader(ch, pInfo.sampleRate, newPayloadBytes));
+                out.getFD().sync();
             }
-            long replaceEndFrame = selStartFrame
-                    + Math.max(0, rTotalFrames - Math.min(Dsp.CROSSFADE_FRAMES,
-                            Math.min(selStartFrame, rTotalFrames)));
-            return spliceTailAfterReplace(parentRaw, replaceEndFrame, tailTmp);
+
+            if (undo != null) {
+                long touchStart = Math.max(0L, selStartFrame - Dsp.CROSSFADE_FRAMES);
+                long touchEnd = Math.min(pTotalFrames,
+                        selEndFrame + 2L * Dsp.CROSSFADE_FRAMES);
+                snapshotRecorded = undo.recordRangeSnapshot(parentRaw,
+                        pInfo.dataStart + touchStart * frameBytes,
+                        Math.max(0L, (touchEnd - touchStart) * frameBytes));
+                if (!snapshotRecorded) {
+                    return -1L;
+                }
+            }
+
+            atomicReplaceFile(spliceTmp, parentRaw);
+            return newPayloadBytes;
+        } catch (Throwable t) {
+            if (undo != null && snapshotRecorded) {
+                try {
+                    undo.discardTopUndo();
+                } catch (Throwable ignored) {}
+            }
+            rethrowThrowable(t);
+            return 0L; // unreachable
         } finally {
-            if (tailTmp.exists()) {
+            if (spliceTmp.exists()) {
                 // noinspection ResultOfMethodCallIgnored
-                tailTmp.delete();
+                spliceTmp.delete();
             }
         }
     }
@@ -858,26 +1026,25 @@ public final class EditEngine {
         FormatConverter.WavInfo info = FormatConverter.readFloatWav(raw);
         if (info.dataStart <= 44L) return;
         long payload = info.dataBytes;
-        try (RandomAccessFile raf = new RandomAccessFile(raw, "rw")) {
-            byte[] buf = new byte[CHUNK_BYTES];
-            long moved = 0;
-            while (moved < payload) {
-                int want = (int) Math.min(buf.length, payload - moved);
-                raf.seek(info.dataStart + moved);
-                raf.readFully(buf, 0, want);
-                raf.seek(44L + moved);
-                raf.write(buf, 0, want);
-                moved += want;
+        File tmp = new File(raw.getParentFile(), raw.getName() + ".edit.tmp");
+        try {
+            try (RandomAccessFile src = new RandomAccessFile(raw, "r");
+                 RandomAccessFile out = new RandomAccessFile(tmp, "rw")) {
+                out.setLength(0);
+                out.write(Dsp.wavFloatHeader(info.channels, info.sampleRate, payload));
+                copyRafBytes(src, info.dataStart, out, 44L, payload);
+                out.setLength(44L + payload);
+                out.getFD().sync();
             }
-            raf.setLength(44L + payload);
-            raf.seek(0);
-            raf.write(Dsp.wavFloatHeader(info.channels, info.sampleRate,
-                    payload));
+            atomicReplaceFile(tmp, raw);
+        } catch (Throwable t) {
+            deleteQuietly(tmp);
+            rethrowThrowable(t);
         }
     }
 
     /**
-     * Crops `raw` in-place so only `[startFrame, endFrame)` remains, with
+     * Crops `raw` atomically so only `[startFrame, endFrame)` remains, with
      * zero-crossing snap and 5 ms raised-cosine fade-in/fade-out at the edges.
      */
     public static long cropToSelection(File raw, long startFrame,
@@ -891,49 +1058,65 @@ public final class EditEngine {
         if (endFrame - startFrame < 480) {
             throw new IllegalArgumentException("selection too short");
         }
-        if (undo != null) undo.recordSnapshot(raw);
 
-        try (RandomAccessFile raf = new RandomAccessFile(raw, "rw")) {
-            long snappedStart = Dsp.snapToZeroCrossing(raf, info.dataStart, ch,
-                    startFrame, totalFrames, Dsp.CROSSFADE_FRAMES);
-            long snappedEnd = Dsp.snapToZeroCrossing(raf, info.dataStart, ch,
-                    endFrame, totalFrames, Dsp.CROSSFADE_FRAMES);
-            if (snappedStart < snappedEnd
-                    && snappedEnd - snappedStart >= 480) {
-                startFrame = snappedStart;
-                endFrame = snappedEnd;
-            }
-            long keepFrames = endFrame - startFrame;
-            long frameBytes = ch * 4L;
-            long keepBytes = keepFrames * frameBytes;
+        File tmp = new File(raw.getParentFile(), raw.getName() + ".edit.tmp");
+        boolean snapshotRecorded = false;
+        try {
+            long keepBytes;
+            try (RandomAccessFile src = new RandomAccessFile(raw, "r");
+                 RandomAccessFile out = new RandomAccessFile(tmp, "rw")) {
+                long snappedStart = Dsp.snapToZeroCrossing(src, info.dataStart, ch,
+                        startFrame, totalFrames, Dsp.CROSSFADE_FRAMES);
+                long snappedEnd = Dsp.snapToZeroCrossing(src, info.dataStart, ch,
+                        endFrame, totalFrames, Dsp.CROSSFADE_FRAMES);
+                if (snappedStart < snappedEnd
+                        && snappedEnd - snappedStart >= 480) {
+                    startFrame = snappedStart;
+                    endFrame = snappedEnd;
+                }
+                long keepFrames = endFrame - startFrame;
+                long frameBytes = ch * 4L;
+                keepBytes = keepFrames * frameBytes;
 
-            // In-place forward shift: readOffset >= writeOffset at every step.
-            byte[] buf = new byte[CHUNK_BYTES];
-            long moved = 0;
-            while (moved < keepBytes) {
-                int want = (int) Math.min(buf.length, keepBytes - moved);
-                raf.seek(info.dataStart + startFrame * frameBytes + moved);
-                raf.readFully(buf, 0, want);
-                raf.seek(44L + moved);
-                raf.write(buf, 0, want);
-                moved += want;
+                out.setLength(0);
+                out.write(Dsp.wavFloatHeader(ch, info.sampleRate, keepBytes));
+                copyRafBytes(src, info.dataStart + startFrame * frameBytes,
+                        out, 44L, keepBytes);
+                // Apply 240-frame (5ms) edge fades to prevent start/end clicks
+                int fadeFrames = (int) Math.min(Dsp.CROSSFADE_FRAMES, keepFrames / 4);
+                if (fadeFrames > 0) {
+                    applyEdgeFade(out, 44L, ch, fadeFrames, true);
+                    applyEdgeFade(out, 44L + (keepFrames - fadeFrames) * frameBytes,
+                            ch, fadeFrames, false);
+                }
+                out.setLength(44L + keepBytes);
+                out.seek(0);
+                out.write(Dsp.wavFloatHeader(ch, info.sampleRate, keepBytes));
+                out.getFD().sync();
             }
-            // Apply 240-frame (5ms) edge fades to prevent start/end clicks
-            int fadeFrames = (int) Math.min(Dsp.CROSSFADE_FRAMES, keepFrames / 4);
-            if (fadeFrames > 0) {
-                applyEdgeFade(raf, 44L, ch, fadeFrames, true);
-                applyEdgeFade(raf, 44L + (keepFrames - fadeFrames) * frameBytes,
-                        ch, fadeFrames, false);
+            if (undo != null) {
+                snapshotRecorded = undo.recordSnapshot(raw);
+                if (!snapshotRecorded) {
+                    deleteQuietly(tmp);
+                    return -1L;
+                }
             }
-            raf.setLength(44L + keepBytes);
-            raf.seek(0);
-            raf.write(Dsp.wavFloatHeader(ch, info.sampleRate, keepBytes));
+            atomicReplaceFile(tmp, raw);
             return keepBytes;
+        } catch (Throwable t) {
+            deleteQuietly(tmp);
+            if (undo != null && snapshotRecorded) {
+                try {
+                    undo.discardTopUndo();
+                } catch (Throwable ignored) {}
+            }
+            rethrowThrowable(t);
+            return 0L; // unreachable
         }
     }
 
     /**
-     * Deletes `[startFrame, endFrame)` from `raw` in-place, crossfading the
+     * Deletes `[startFrame, endFrame)` from `raw` atomically, crossfading the
      * 240 frames across the cut boundary so the splice is completely seamless.
      */
     public static long deleteSelection(File raw, long startFrame,
@@ -970,67 +1153,70 @@ public final class EditEngine {
                     Math.min(startFrame, totalFrames - endFrame));
         }
 
-        if (undo != null) {
-            long deltaOff = info.dataStart + (startFrame - fade) * frameBytes;
-            long deltaLen = (delFrames + 2L * fade) * frameBytes;
-            undo.recordRangeSnapshot(raw, deltaOff, deltaLen);
-        }
+        File tmp = new File(raw.getParentFile(), raw.getName() + ".edit.tmp");
+        boolean snapshotRecorded = false;
+        try {
+            long newPayloadBytes;
+            try (RandomAccessFile src = new RandomAccessFile(raw, "r");
+                 RandomAccessFile out = new RandomAccessFile(tmp, "rw")) {
+                float[] crossfaded = null;
+                if (fade > 0) {
+                    float[] pre = readFloatFrames(src,
+                            info.dataStart + (startFrame - fade) * frameBytes,
+                            fade, ch);
+                    float[] post = readFloatFrames(src,
+                            info.dataStart + endFrame * frameBytes,
+                            fade, ch);
+                    crossfaded = new float[fade * ch];
+                    Dsp.crossfadeFrames(pre, 0, post, 0, crossfaded, 0, fade, ch);
+                }
 
-        try (RandomAccessFile raf = new RandomAccessFile(raw, "rw")) {
+                long prefixFrames = Math.max(0, startFrame - fade);
+                long prefixBytes = prefixFrames * frameBytes;
+                out.setLength(0);
+                out.write(Dsp.wavFloatHeader(ch, info.sampleRate, 0));
+                copyRafBytes(src, info.dataStart, out, 44L, prefixBytes);
 
-            float[] crossfaded = null;
-            if (fade > 0) {
-                float[] pre = readFloatFrames(raf,
-                        info.dataStart + (startFrame - fade) * frameBytes,
-                        fade, ch);
-                float[] post = readFloatFrames(raf,
-                        info.dataStart + endFrame * frameBytes,
-                        fade, ch);
-                crossfaded = new float[fade * ch];
-                Dsp.crossfadeFrames(pre, 0, post, 0, crossfaded, 0, fade, ch);
+                long writePos = 44L + prefixBytes;
+                if (crossfaded != null) {
+                    out.seek(writePos);
+                    Dsp.writeFloatsLE(out, crossfaded, 0, crossfaded.length);
+                    writePos += fade * frameBytes;
+                }
+
+                // Copy surviving tail [endFrame + fade, totalFrames) to writePos
+                long readPos = info.dataStart + (endFrame + fade) * frameBytes;
+                long tailBytes = Math.max(0,
+                        (totalFrames - (endFrame + fade)) * frameBytes);
+                copyRafBytes(src, readPos, out, writePos, tailBytes);
+
+                newPayloadBytes = (writePos - 44L) + tailBytes;
+                out.setLength(44L + newPayloadBytes);
+                out.seek(0);
+                out.write(Dsp.wavFloatHeader(ch, info.sampleRate, newPayloadBytes));
+                out.getFD().sync();
             }
 
-            long prefixFrames = Math.max(0, startFrame - fade);
-            long prefixBytes = prefixFrames * frameBytes;
-            if (info.dataStart > 44L && prefixBytes > 0) {
-                byte[] pbuf = new byte[CHUNK_BYTES];
-                long pmoved = 0;
-                while (pmoved < prefixBytes) {
-                    int want = (int) Math.min(pbuf.length, prefixBytes - pmoved);
-                    raf.seek(info.dataStart + pmoved);
-                    raf.readFully(pbuf, 0, want);
-                    raf.seek(44L + pmoved);
-                    raf.write(pbuf, 0, want);
-                    pmoved += want;
+            if (undo != null) {
+                long deltaOff = info.dataStart + (startFrame - fade) * frameBytes;
+                long deltaLen = (delFrames + 2L * fade) * frameBytes;
+                snapshotRecorded = undo.recordRangeSnapshot(raw, deltaOff, deltaLen);
+                if (!snapshotRecorded) {
+                    deleteQuietly(tmp);
+                    return -1L;
                 }
             }
-            long writePos = 44L + prefixBytes;
-            if (crossfaded != null) {
-                raf.seek(writePos);
-                Dsp.writeFloatsLE(raf, crossfaded, 0, crossfaded.length);
-                writePos += fade * frameBytes;
-            }
-
-            // Shift surviving tail [endFrame + fade, totalFrames) down to writePos
-            long readPos = info.dataStart + (endFrame + fade) * frameBytes;
-            long tailBytes = Math.max(0,
-                    (totalFrames - (endFrame + fade)) * frameBytes);
-            byte[] buf = new byte[CHUNK_BYTES];
-            long moved = 0;
-            while (moved < tailBytes) {
-                int want = (int) Math.min(buf.length, tailBytes - moved);
-                raf.seek(readPos + moved);
-                raf.readFully(buf, 0, want);
-                raf.seek(writePos + moved);
-                raf.write(buf, 0, want);
-                moved += want;
-            }
-
-            long newPayloadBytes = (writePos - 44L) + tailBytes;
-            raf.setLength(44L + newPayloadBytes);
-            raf.seek(0);
-            raf.write(Dsp.wavFloatHeader(ch, info.sampleRate, newPayloadBytes));
+            atomicReplaceFile(tmp, raw);
             return newPayloadBytes;
+        } catch (Throwable t) {
+            deleteQuietly(tmp);
+            if (undo != null && snapshotRecorded) {
+                try {
+                    undo.discardTopUndo();
+                } catch (Throwable ignored) {}
+            }
+            rethrowThrowable(t);
+            return 0L; // unreachable
         }
     }
 
@@ -1064,52 +1250,53 @@ public final class EditEngine {
         if (mix <= 0.001f) return totalFrames;
 
         File dir = raw.getParentFile();
-        File renderTmp = dir != null
-                ? File.createTempFile("takeone_lcrender_", ".wav", dir)
-                : File.createTempFile("takeone_lcrender_", ".wav");
-        File tailTmp = dir != null
-                ? File.createTempFile("takeone_lctail_", ".wav", dir)
-                : File.createTempFile("takeone_lctail_", ".wav");
+        File renderTmp = null;
+        File editTmp = new File(raw.getParentFile(), raw.getName() + ".edit.tmp");
+        boolean snapshotRecorded = false;
         try {
+            renderTmp = dir != null
+                    ? File.createTempFile("takeone_lcrender_", ".wav", dir)
+                    : File.createTempFile("takeone_lcrender_", ".wav");
             long newFrames = processor.processOfflineRangeToFile(
                     raw, startFrame, endFrame, renderTmp, info.sampleRate, ch);
             if (newFrames <= 0 || !renderTmp.exists()) return -1;
 
             long frameBytes = ch * 4L;
             // The tail begins exactly at endFrame and is appended unchanged at
-            // startFrame + newFrames.  Both crossfades live inside the replaced
+            // startFrame + newFrames. Both crossfades live inside the replaced
             // selection, so no tail frames are pulled backwards.
-            long tailFrames = saveTailFrom(raw, endFrame, tailTmp, false);
-            if (undo != null) {
-                undo.recordRangeSnapshot(raw,
-                        info.dataStart + startFrame * frameBytes,
-                        selFrames * frameBytes);
-            }
+            long tailFrames = Math.max(0L, totalFrames - endFrame);
 
-            int headFade = (int) Math.min(Dsp.CROSSFADE_FRAMES,
+            int baseFade = (int) Math.min(Dsp.CROSSFADE_FRAMES,
                     Math.min(selFrames / 2, newFrames / 2));
-            if (startFrame <= 0) headFade = 0;
-            int tailFade = endFrame < totalFrames ? headFade : 0;
+            int headFade = startFrame > 0 ? baseFade : 0;
+            int tailFade = endFrame < totalFrames ? baseFade : 0;
             long newEnd = startFrame + newFrames;
+            long newTotal = newEnd + tailFrames;
 
             FormatConverter.WavInfo rInfo = FormatConverter.readFloatWav(renderTmp);
-            FormatConverter.WavInfo tInfo = FormatConverter.readFloatWav(tailTmp);
-            try (RandomAccessFile raf = new RandomAccessFile(raw, "rw");
+            try (RandomAccessFile src = new RandomAccessFile(raw, "r");
                  RandomAccessFile rRaf = new RandomAccessFile(renderTmp, "r");
-                 RandomAccessFile tRaf = new RandomAccessFile(tailTmp, "r")) {
-                // Capture the dry boundary frames before writing anything.
+                 RandomAccessFile out = new RandomAccessFile(editTmp, "rw")) {
                 float[] origHead = headFade > 0
-                        ? readFloatFrames(raf,
+                        ? readFloatFrames(src,
                                 info.dataStart + startFrame * frameBytes,
                                 headFade, ch)
                         : null;
                 float[] origTail = tailFade > 0
-                        ? readFloatFrames(raf,
+                        ? readFloatFrames(src,
                                 info.dataStart + (endFrame - tailFade) * frameBytes,
                                 tailFade, ch)
                         : null;
 
-                raf.seek(info.dataStart + startFrame * frameBytes);
+                out.setLength(0);
+                out.write(Dsp.wavFloatHeader(ch, info.sampleRate, newTotal * frameBytes));
+
+                // 1) Untouched prefix [0, startFrame)
+                copyRafBytes(src, info.dataStart, out, 44L, startFrame * frameBytes);
+
+                // 2) Rendered selection [startFrame, newEnd)
+                out.seek(44L + startFrame * frameBytes);
                 rRaf.seek(rInfo.dataStart);
                 byte[] copyBuf = new byte[CHUNK_BYTES];
                 long leftBytes = newFrames * frameBytes;
@@ -1117,10 +1304,9 @@ public final class EditEngine {
                     int want = (int) Math.min((long) copyBuf.length, leftBytes);
                     int n = rRaf.read(copyBuf, 0, want);
                     if (n <= 0) break;
-                    raf.write(copyBuf, 0, n);
+                    out.write(copyBuf, 0, n);
                     leftBytes -= n;
                 }
-                raf.setLength(info.dataStart + newEnd * frameBytes);
 
                 if (headFade > 0) {
                     float[] wet = readFloatFrames(rRaf, rInfo.dataStart,
@@ -1135,8 +1321,8 @@ public final class EditEngine {
                             wet[i] = origHead[i] * gDry + wet[i] * gWet;
                         }
                     }
-                    raf.seek(info.dataStart + startFrame * frameBytes);
-                    Dsp.writeFloatsLE(raf, wet, 0, wet.length);
+                    out.seek(44L + startFrame * frameBytes);
+                    Dsp.writeFloatsLE(out, wet, 0, wet.length);
                 }
 
                 if (tailFade > 0) {
@@ -1153,40 +1339,45 @@ public final class EditEngine {
                             wet[i] = wet[i] * gWet + origTail[i] * gDry;
                         }
                     }
-                    raf.seek(info.dataStart
-                            + (newEnd - tailFade) * frameBytes);
-                    Dsp.writeFloatsLE(raf, wet, 0, wet.length);
+                    out.seek(44L + (newEnd - tailFade) * frameBytes);
+                    Dsp.writeFloatsLE(out, wet, 0, wet.length);
                 }
 
+                // 3) Untouched tail [endFrame, totalFrames)
                 if (tailFrames > 0) {
-                    raf.seek(info.dataStart + newEnd * frameBytes);
-                    tRaf.seek(tInfo.dataStart);
-                    long leftTail = tailFrames * frameBytes;
-                    while (leftTail > 0) {
-                        int want = (int) Math.min((long) copyBuf.length, leftTail);
-                        int n = tRaf.read(copyBuf, 0, want);
-                        if (n <= 0) break;
-                        raf.write(copyBuf, 0, n);
-                        leftTail -= n;
-                    }
+                    copyRafBytes(src, info.dataStart + endFrame * frameBytes,
+                            out, 44L + newEnd * frameBytes, tailFrames * frameBytes);
                 }
 
-                long newTotal = newEnd + tailFrames;
-                raf.setLength(info.dataStart + newTotal * frameBytes);
-                raf.seek(0);
-                raf.write(Dsp.wavFloatHeader(ch, info.sampleRate,
+                out.setLength(44L + newTotal * frameBytes);
+                out.seek(0);
+                out.write(Dsp.wavFloatHeader(ch, info.sampleRate,
                         newTotal * frameBytes));
-                return newTotal;
+                out.getFD().sync();
             }
+
+            if (undo != null) {
+                snapshotRecorded = undo.recordRangeSnapshot(raw,
+                        info.dataStart + startFrame * frameBytes,
+                        selFrames * frameBytes);
+                if (!snapshotRecorded) {
+                    return -1L;
+                }
+            }
+            atomicReplaceFile(editTmp, raw);
+            return newTotal;
+        } catch (Throwable t) {
+            deleteQuietly(editTmp);
+            if (undo != null && snapshotRecorded) {
+                try {
+                    undo.discardTopUndo();
+                } catch (Throwable ignored) {}
+            }
+            rethrowThrowable(t);
+            return -1L; // unreachable
         } finally {
-            if (renderTmp.exists()) {
-                // noinspection ResultOfMethodCallIgnored
-                renderTmp.delete();
-            }
-            if (tailTmp.exists()) {
-                // noinspection ResultOfMethodCallIgnored
-                tailTmp.delete();
-            }
+            deleteQuietly(renderTmp);
+            deleteQuietly(editTmp);
         }
     }
 
@@ -1223,7 +1414,12 @@ public final class EditEngine {
         endFrame = Math.max(startFrame, Math.min(totalFrames, endFrame));
         long selFrames = endFrame - startFrame;
         if (selFrames <= 0) return false;
-        WaveformView.deletePeaksSidecar(raw);
+        // Configure the chain for the file's real sample rate, reset states,
+        // and run two-pass measurement BEFORE querying tailFrames so the undo
+        // range snapshot captures the true tail for this sample rate.
+        chain.setSampleRate(info.sampleRate);
+        chain.reset();
+        chain.prepareOffline(raw, startFrame, endFrame, info.sampleRate, ch);
 
         long frameBytes = ch * 4L;
         int tailFrames = Math.max(0, chain.getTailFrames());
@@ -1231,188 +1427,219 @@ public final class EditEngine {
         long touchByteStart = info.dataStart + startFrame * frameBytes;
         long touchByteLen = Math.max(0L, (maxTouchedEndFrame - startFrame) * frameBytes);
 
-        boolean snapshotRecorded = true;
-        if (undo != null) {
-            snapshotRecorded = undo.recordRangeSnapshot(
-                    raw, touchByteStart, touchByteLen);
-        }
-
-        // Configure the chain for the file's real sample rate, reset states,
-        // then run two-pass measurement so scanned state is preserved.
-        chain.setSampleRate(info.sampleRate);
-        chain.reset();
-        chain.prepareOffline(raw, startFrame, endFrame, info.sampleRate, ch);
         final int latencyFrames = Math.max(0, chain.getLatencyFrames());
         int maxFade = (int) Math.min(Dsp.CROSSFADE_FRAMES, selFrames / 2);
         int headFade = (startFrame > 0) ? maxFade : 0;
         int tailFade = (endFrame < totalFrames) ? maxFade : 0;
 
-        try (RandomAccessFile raf = new RandomAccessFile(raw, "rw")) {
-            // Snapshot dry boundary frames BEFORE writing anything in-place.
-            float[] origHead = headFade > 0
-                    ? readFloatFrames(raf,
-                            info.dataStart + startFrame * frameBytes,
-                            headFade, ch)
-                    : null;
-            float[] origTail = tailFade > 0
-                    ? readFloatFrames(raf,
-                            info.dataStart + (endFrame - tailFade) * frameBytes,
-                            tailFade, ch)
-                    : null;
+        File tmp = new File(raw.getParentFile(), raw.getName() + ".edit.tmp");
+        boolean snapshotRecorded = true;
+        boolean undoPushed = false;
+        try {
+            try (RandomAccessFile src = new RandomAccessFile(raw, "r");
+                 RandomAccessFile out = new RandomAccessFile(tmp, "rw")) {
+                out.setLength(0);
+                // Copy WAV header + untouched prefix [0, startFrame)
+                copyRafBytes(src, 0L, out, 0L, info.dataStart + startFrame * frameBytes);
 
-            // Pre-roll warm-up over up to 240 frames before startFrame so
-            // minimum-phase biquad states and envelope followers settle before
-            // the splice.
-            int preRoll = (int) Math.min(Dsp.CROSSFADE_FRAMES, startFrame);
-            if (preRoll > 0) {
-                float[] warm = readFloatFrames(raf,
-                        info.dataStart + (startFrame - preRoll) * frameBytes,
-                        preRoll, ch);
-                chain.processInPlace(warm, preRoll);
-            }
+                // Snapshot dry boundary frames from source.
+                float[] origHead = headFade > 0
+                        ? readFloatFrames(src,
+                                info.dataStart + startFrame * frameBytes,
+                                headFade, ch)
+                        : null;
+                float[] origTail = tailFade > 0
+                        ? readFloatFrames(src,
+                                info.dataStart + (endFrame - tailFade) * frameBytes,
+                                tailFade, ch)
+                        : null;
 
-            float[] postContext = null;
-            int postContextFrames = 0;
-            if (latencyFrames > 0) {
-                postContextFrames = (int) Math.min(latencyFrames,
-                        Math.max(0L, totalFrames - endFrame));
-                if (postContextFrames > 0) {
-                    postContext = readFloatFrames(raf,
-                            info.dataStart + endFrame * frameBytes,
-                            postContextFrames, ch);
+                // Pre-roll warm-up over up to 240 frames before startFrame so
+                // minimum-phase biquad states and envelope followers settle before
+                // the splice.
+                int preRoll = (int) Math.min(Dsp.CROSSFADE_FRAMES, startFrame);
+                if (preRoll > 0) {
+                    float[] warm = readFloatFrames(src,
+                            info.dataStart + (startFrame - preRoll) * frameBytes,
+                            preRoll, ch);
+                    chain.processInPlace(warm, preRoll);
                 }
-                int primeRemaining = latencyFrames;
-                long primePos = startFrame;
-                int primeChunk = 1024;
-                float[] primeBuf = new float[primeChunk * ch];
-                while (primeRemaining > 0) {
-                    int step = Math.min(primeChunk, primeRemaining);
-                    int fromSel = (int) Math.max(0L,
-                            Math.min((long) step, endFrame - primePos));
-                    if (fromSel > 0) {
-                        float[] tmp = readFloatFrames(raf,
-                                info.dataStart + primePos * frameBytes,
-                                fromSel, ch);
-                        System.arraycopy(tmp, 0, primeBuf, 0, fromSel * ch);
+
+                float[] postContext = null;
+                int postContextFrames = 0;
+                if (latencyFrames > 0) {
+                    postContextFrames = (int) Math.min(latencyFrames,
+                            Math.max(0L, totalFrames - endFrame));
+                    if (postContextFrames > 0) {
+                        postContext = readFloatFrames(src,
+                                info.dataStart + endFrame * frameBytes,
+                                postContextFrames, ch);
                     }
-                    if (fromSel < step) {
-                        for (int f = fromSel; f < step; f++) {
-                            long postIdx = (primePos + f) - endFrame;
+                    int primeRemaining = latencyFrames;
+                    long primePos = startFrame;
+                    int primeChunk = 1024;
+                    float[] primeBuf = new float[primeChunk * ch];
+                    while (primeRemaining > 0) {
+                        int step = Math.min(primeChunk, primeRemaining);
+                        int fromSel = (int) Math.max(0L,
+                                Math.min((long) step, endFrame - primePos));
+                        if (fromSel > 0) {
+                            float[] tmpRead = readFloatFrames(src,
+                                    info.dataStart + primePos * frameBytes,
+                                    fromSel, ch);
+                            System.arraycopy(tmpRead, 0, primeBuf, 0, fromSel * ch);
+                        }
+                        if (fromSel < step) {
+                            for (int f = fromSel; f < step; f++) {
+                                long postIdx = (primePos + f) - endFrame;
+                                for (int c = 0; c < ch; c++) {
+                                    primeBuf[f * ch + c] = (postContext != null
+                                            && postIdx >= 0 && postIdx < postContextFrames)
+                                            ? postContext[(int) postIdx * ch + c]
+                                            : 0f;
+                                }
+                            }
+                        }
+                        chain.processInPlace(primeBuf, step);
+                        primePos += step;
+                        primeRemaining -= step;
+                    }
+                }
+
+                int chunkFrames = MemoryBudget.chunkFrames(32768, ch);
+                byte[] rawBuf = new byte[chunkFrames * ch * 4];
+                float[] fBuf = new float[chunkFrames * ch];
+                ByteBuffer bb = ByteBuffer.wrap(rawBuf).order(ByteOrder.LITTLE_ENDIAN);
+
+                long cur = startFrame;
+                long tailFadeStartFrame = endFrame - tailFade;
+                while (cur < endFrame) {
+                    int want = (int) Math.min(chunkFrames, endFrame - cur);
+                    long inStart = cur + latencyFrames;
+                    int fromFile = (int) Math.max(0L,
+                            Math.min((long) want, endFrame - inStart));
+                    if (fromFile > 0) {
+                        src.seek(info.dataStart + inStart * frameBytes);
+                        src.readFully(rawBuf, 0, fromFile * ch * 4);
+                        bb.clear();
+                        bb.limit(fromFile * ch * 4);
+                        bb.asFloatBuffer().get(fBuf, 0, fromFile * ch);
+                    }
+                    if (fromFile < want) {
+                        for (int f = fromFile; f < want; f++) {
+                            long absFrame = inStart + f;
+                            long postIdx = absFrame - endFrame;
                             for (int c = 0; c < ch; c++) {
-                                primeBuf[f * ch + c] = (postContext != null
+                                fBuf[f * ch + c] = (postContext != null
                                         && postIdx >= 0 && postIdx < postContextFrames)
                                         ? postContext[(int) postIdx * ch + c]
                                         : 0f;
                             }
                         }
                     }
-                    chain.processInPlace(primeBuf, step);
-                    primePos += step;
-                    primeRemaining -= step;
-                }
-            }
 
-            int chunkFrames = MemoryBudget.chunkFrames(32768, ch);
-            byte[] rawBuf = new byte[chunkFrames * ch * 4];
-            float[] fBuf = new float[chunkFrames * ch];
-            ByteBuffer bb = ByteBuffer.wrap(rawBuf).order(ByteOrder.LITTLE_ENDIAN);
+                    chain.processInPlace(fBuf, want);
+                    if (progress != null) {
+                        int pct = (int) ((cur + want - startFrame) * 100L
+                                / Math.max(1L, selFrames));
+                        progress.onProgress(Math.max(0, Math.min(100, pct)));
+                    }
 
-            long cur = startFrame;
-            long tailFadeStartFrame = endFrame - tailFade;
-            while (cur < endFrame) {
-                int want = (int) Math.min(chunkFrames, endFrame - cur);
-                long inStart = cur + latencyFrames;
-                int fromFile = (int) Math.max(0L,
-                        Math.min((long) want, endFrame - inStart));
-                if (fromFile > 0) {
-                    raf.seek(info.dataStart + inStart * frameBytes);
-                    raf.readFully(rawBuf, 0, fromFile * ch * 4);
+                    // Head seam: dry origHead -> wet, over [startFrame, startFrame+headFade).
+                    if (headFade > 0 && cur < startFrame + headFade) {
+                        int fStart = (int) (cur - startFrame);
+                        int fEnd = (int) Math.min(headFade, fStart + want);
+                        for (int f = fStart; f < fEnd; f++) {
+                            int localFrame = f - fStart;
+                            float u = (headFade == 1) ? 1f : (f / (float) (headFade - 1));
+                            float gWet = 0.5f * (1f - (float) Math.cos(Math.PI * u));
+                            float gDry = 1f - gWet;
+                            int baseBuf = localFrame * ch;
+                            int baseOrig = f * ch;
+                            for (int c = 0; c < ch; c++) {
+                                fBuf[baseBuf + c] = origHead[baseOrig + c] * gDry
+                                        + fBuf[baseBuf + c] * gWet;
+                            }
+                        }
+                    }
+
+                    // Tail seam: wet -> dry origTail, over [endFrame-tailFade, endFrame).
+                    if (tailFade > 0 && cur + want > tailFadeStartFrame) {
+                        long overlapStart = Math.max(cur, tailFadeStartFrame);
+                        long overlapEnd = Math.min(cur + want, endFrame);
+                        for (long frame = overlapStart; frame < overlapEnd; frame++) {
+                            int f = (int) (frame - tailFadeStartFrame);
+                            int localFrame = (int) (frame - cur);
+                            float u = (tailFade == 1) ? 1f : (f / (float) (tailFade - 1));
+                            float gDry = 0.5f * (1f - (float) Math.cos(Math.PI * u));
+                            float gWet = 1f - gDry;
+                            int baseBuf = localFrame * ch;
+                            int baseOrig = f * ch;
+                            for (int c = 0; c < ch; c++) {
+                                fBuf[baseBuf + c] = fBuf[baseBuf + c] * gWet
+                                        + origTail[baseOrig + c] * gDry;
+                            }
+                        }
+                    }
+
+                    long outPos = info.dataStart + cur * frameBytes;
                     bb.clear();
-                    bb.limit(fromFile * ch * 4);
-                    bb.asFloatBuffer().get(fBuf, 0, fromFile * ch);
+                    bb.asFloatBuffer().put(fBuf, 0, want * ch);
+                    out.seek(outPos);
+                    out.write(rawBuf, 0, want * ch * 4);
+                    cur += want;
                 }
-                if (fromFile < want) {
-                    for (int f = fromFile; f < want; f++) {
-                        long absFrame = inStart + f;
-                        long postIdx = absFrame - endFrame;
-                        for (int c = 0; c < ch; c++) {
-                            fBuf[f * ch + c] = (postContext != null
-                                    && postIdx >= 0 && postIdx < postContextFrames)
-                                    ? postContext[(int) postIdx * ch + c]
-                                    : 0f;
-                        }
+
+                // ---- Tail flushing ------------------------------------------------
+                long afterTailFrame = endFrame;
+                if (tailFrames > 0) {
+                    long tailStart = endFrame;
+                    long tailEnd = Math.min(totalFrames, endFrame + tailFrames);
+                    if (tailEnd > tailStart) {
+                        flushTailIntoRange(src, out, info, chain, tailStart, tailEnd, ch);
+                        afterTailFrame = tailEnd;
                     }
                 }
 
-                chain.processInPlace(fBuf, want);
-                if (progress != null) {
-                    int pct = (int) ((cur + want - startFrame) * 100L
-                            / Math.max(1L, selFrames));
-                    progress.onProgress(Math.max(0, Math.min(100, pct)));
+                // Copy untouched remainder [afterTailFrame, end-of-file)
+                long remainingStartByte = info.dataStart + afterTailFrame * frameBytes;
+                long srcLen = src.length();
+                if (srcLen > remainingStartByte) {
+                    copyRafBytes(src, remainingStartByte, out, remainingStartByte,
+                            srcLen - remainingStartByte);
                 }
-
-                // Head seam: dry origHead -> wet, over [startFrame, startFrame+headFade).
-                if (headFade > 0 && cur < startFrame + headFade) {
-                    int fStart = (int) (cur - startFrame);
-                    int fEnd = (int) Math.min(headFade, fStart + want);
-                    for (int f = fStart; f < fEnd; f++) {
-                        int localFrame = f - fStart;
-                        float u = (headFade == 1) ? 1f : (f / (float) (headFade - 1));
-                        float gWet = 0.5f * (1f - (float) Math.cos(Math.PI * u));
-                        float gDry = 1f - gWet;
-                        int baseBuf = localFrame * ch;
-                        int baseOrig = f * ch;
-                        for (int c = 0; c < ch; c++) {
-                            fBuf[baseBuf + c] = origHead[baseOrig + c] * gDry
-                                    + fBuf[baseBuf + c] * gWet;
-                        }
-                    }
-                }
-
-                // Tail seam: wet -> dry origTail, over [endFrame-tailFade, endFrame).
-                if (tailFade > 0 && cur + want > tailFadeStartFrame) {
-                    long overlapStart = Math.max(cur, tailFadeStartFrame);
-                    long overlapEnd = Math.min(cur + want, endFrame);
-                    for (long frame = overlapStart; frame < overlapEnd; frame++) {
-                        int f = (int) (frame - tailFadeStartFrame);
-                        int localFrame = (int) (frame - cur);
-                        float u = (tailFade == 1) ? 1f : (f / (float) (tailFade - 1));
-                        float gDry = 0.5f * (1f - (float) Math.cos(Math.PI * u));
-                        float gWet = 1f - gDry;
-                        int baseBuf = localFrame * ch;
-                        int baseOrig = f * ch;
-                        for (int c = 0; c < ch; c++) {
-                            fBuf[baseBuf + c] = fBuf[baseBuf + c] * gWet
-                                    + origTail[baseOrig + c] * gDry;
-                        }
-                    }
-                }
-
-                long outPos = info.dataStart + cur * frameBytes;
-                bb.clear();
-                bb.asFloatBuffer().put(fBuf, 0, want * ch);
-                raf.seek(outPos);
-                raf.write(rawBuf, 0, want * ch * 4);
-                cur += want;
+                out.getFD().sync();
             }
 
-            // ---- Tail flushing ------------------------------------------------
-            if (tailFrames > 0) {
-                long tailStart = endFrame;
-                long tailEnd = Math.min(totalFrames, endFrame + tailFrames);
-                if (tailEnd > tailStart) {
-                    flushTailIntoRange(raf, info, chain, tailStart, tailEnd, ch);
+            if (undo != null) {
+                snapshotRecorded = undo.recordRangeSnapshot(
+                        raw, touchByteStart, touchByteLen);
+                undoPushed = snapshotRecorded;
+                if (!snapshotRecorded) {
+                    deleteQuietly(tmp);
+                    return false;
                 }
             }
+            atomicReplaceFile(tmp, raw);
+            WaveformView.deletePeaksSidecar(raw);
+        } catch (Throwable t) {
+            deleteQuietly(tmp);
+            if (undo != null && undoPushed) {
+                try {
+                    undo.discardTopUndo();
+                } catch (Throwable ignored) {}
+            }
+            rethrowThrowable(t);
         }
         return snapshotRecorded;
     }
 
     /**
      * Renders the chain's decaying tail into `[tailStart, tailEnd)` and adds
-     * it to the audio that is already there.
+     * it to the dry audio read from {@code src}, writing the sum to {@code out}.
      */
-    private static void flushTailIntoRange(RandomAccessFile raf,
+    private static void flushTailIntoRange(RandomAccessFile src,
+                                           RandomAccessFile out,
                                            FormatConverter.WavInfo info,
                                            DspChain chain, long tailStart,
                                            long tailEnd, int ch)
@@ -1428,8 +1655,8 @@ public final class EditEngine {
         while (pos < tailEnd) {
             int want = (int) Math.min(chunk, tailEnd - pos);
             int samples = want * ch;
-            raf.seek(info.dataStart + pos * frameBytes);
-            raf.readFully(io, 0, samples * 4);
+            src.seek(info.dataStart + pos * frameBytes);
+            src.readFully(io, 0, samples * 4);
             ioBuf.clear();
             ioBuf.limit(samples * 4);
             ioBuf.asFloatBuffer().get(dry, 0, samples);
@@ -1448,8 +1675,8 @@ public final class EditEngine {
                     wet[idx] = dry[idx] + wet[idx] * ramp;
                 }
             }
-            raf.seek(info.dataStart + pos * frameBytes);
-            Dsp.writeFloatsLE(raf, wet, 0, want * ch);
+            out.seek(info.dataStart + pos * frameBytes);
+            Dsp.writeFloatsLE(out, wet, 0, want * ch);
             pos += want;
         }
     }

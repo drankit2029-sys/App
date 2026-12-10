@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Recessed outer canvas behind the elevated rounded panes -->
+    <color name="workspace_backdrop">#FF07080B</color>
+    <!-- Elevated pane fills & crisp subtle rims -->
+    <color name="pane_library_bg">#FF111419</color>
+    <color name="pane_studio_bg_top">#FF151920</color>
+    <color name="pane_studio_bg_bottom">#FF0E1014</color>
+    <color name="pane_border">#FF252B36</color>
+    <color name="pane_border_studio">#FF2D3543</color>
+    <!-- Tactile splitter handle & collapse pill -->
+    <color name="split_handle_idle">#FF4A5363</color>
+    <color name="split_handle_active">#FFFF3B30</color>
+    <color name="split_pill_bg">#FF1A1F27</color>
+    <color name="split_pill_border">#FF313946</color>
+</resources>

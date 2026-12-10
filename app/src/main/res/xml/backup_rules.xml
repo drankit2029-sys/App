@@ -1,18 +1,24 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Auto Backup (Android 6+): library metadata + prefs travel, bulky
-     device-local audio never does. Users re-add recordings via export.
-     Crash breadcrumbs stay on-device too: restoring a stale crash report
-     or unterminated breadcrumb would fire a false crash dialog or encoder
-     downgrade on the new device. -->
+<!-- Auto Backup (Android 6+): all user recordings, library metadata, WAL/SHM
+     files, teleprompter scripts, preferences, and crash breadcrumbs stay
+     strictly on-device. -->
 <full-backup-content>
     <exclude domain="external" path="takes" />
     <exclude domain="file" path="takes" />
+    <exclude domain="file" path="crash" />
     <exclude domain="file" path="takeone-crash.txt" />
     <exclude domain="file" path="takeone-breadcrumbs.txt" />
-    <!-- Do not restore library rows or shared prefs onto a device lacking
-         the excluded audio files: rows would point at missing files and the
-         library would silently empty itself on first launch. -->
+    <exclude domain="file" path="takeone-crash-redacted.txt" />
     <exclude domain="database" path="takeone-library.db" />
+    <exclude domain="database" path="takeone-library.db-wal" />
+    <exclude domain="database" path="takeone-library.db-shm" />
+    <exclude domain="database" path="takeone-library.db-journal" />
+    <exclude domain="database" path="androidx.work.workdb" />
+    <exclude domain="database" path="androidx.work.workdb-wal" />
+    <exclude domain="database" path="androidx.work.workdb-shm" />
+    <exclude domain="database" path="androidx.work.workdb-journal" />
     <exclude domain="sharedpref" path="takeone.xml" />
     <exclude domain="sharedpref" path="takeone_script.xml" />
+    <exclude domain="sharedpref" path="com.takeone.studio_preferences.xml" />
+    <exclude domain="sharedpref" path="takeone_permissions.xml" />
 </full-backup-content>

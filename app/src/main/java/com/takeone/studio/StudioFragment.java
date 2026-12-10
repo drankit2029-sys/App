@@ -49,11 +49,81 @@ import java.util.Locale;
  */
 public class StudioFragment extends Fragment {
 
+    private static final androidx.core.view.AccessibilityDelegateCompat CHECKABLE_BUTTON_DELEGATE =
+            new androidx.core.view.AccessibilityDelegateCompat() {
+                @Override
+                public void onInitializeAccessibilityNodeInfo(
+                        @NonNull View host,
+                        @NonNull androidx.core.view.accessibility.AccessibilityNodeInfoCompat info) {
+                    super.onInitializeAccessibilityNodeInfo(host, info);
+                    info.setClassName(android.widget.Button.class.getName());
+                    info.setCheckable(true);
+                    info.setChecked(host.isSelected());
+                }
+            };
+
+    private static CharSequence expandedStateDescription(Context ctx, boolean expanded) {
+        if (ctx != null) {
+            int resId = ctx.getResources().getIdentifier(
+                    expanded ? "a11y_expanded" : "a11y_collapsed",
+                    "string", ctx.getPackageName());
+            if (resId != 0) {
+                return ctx.getString(resId);
+            }
+        }
+        return expanded ? "Expanded" : "Collapsed";
+    }
+
+    private void applyExpandableToggleA11y(
+            View toggle, java.util.function.BooleanSupplier isExpanded) {
+        if (toggle == null) return;
+        boolean expanded = isExpanded.getAsBoolean();
+        androidx.core.view.ViewCompat.setStateDescription(toggle,
+                expanded ? getString(R.string.a11y_expanded)
+                        : getString(R.string.a11y_collapsed));
+        androidx.core.view.ViewCompat.setAccessibilityDelegate(toggle,
+                new androidx.core.view.AccessibilityDelegateCompat() {
+                    @Override
+                    public void onInitializeAccessibilityNodeInfo(
+                            @NonNull View host,
+                            @NonNull androidx.core.view.accessibility.AccessibilityNodeInfoCompat info) {
+                        super.onInitializeAccessibilityNodeInfo(host, info);
+                        info.setClassName(android.widget.Button.class.getName());
+                        boolean exp = isExpanded.getAsBoolean();
+                        CharSequence stateDesc = isAdded()
+                                ? (exp ? getString(R.string.a11y_expanded)
+                                        : getString(R.string.a11y_collapsed))
+                                : host.getContext().getString(
+                                        exp ? R.string.a11y_expanded
+                                                : R.string.a11y_collapsed);
+                        info.setStateDescription(stateDesc);
+                        if (exp) {
+                            info.addAction(androidx.core.view.accessibility.AccessibilityNodeInfoCompat
+                                    .AccessibilityActionCompat.ACTION_COLLAPSE);
+                        } else {
+                            info.addAction(androidx.core.view.accessibility.AccessibilityNodeInfoCompat
+                                    .AccessibilityActionCompat.ACTION_EXPAND);
+                        }
+                    }
+
+                    @Override
+                    public boolean performAccessibilityAction(
+                            @NonNull View host, int action, @Nullable Bundle args) {
+                        if (action == androidx.core.view.accessibility.AccessibilityNodeInfoCompat.ACTION_EXPAND
+                                || action == androidx.core.view.accessibility.AccessibilityNodeInfoCompat.ACTION_COLLAPSE) {
+                            return host.performClick();
+                        }
+                        return super.performAccessibilityAction(host, action, args);
+                    }
+                });
+    }
+
     private final RecordingEngine engine = RecordingEngine.get();
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Handler completionHandler =
             new Handler(Looper.getMainLooper());
     private ObjectAnimator dotPulse;
+    private android.animation.ValueAnimator zoomAnimator;
 
     private TextView timerText;
     private TextView statusText;
@@ -65,6 +135,33 @@ public class StudioFragment extends Fragment {
     private View statusDot;
     private WaveformView waveform;
     private View editorStrip;
+    private View studioBody;
+    private View studioMainStage;
+    private View studioSideInspector;
+    private View studioInspectorDivider;
+    private View editorConsoleDock;
+    private TextView desktopInspectorToggle;
+    private boolean desktopInspectorUserHidden = false;
+    private boolean desktopInspectorShowing = false;
+    private int savedCompactWaveformHeight = -1;
+    private int savedCompactDbMeterHeight = -1;
+    private int savedCompactTimerVisibility = View.VISIBLE;
+    private float savedCompactTimerTextSizePx = -1f;
+    private int savedCompactZoomVisibility = View.VISIBLE;
+    private int savedCompactRecPadTop = -1;
+    private int savedCompactRecPadBottom = -1;
+    private int savedCompactFxPadTop = -1;
+    private int savedCompactFxPadBottom = -1;
+    private int savedCompactZoomWidth = -1;
+    private boolean savedCompactZoomCompact = false;
+    private int savedCompactTopBarPadTop = -1;
+    private int savedCompactTopBarPadBottom = -1;
+    private int savedCompactFxScrollPadTop = -1;
+    private int savedCompactFxScrollPadBottom = -1;
+    private int savedCompactRecMarginTop = -1;
+    private int savedCompactEditorMarginTop = -1;
+    private int savedCompactTimerMarginTop = -1;
+    private boolean compactFxLayoutApplied = false;
     private TextView btnPreviewPlay; // Now acts as the "Replace" mode toggle button
     private TextView btnSelectRange;
     private TextView btnReplaceSeg;  // "Select & Replace" dedicated sub-editor button
@@ -82,12 +179,23 @@ public class StudioFragment extends Fragment {
     private View fxCloseBtn;
     private View fxApplyBtn;
     private boolean compactScreen;
-    private boolean narrowFxPreset;
+    private boolean compactFxHeight;
+    private boolean tightStackedFxHeight;
+    private boolean compactFxCard;
+    private boolean phoneFxCompactMode;
+    private int savedCompactFxHintVisibility = View.VISIBLE;
+    private int savedCompactFxMarginTop = -1;
+    private int savedTimerAutoSizeMaxSp = 38;
+    private Boolean lastCompactFxHeader = null;
+    private Boolean lastCompactEditorChips = null;
+    private android.widget.ScrollView fxScroll;
+    private View fxFadeTop;
+    private View fxFadeBottom;
     private android.widget.LinearLayout fxListContainer;
     private android.widget.LinearLayout fxFooter;
     private TextView fxHint;
     private boolean fxPanelOpen = false;
-    private int lastFxColumns = 1;
+    private boolean lastBuiltWideFxCard = false;
     private boolean fxEverOpened = false;
     private boolean teleWasVisibleBeforeFx = true;
     /**
@@ -106,7 +214,10 @@ public class StudioFragment extends Fragment {
      * painting stale bars.
      */
     private static final long ASYNC_FX_THRESHOLD_FRAMES = 240_000L;
-    private static final long ASYNC_EDIT_THRESHOLD_BYTES = 4L * 1024L * 1024L;
+    /** Smooth studio deceleration curve for panel swaps and rack animations. */
+    private static final android.view.animation.PathInterpolator STUDIO_EASE_OUT =
+            new android.view.animation.PathInterpolator(0.22f, 1f, 0.36f, 1f);
+
     private int fxPreviewGeneration = 0;
     private volatile java.util.concurrent.atomic.AtomicBoolean activeFxPreviewCancel;
     private final java.util.concurrent.ExecutorService fxPreviewExecutor =
@@ -115,6 +226,39 @@ public class StudioFragment extends Fragment {
                 t.setDaemon(true);
                 return t;
             });
+    private final java.util.concurrent.ExecutorService studioIoExec =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "takeone-studio-io");
+                t.setDaemon(true);
+                return t;
+            });
+    private static final java.util.concurrent.ExecutorService DISCARD_EXECUTOR =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "takeone-discard-io");
+                t.setDaemon(true);
+                return t;
+            });
+
+    private boolean executeStudioIo(Runnable task) {
+        if (task == null || studioIoExec.isShutdown()) return false;
+        try {
+            studioIoExec.execute(task);
+            return true;
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+            return false;
+        }
+    }
+
+    private boolean executeFxPreview(Runnable task) {
+        if (task == null || fxPreviewExecutor.isShutdown()) return false;
+        try {
+            fxPreviewExecutor.execute(task);
+            return true;
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+            return false;
+        }
+    }
+    private volatile boolean studioIoBusy = false;
     private boolean applyingFx = false;
     private boolean editOpRunning = false;
     /**
@@ -124,6 +268,9 @@ public class StudioFragment extends Fragment {
     private volatile float fxSelectionPeakDb = Float.NaN;
     private int fxSelectionPeakScanGeneration = 0;
     private final java.util.Set<DspChain.EffectSlot> fxAdvancedOpen =
+            java.util.Collections.newSetFromMap(
+                    new java.util.IdentityHashMap<DspChain.EffectSlot, Boolean>());
+    private final java.util.Set<DspChain.EffectSlot> fxCompactOptionsOpen =
             java.util.Collections.newSetFromMap(
                     new java.util.IdentityHashMap<DspChain.EffectSlot, Boolean>());
     /** Marks the inline Learn chips so selection changes can re-enable them. */
@@ -155,7 +302,15 @@ public class StudioFragment extends Fragment {
     private long replaceTargetEndFrame = -1L;
     private long lastPushedCursorFrame = -1L;
     private File replaceSavedTailFile = null;
+    private EditEngine.UndoJournal pendingReplaceUndoJournal = null;
+    private boolean pendingReplaceUndoPushed = false;
+    private boolean pendingReplacePeaksPushed = false;
+
+    private boolean isStudioRawBusy() {
+        return saving || studioIoBusy || editOpRunning || applyingFx;
+    }
     private RawFloatPlayer studioPreviewPlayer;
+    private int studioPreviewGen = 0;
     private boolean previewPlaysLiveFx = false;
     private boolean previewPlaysRenderedFx = false;
     private File fxRenderedPreviewFile;
@@ -165,6 +320,8 @@ public class StudioFragment extends Fragment {
     private long fxPreviewPlayheadFrame;
     private boolean fxRenderedPreviewWaveLoaded;
     private boolean fxPreviewPreparing;
+    private final java.util.concurrent.atomic.AtomicBoolean viewAlive =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
     private int fxPreviewRenderGen;
     private DspChain.Config dspConfig = new DspChain.Config();
     private DspChain livePreviewDsp;
@@ -190,6 +347,7 @@ public class StudioFragment extends Fragment {
     private TextView settingsName;
     private TextView settingsSub;
     private View telePanel;
+    private View sidebarExpandBtn;
     private TeleprompterView teleView;
     private View teleToggle;
     private android.widget.ImageView teleToggleIcon;
@@ -326,12 +484,52 @@ public class StudioFragment extends Fragment {
 
 
     private AudioManager audioManager;
+    private Object previewFocusToken;
+    private AudioManager.OnAudioFocusChangeListener previewFocusListener;
+
+    private boolean requestPreviewAudioFocus() {
+        if (audioManager == null && getContext() != null) {
+            audioManager = (AudioManager) getContext().getApplicationContext()
+                    .getSystemService(Context.AUDIO_SERVICE);
+        }
+        if (audioManager == null) return true;
+        abandonPreviewAudioFocus();
+        previewFocusListener = focus -> {
+            if (focus == AudioManager.AUDIOFOCUS_LOSS
+                    || focus == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                handler.post(this::stopStudioPreview);
+            }
+        };
+        try {
+            previewFocusToken = HardwareApiManager.get().requestAudioFocus(
+                    audioManager, previewFocusListener, handler,
+                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT,
+                    android.media.AudioAttributes.CONTENT_TYPE_SPEECH);
+            return previewFocusToken != null;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private void abandonPreviewAudioFocus() {
+        if (audioManager != null && (previewFocusToken != null || previewFocusListener != null)) {
+            try {
+                HardwareApiManager.get().abandonAudioFocus(
+                        audioManager, previewFocusToken, previewFocusListener);
+            } catch (Throwable ignored) {}
+        }
+        previewFocusToken = null;
+        previewFocusListener = null;
+    }
 
     private ActivityResultLauncher<String> micPermission;
     private ActivityResultLauncher<String> notifPermission;
     private ActivityResultLauncher<String> btPermission;
-    private boolean notifAsked;
-    private boolean btAsked;
+    private OptionsSheet.PermissionSheetHandle activePermissionSheet;
+    private Runnable pendingPermissionAction;
+    private Runnable pendingOptionalAction;
+    private boolean micWasRationaleBeforeAsk;
+    private long micLaunchAtMs;
 
     private BroadcastReceiver doneReceiver;
 
@@ -340,22 +538,73 @@ public class StudioFragment extends Fragment {
         super.onCreate(savedInstanceState);
         micPermission = registerForActivityResult(
                 new ActivityResultContracts.RequestPermission(), granted -> {
-                    if (granted) {
-                        ensureNotifThenStart();
+                    if (!isAdded()) return;
+                    Context ctx = requireContext();
+                    if (Boolean.TRUE.equals(granted)) {
+                        PermissionsHelper.onPermissionGranted(
+                                ctx, Manifest.permission.RECORD_AUDIO);
+                        dismissActivePermissionSheet();
+                        Runnable action = pendingPermissionAction;
+                        pendingPermissionAction = null;
+                        if (action != null) {
+                            ensureOptionalPermissionsThenRun(action);
+                        }
                     } else {
-                        Toast.makeText(requireContext(), R.string.msg_need_mic,
-                                Toast.LENGTH_LONG).show();
+                        boolean permDenied = PermissionsHelper.evaluatePermanentDenialAfterResult(
+                                ctx,
+                                Manifest.permission.RECORD_AUDIO,
+                                false,
+                                micWasRationaleBeforeAsk,
+                                shouldShowRequestPermissionRationale(
+                                        Manifest.permission.RECORD_AUDIO),
+                                SystemClock.elapsedRealtime() - micLaunchAtMs);
+                        if (permDenied) {
+                            if (activePermissionSheet != null) {
+                                activePermissionSheet.transitionToPermanentlyDenied();
+                            } else {
+                                showMicPermissionModal(true, pendingPermissionAction);
+                            }
+                        } else {
+                            dismissActivePermissionSheet();
+                            pendingPermissionAction = null;
+                        }
                     }
                 });
         notifPermission = registerForActivityResult(
                 new ActivityResultContracts.RequestPermission(), granted -> {
-                    notifAsked = true;
-                    ensureBluetoothThenStart();
+                    if (!isAdded()) return;
+                    Context ctx = requireContext();
+                    if (Boolean.TRUE.equals(granted)) {
+                        PermissionsHelper.onPermissionGranted(
+                                ctx, Manifest.permission.POST_NOTIFICATIONS);
+                    } else {
+                        PermissionsHelper.markOptionalDeclined(
+                                ctx, Manifest.permission.POST_NOTIFICATIONS);
+                    }
+                    dismissActivePermissionSheet();
+                    Runnable action = pendingOptionalAction;
+                    pendingOptionalAction = null;
+                    if (action != null) {
+                        ensureBluetoothThenRun(action);
+                    }
                 });
         btPermission = registerForActivityResult(
                 new ActivityResultContracts.RequestPermission(), granted -> {
-                    btAsked = true;
-                    beginCapture();
+                    if (!isAdded()) return;
+                    Context ctx = requireContext();
+                    if (Boolean.TRUE.equals(granted)) {
+                        PermissionsHelper.onPermissionGranted(
+                                ctx, Manifest.permission.BLUETOOTH_CONNECT);
+                    } else {
+                        PermissionsHelper.markOptionalDeclined(
+                                ctx, Manifest.permission.BLUETOOTH_CONNECT);
+                    }
+                    dismissActivePermissionSheet();
+                    Runnable action = pendingOptionalAction;
+                    pendingOptionalAction = null;
+                    if (action != null) {
+                        action.run();
+                    }
                 });
     }
 
@@ -377,14 +626,30 @@ public class StudioFragment extends Fragment {
         if (row == null) return;
         View fx = root.findViewById(R.id.btnDspFx);
         if (fx != null) {
+            int gapPx = Math.round(6 * root.getResources().getDisplayMetrics().density);
             row.removeView(fx);
+            if (fx.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+                ((ViewGroup.MarginLayoutParams) fx.getLayoutParams()).setMarginStart(0);
+            }
             row.addView(fx, 0);
+            if (row.getChildCount() > 1) {
+                View second = row.getChildAt(1);
+                if (second.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+                    ((ViewGroup.MarginLayoutParams) second.getLayoutParams()).setMarginStart(gapPx);
+                }
+            }
         }
-        TextView replace = root.findViewById(R.id.btnReplaceSeg);
-        if (replace != null) replace.setText("Replace Sel");
         for (int id : new int[]{R.id.btnEditUndo, R.id.btnEditRedo}) {
             TextView chip = root.findViewById(id);
             if (chip == null) continue;
+            CharSequence prevDesc = chip.getContentDescription();
+            if (prevDesc == null || prevDesc.length() == 0) {
+                CharSequence prevText = chip.getText();
+                chip.setContentDescription(prevText != null && prevText.length() > 0
+                        ? prevText
+                        : root.getContext().getString(
+                                id == R.id.btnEditUndo ? R.string.undo : R.string.redo));
+            }
             chip.setText("");
             chip.setPadding(Math.round(8 * root.getResources()
                     .getDisplayMetrics().density), 0,
@@ -397,8 +662,19 @@ public class StudioFragment extends Fragment {
         int heightDp = getResources().getConfiguration().screenHeightDp;
         int widthDp = getResources().getConfiguration().screenWidthDp;
         compactScreen = heightDp < 520;
+        compactFxHeight = heightDp < 600;
+        boolean hasSideInspector = root.findViewById(R.id.studioSideInspector) != null;
+        tightStackedFxHeight = !compactFxHeight && heightDp < 820
+                && !hasSideInspector;
+        compactFxCard = (heightDp < 600 || widthDp < 360)
+                && !hasSideInspector;
+        phoneFxCompactMode = (widthDp < 600 || heightDp < 600)
+                && !hasSideInspector;
         View chrome = root.findViewById(R.id.teleChrome);
-        if (chrome != null) chrome.setBackgroundColor(0xFF14161B);
+        View chromeInnerDock = root.findViewById(R.id.teleChromeInner);
+        if (chrome != null && chromeInnerDock == null) {
+            chrome.setBackgroundColor(0xFF14161B);
+        }
         float d = getResources().getDisplayMetrics().density;
         // XML resource qualifiers (values-h560dp / values-w360dp) size the
         // compact studio; do not force fixed heights here — that clipped the
@@ -407,24 +683,66 @@ public class StudioFragment extends Fragment {
             View teleControls = root.findViewById(R.id.teleControls);
             if (teleControls != null) {
                 teleControls.setVisibility(View.GONE);
-                if (teleTitle != null) {
-                    teleTitle.setOnClickListener(v -> teleControls.setVisibility(
-                            teleControls.getVisibility() == View.VISIBLE
-                                    ? View.GONE : View.VISIBLE));
+                View localTeleTitle = root.findViewById(R.id.teleTitle);
+                View.OnClickListener toggleTeleControls = v -> {
+                    ViewGroup container = (telePanel instanceof ViewGroup)
+                            ? (ViewGroup) telePanel
+                            : (teleControls.getParent() instanceof ViewGroup
+                                    ? (ViewGroup) teleControls.getParent() : null);
+                    if (container != null) {
+                        beginPanelTransition(container, 200L);
+                    }
+                    boolean nextVisible = teleControls.getVisibility() != View.VISIBLE;
+                    teleControls.setVisibility(nextVisible ? View.VISIBLE : View.GONE);
+                    if (localTeleTitle != null) {
+                        localTeleTitle.setSelected(nextVisible);
+                    }
+                };
+                if (localTeleTitle != null) {
+                    int minTouchPx = Math.round(48 * d);
+                    localTeleTitle.setMinimumHeight(minTouchPx);
+                    if (localTeleTitle instanceof TextView) {
+                        TextView tvTeleTitle = (TextView) localTeleTitle;
+                        tvTeleTitle.setMinHeight(minTouchPx);
+                        tvTeleTitle.setGravity(android.view.Gravity.CENTER_VERTICAL);
+                    }
+                    localTeleTitle.setSelected(teleControls.getVisibility() == View.VISIBLE);
+                    androidx.core.view.ViewCompat.setAccessibilityDelegate(
+                            localTeleTitle, CHECKABLE_BUTTON_DELEGATE);
+                    localTeleTitle.setOnClickListener(toggleTeleControls);
+                    PressAnim.applySoft(localTeleTitle, 0.98f);
                 } else if (chrome != null) {
-                    chrome.setOnClickListener(v -> {
-                        if (teleControls.getVisibility() == View.VISIBLE) {
-                            teleControls.setVisibility(View.GONE);
-                        } else {
-                            teleControls.setVisibility(View.VISIBLE);
-                        }
-                    });
+                    chrome.setOnClickListener(toggleTeleControls);
+                    PressAnim.applySoftWithRipple(chrome, 0.98f, R.drawable.ripple_rounded_10);
                 }
             }
         }
         if (widthDp < 360) {
             View cluster = root.findViewById(R.id.studioCenterCluster);
             if (cluster != null) cluster.setVisibility(View.GONE);
+            TextView localStatus = root.findViewById(R.id.statusText);
+            if (localStatus != null) {
+                localStatus.setMaxWidth(Math.round(104 * d));
+            }
+            int compactBtnPadH = Math.round(6 * d);
+            int compactBtnMinW = Math.round(48 * d);
+            for (int btnId : new int[]{R.id.fxToolsBtn, R.id.fxApplyBtn, R.id.fxCloseBtn}) {
+                View btn = root.findViewById(btnId);
+                if (btn instanceof TextView) {
+                    TextView tv = (TextView) btn;
+                    tv.setMinWidth(compactBtnMinW);
+                    tv.setPadding(compactBtnPadH, tv.getPaddingTop(),
+                            compactBtnPadH, tv.getPaddingBottom());
+                    tv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 10f);
+                }
+            }
+            View localFxPreset = root.findViewById(R.id.fxPresetDropdown);
+            if (localFxPreset instanceof TextView) {
+                TextView tv = (TextView) localFxPreset;
+                tv.setPadding(Math.round(8 * d), tv.getPaddingTop(),
+                        Math.round(8 * d), tv.getPaddingBottom());
+                tv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 10.5f);
+            }
         }
         if (!compactScreen) return;
         View fxTitle = root.findViewById(R.id.fxTitle);
@@ -456,7 +774,24 @@ public class StudioFragment extends Fragment {
 
     @Override
     public void onViewCreated(@NonNull View v, @Nullable Bundle savedInstanceState) {
+        viewAlive.set(true);
+        final File sweepCacheDir = requireContext().getCacheDir();
+        executeStudioIo(() -> {
+            File[] cached = sweepCacheDir.listFiles();
+            if (cached == null) return;
+            for (File f : cached) {
+                String n = f.getName();
+                if (n.startsWith("takeone_fxpreview_") && n.endsWith(".wav")) {
+                    // noinspection ResultOfMethodCallIgnored
+                    f.delete();
+                }
+            }
+        });
         timerText = v.findViewById(R.id.timerText);
+        if (timerText != null) {
+            float sd = Math.max(0.5f, getResources().getDisplayMetrics().scaledDensity);
+            savedTimerAutoSizeMaxSp = Math.max(20, Math.round(timerText.getTextSize() / sd));
+        }
         statusText = v.findViewById(R.id.statusText);
         stateLabel = v.findViewById(R.id.stateLabel);
         takeNameView = v.findViewById(R.id.takeName);
@@ -469,6 +804,46 @@ public class StudioFragment extends Fragment {
         settingsRow = v.findViewById(R.id.settingsRow);
         settingsName = v.findViewById(R.id.settingsName);
         settingsSub = v.findViewById(R.id.settingsSub);
+        studioBody = v.findViewById(R.id.studioBody);
+        studioMainStage = v.findViewById(R.id.studioMainStage);
+        studioSideInspector = v.findViewById(R.id.studioSideInspector);
+        studioInspectorDivider = v.findViewById(R.id.studioInspectorDivider);
+        editorConsoleDock = v.findViewById(R.id.editorConsoleDock);
+        desktopInspectorToggle = v.findViewById(R.id.desktopInspectorToggle);
+        if (desktopInspectorToggle != null) {
+            applyExpandableToggleA11y(desktopInspectorToggle,
+                    () -> studioSideInspector != null
+                            && studioSideInspector.getVisibility() == View.VISIBLE);
+            PressAnim.apply(desktopInspectorToggle);
+            desktopInspectorToggle.setOnClickListener(view -> {
+                desktopInspectorUserHidden = !desktopInspectorUserHidden;
+                updateDesktopInspectorVisibility(true);
+            });
+        }
+        if (studioBody != null && studioSideInspector != null) {
+            studioBody.addOnLayoutChangeListener(
+                    (view, left, top, right, bottom,
+                     oldLeft, oldTop, oldRight, oldBottom) -> {
+                        int newW = right - left;
+                        int oldW = oldRight - oldLeft;
+                        if (newW > 0 && newW != oldW) {
+                            adaptDesktopInspectorWidth(newW);
+                        }
+                        syncDesktopTransportBarAlignment();
+                    });
+            if (studioMainStage != null) {
+                studioMainStage.addOnLayoutChangeListener(
+                        (view, left, top, right, bottom,
+                         oldLeft, oldTop, oldRight, oldBottom) -> {
+                            int newW = right - left;
+                            int oldW = oldRight - oldLeft;
+                            if (newW > 0 && newW != oldW) {
+                                refreshTimerTextLayout();
+                            }
+                            syncDesktopTransportBarAlignment();
+                        });
+            }
+        }
         telePanel = v.findViewById(R.id.telePanel);
         teleView = v.findViewById(R.id.teleView);
         teleToggle = v.findViewById(R.id.teleToggle);
@@ -489,29 +864,59 @@ public class StudioFragment extends Fragment {
         audioManager = (AudioManager) requireContext()
                 .getSystemService(Context.AUDIO_SERVICE);
 
-        v.findViewById(R.id.backBtn).setOnClickListener(view -> onBackPressed());
-        PressAnim.apply(v.findViewById(R.id.backBtn));
+        View backBtn = v.findViewById(R.id.backBtn);
+        if (backBtn != null) {
+            backBtn.setOnClickListener(view -> onBackPressed());
+            OptionsSheet.applyButtonRole(backBtn);
+            PressAnim.applySoft(backBtn, 0.92f);
+        }
+        sidebarExpandBtn = v.findViewById(R.id.sidebarExpandBtn);
+        if (sidebarExpandBtn != null) {
+            OptionsSheet.applyButtonRole(sidebarExpandBtn);
+            PressAnim.applySoft(sidebarExpandBtn, 0.92f);
+            sidebarExpandBtn.setOnClickListener(view -> {
+                if (getActivity() instanceof MainActivity) {
+                    ((MainActivity) getActivity()).setLibraryCollapsed(false);
+                }
+            });
+            if (getActivity() instanceof MainActivity) {
+                MainActivity ma = (MainActivity) getActivity();
+                syncSidebarToggle(ma.isTwoPane(), ma.isLibraryCollapsed());
+            }
+        }
 
         attachRenameGestures(takeNameView);
         attachRenameGestures(statusText);
+        if (statusText != null && statusText.isClickable()) {
+            OptionsSheet.applyButtonRole(statusText);
+        }
 
         settingsRow.setOnClickListener(view -> showRecordingSettings());
+        OptionsSheet.applyButtonRole(settingsRow);
         // Soft variant: plain apply() resets alpha to 1 on release, which
         // would wipe the converting dim. applySoft only touches scale.
         PressAnim.applySoft(settingsRow, 0.97f);
         if (formatBadge != null) {
             formatBadge.setOnClickListener(view -> showRecordingSettings());
+            PressAnim.applySoftWithRipple(formatBadge, 0.94f, R.drawable.ripple_pill_20);
         }
         teleEditBtn.setOnClickListener(view -> openTeleEditor());
+        OptionsSheet.applyButtonRole(teleEditBtn);
         PressAnim.applySoft(teleEditBtn, 0.95f);
         telePauseBtn.setOnClickListener(view -> toggleTelePaused());
+        OptionsSheet.applyButtonRole(telePauseBtn);
         PressAnim.applySoft(telePauseBtn, 0.95f);
         teleMirrorBtn.setOnClickListener(view -> {
             tele = TeleSettings.load(requireContext());
             TeleSettings.toggleMirror(requireContext(), !tele.mirror);
             applyTeleSettings();
             paintTeleMirror();
+            PressAnim.nudge(teleMirrorBtn, 1.12f);
         });
+        if (teleMirrorBtn != null) {
+            androidx.core.view.ViewCompat.setAccessibilityDelegate(
+                    teleMirrorBtn, CHECKABLE_BUTTON_DELEGATE);
+        }
         PressAnim.applySoft(teleMirrorBtn, 0.95f);
         // Vertical drag on the waveform zooms, like a timeline in a DAW.
         waveform.setOnZoomGesture((dir, dy) -> stepZoom(dir > 0 ? 1 : -1));
@@ -522,6 +927,21 @@ public class StudioFragment extends Fragment {
         initTeleValueControls();
 
         editorStrip = v.findViewById(R.id.editorStrip);
+        View chipHost = (editorConsoleDock != null && editorConsoleDock.getParent() instanceof View)
+                ? (View) editorConsoleDock.getParent()
+                : (editorStrip != null && editorStrip.getParent() instanceof View
+                        ? (View) editorStrip.getParent() : null);
+        if (chipHost != null) {
+            chipHost.addOnLayoutChangeListener(
+                    (view, left, top, right, bottom,
+                     oldLeft, oldTop, oldRight, oldBottom) -> {
+                        int newW = right - left;
+                        int oldW = oldRight - oldLeft;
+                        if (newW > 0 && newW != oldW) {
+                            adaptEditorStripChips(newW);
+                        }
+                    });
+        }
         btnPreviewPlay = v.findViewById(R.id.btnPreviewPlay);
         btnSelectRange = v.findViewById(R.id.btnSelectRange);
         btnReplaceSeg = v.findViewById(R.id.btnReplaceSeg);
@@ -537,37 +957,46 @@ public class StudioFragment extends Fragment {
         fxToolsBtn = v.findViewById(R.id.fxToolsBtn);
         fxCloseBtn = v.findViewById(R.id.fxCloseBtn);
         fxApplyBtn = v.findViewById(R.id.fxApplyBtn);
+        fxScroll = v.findViewById(R.id.fxScroll);
+        fxFadeTop = v.findViewById(R.id.fxFadeTop);
+        fxFadeBottom = v.findViewById(R.id.fxFadeBottom);
         fxListContainer = v.findViewById(R.id.fxListContainer);
         fxFooter = v.findViewById(R.id.fxFooter);
         fxHint = v.findViewById(R.id.fxHint);
-
-        v.addOnLayoutChangeListener((rootV, l, t, r, b, ol, ot, or, ob) -> {
-            int newW = r - l;
-            int oldW = or - ol;
-            if (newW > 0 && newW != oldW) {
-                adaptStudioForPaneWidth(rootV, newW);
-            }
-        });
-        if (fxListContainer != null) {
-            fxListContainer.addOnLayoutChangeListener((cV, l, t, r, b, ol, ot, or, ob) -> {
-                int newW = r - l;
-                int oldW = or - ol;
-                if (newW > 0 && newW != oldW && fxPanelOpen) {
-                    int cols = computeFxColumns(newW);
-                    if (cols != lastFxColumns) {
-                        fxListContainer.post(this::rebuildFxRackList);
-                    }
-                }
-            });
+        if (btnPreviewPlay != null) {
+            androidx.core.view.ViewCompat.setAccessibilityDelegate(
+                    btnPreviewPlay, CHECKABLE_BUTTON_DELEGATE);
         }
+        if (btnSelectRange != null) {
+            androidx.core.view.ViewCompat.setAccessibilityDelegate(
+                    btnSelectRange, CHECKABLE_BUTTON_DELEGATE);
+        }
+        OptionsSheet.applyButtonRole(btnReplaceSeg);
+        OptionsSheet.applyButtonRole(btnTrimCrop);
+        if (btnDspFx != null) {
+            androidx.core.view.ViewCompat.setAccessibilityDelegate(
+                    btnDspFx, CHECKABLE_BUTTON_DELEGATE);
+        }
+        OptionsSheet.applyButtonRole(btnEditUndo);
+        OptionsSheet.applyButtonRole(btnEditRedo);
+        OptionsSheet.applyButtonRole(fxPresetDropdown);
+        OptionsSheet.applyButtonRole(fxToolsBtn);
+        OptionsSheet.applyButtonRole(fxApplyBtn);
+        OptionsSheet.applyButtonRole(fxCloseBtn);
+        attachScrollFades(fxScroll, fxFadeTop, fxFadeBottom);
 
         dspConfig = DspChain.Config.load(requireContext());
         dspBakedToRaw = false;
         dspSubRangeBaked = false;
         lastEditWasSubRangeBake = false;
-        undoJournal = new EditEngine.UndoJournal(RecordingEngine.takesDir(requireContext()));
-        subEditorUndoJournal = new EditEngine.UndoJournal(
-                new File(RecordingEngine.takesDir(requireContext()), "sub_undo"));
+        final File takesDir = RecordingEngine.takesDir(requireContext());
+        final File subUndoParent = new File(takesDir, "sub_undo");
+        undoJournal = new EditEngine.UndoJournal(takesDir);
+        subEditorUndoJournal = new EditEngine.UndoJournal(subUndoParent);
+        executeStudioIo(() -> {
+            clearStaleUndoDir(new File(takesDir, ".undo"));
+            clearStaleUndoDir(new File(subUndoParent, ".undo"));
+        });
 
         if (btnCutDelete != null) {
             btnCutDelete.setVisibility(View.GONE);
@@ -580,10 +1009,6 @@ public class StudioFragment extends Fragment {
         if (btnPreviewPlay != null) {
             PressAnim.applySoft(btnPreviewPlay, 0.95f);
             btnPreviewPlay.setOnClickListener(view -> {
-                if (!TrialAndBillingManager.requireProOrShowPaywall(
-                        requireActivity(), "Replace", null)) {
-                    return;
-                }
                 if (fxPanelOpen) return;
                 if (!ensurePausedForEditing()) return;
                 stopStudioPreview();
@@ -619,10 +1044,6 @@ public class StudioFragment extends Fragment {
         if (btnSelectRange != null) {
             PressAnim.applySoft(btnSelectRange, 0.95f);
             btnSelectRange.setOnClickListener(view -> {
-                if (!TrialAndBillingManager.requireProOrShowPaywall(
-                        requireActivity(), "Select", null)) {
-                    return;
-                }
                 if (replaceModeArmed) return;
                 if (!ensurePausedForEditing()) return;
                 stopStudioPreview();
@@ -650,10 +1071,6 @@ public class StudioFragment extends Fragment {
         if (btnReplaceSeg != null) {
             PressAnim.applySoft(btnReplaceSeg, 0.95f);
             btnReplaceSeg.setOnClickListener(view -> {
-                if (!TrialAndBillingManager.requireProOrShowPaywall(
-                        requireActivity(), "Select & Replace", null)) {
-                    return;
-                }
                 if (replaceModeArmed || fxPanelOpen) return;
                 if (!ensurePausedForEditing()) return;
                 openSelectAndReplaceSubEditor();
@@ -664,10 +1081,6 @@ public class StudioFragment extends Fragment {
         if (btnTrimCrop != null) {
             PressAnim.applySoft(btnTrimCrop, 0.95f);
             btnTrimCrop.setOnClickListener(view -> {
-                if (!TrialAndBillingManager.requireProOrShowPaywall(
-                        requireActivity(), "Trim", null)) {
-                    return;
-                }
                 if (replaceModeArmed || fxPanelOpen) return;
                 if (!ensurePausedForEditing()) return;
                 showTrimOptionsPopup();
@@ -678,10 +1091,6 @@ public class StudioFragment extends Fragment {
         if (btnDspFx != null) {
             PressAnim.applySoft(btnDspFx, 0.95f);
             btnDspFx.setOnClickListener(view -> {
-                if (!TrialAndBillingManager.requireProOrShowPaywall(
-                        requireActivity(), "Effects", null)) {
-                    return;
-                }
                 if (replaceModeArmed) return;
                 toggleFxPanel();
             });
@@ -691,10 +1100,6 @@ public class StudioFragment extends Fragment {
         if (btnEditUndo != null) {
             PressAnim.applySoft(btnEditUndo, 0.95f);
             btnEditUndo.setOnClickListener(view -> {
-                if (!TrialAndBillingManager.requireProOrShowPaywall(
-                        requireActivity(), "Undo", null)) {
-                    return;
-                }
                 if (replaceModeArmed || fxPanelOpen) return;
                 if (!ensurePausedForEditing()) return;
                 performStudioUndo();
@@ -703,10 +1108,6 @@ public class StudioFragment extends Fragment {
         if (btnEditRedo != null) {
             PressAnim.applySoft(btnEditRedo, 0.95f);
             btnEditRedo.setOnClickListener(view -> {
-                if (!TrialAndBillingManager.requireProOrShowPaywall(
-                        requireActivity(), "Redo", null)) {
-                    return;
-                }
                 if (replaceModeArmed || fxPanelOpen) return;
                 if (!ensurePausedForEditing()) return;
                 performStudioRedo();
@@ -858,14 +1259,6 @@ public class StudioFragment extends Fragment {
             editSourceId = savedInstanceState.getLong("editSourceId", -1);
             editSourceTitle = savedInstanceState.getString("editSourceTitle");
         }
-        if (!TrialAndBillingManager.get(requireContext())
-                .hasProAccess()) {
-            replaceModeArmed = false;
-            if (dspConfig != null && dspConfig.isActive()) {
-                dspConfig.resetAll();
-                dspConfig.save(requireContext());
-            }
-        }
         restoreWaveformForAttachedSession();
         restoreEditingMode(savedInstanceState);
 
@@ -897,9 +1290,8 @@ public class StudioFragment extends Fragment {
         }
         AdMobManager.get(requireContext()).preloadInterstitial();
 
-        if (editorStrip != null) {
-            editorStrip.setVisibility(View.VISIBLE);
-        }
+        setEditorStripVisible(View.VISIBLE, false);
+        updateDesktopInspectorVisibility(false);
         paint();
         handler.removeCallbacks(tick);
         handler.post(tick);
@@ -936,13 +1328,7 @@ public class StudioFragment extends Fragment {
             // Crash recovery: reopen directly in the recording state.
             v.post(() -> {
                 if (!isAdded()) return;
-                if (ContextCompat.checkSelfPermission(requireContext(),
-                        Manifest.permission.RECORD_AUDIO)
-                        == PackageManager.PERMISSION_GRANTED) {
-                    ensureNotifThenStart();
-                } else {
-                    micPermission.launch(Manifest.permission.RECORD_AUDIO);
-                }
+                ensurePermissionThenStart();
             });
         }
     }
@@ -1070,11 +1456,27 @@ public class StudioFragment extends Fragment {
         if (!telePaused) scheduleTeleFrame();
         paint();
         activity().syncFabWithEngine();
+        if (pendingPermissionAction != null && isAdded()) {
+            Context ctx = requireContext();
+            if (PermissionsHelper.hasMicPermission(ctx)) {
+                PermissionsHelper.onPermissionGranted(
+                        ctx, Manifest.permission.RECORD_AUDIO);
+                dismissActivePermissionSheet();
+                Runnable act = pendingPermissionAction;
+                pendingPermissionAction = null;
+                OptionsSheet.showTopPopup(ctx, ctx.getString(R.string.mic_ready));
+                ensureOptionalPermissionsThenRun(act);
+            } else if (activePermissionSheet == null) {
+                pendingPermissionAction = null;
+            }
+        }
     }
 
     @Override
     public void onPause() {
         super.onPause();
+        stopStudioPreview();
+        RawFloatPlayer.releaseWarmSpeaker();
         handler.removeCallbacks(tick);
         cancelWaveFrame();
         cancelTeleFrame();
@@ -1083,12 +1485,19 @@ public class StudioFragment extends Fragment {
 
     @Override
     public void onDestroyView() {
+        viewAlive.set(false);
         handler.removeCallbacksAndMessages(null);
         cancelWaveFrame();
         cancelTeleFrame();
         stopDotPulse();
+        if (zoomAnimator != null) {
+            zoomAnimator.cancel();
+            zoomAnimator = null;
+        }
         cancelActiveFxPreview();
+        discardRenderedFxPreview();
         stopStudioPreview();
+        RawFloatPlayer.releaseWarmSpeaker();
         pendingModeRestore = null;
         persistTeleScript();
         // Never abort here: the take keeps recording in the background via
@@ -1096,8 +1505,48 @@ public class StudioFragment extends Fragment {
         try {
             if (doneReceiver != null) requireContext().unregisterReceiver(doneReceiver);
         } catch (Exception ignored) {}
+        if (getActivity() instanceof MainActivity) {
+            ((MainActivity) getActivity()).setTransportBarHorizontalOffset(0f);
+        }
+        studioBody = null;
+        studioMainStage = null;
+        studioSideInspector = null;
+        studioInspectorDivider = null;
+        editorConsoleDock = null;
+        desktopInspectorToggle = null;
+        fxScroll = null;
+        fxFadeTop = null;
+        fxFadeBottom = null;
+        compactFxLayoutApplied = false;
+        lastCompactFxHeader = null;
+        lastCompactEditorChips = null;
+        if (activePermissionSheet != null) {
+            activePermissionSheet.dismiss();
+            activePermissionSheet = null;
+        }
+        pendingPermissionAction = null;
+        pendingOptionalAction = null;
         doneReceiver = null;
         super.onDestroyView();
+    }
+
+    @Override
+    public void onDestroy() {
+        fxPreviewExecutor.shutdownNow();
+        studioIoExec.shutdownNow();
+        super.onDestroy();
+    }
+
+    private static void clearStaleUndoDir(File undoDir) {
+        if (undoDir == null || !undoDir.isDirectory()) return;
+        File[] children = undoDir.listFiles();
+        if (children == null) return;
+        for (File child : children) {
+            if (child != null && child.isFile()) {
+                // noinspection ResultOfMethodCallIgnored
+                child.delete();
+            }
+        }
     }
 
     // ---- entry: name first, never auto-record ----
@@ -1106,6 +1555,7 @@ public class StudioFragment extends Fragment {
         if (!isAdded() || getView() == null) return;
         if (engine.hasSession()) return;
         namingModalOpen = true;
+        OptionsSheet.setAnchorView(getView());
         OptionsSheet.showInputWithCancel(requireContext(),
                 getString(R.string.name_take_title),
                 nextTakeName(),
@@ -1136,29 +1586,55 @@ public class StudioFragment extends Fragment {
         String current = engine.hasSession() && engine.takeName != null
                 ? engine.takeName : pendingName;
         if (current == null) current = nextTakeName();
+        OptionsSheet.setAnchorView(getView());
         OptionsSheet.showInput(requireContext(), getString(R.string.rename_title),
                 current, getString(R.string.rename_save), text -> {
-                    String clean = RecordingEngine.sanitize(text);
-                    try {
-                        if (engine.hasSession()) {
-                            engine.renameSession(requireContext(), clean);
-                            pendingName = engine.takeName;
-                            if (editSourceId != -1 && engine.rawFile != null) {
-                                editSourceTitle = clean;
-                                EditLink.save(requireContext(), editSourceId,
+                    final String clean = RecordingEngine.sanitize(text);
+                    if (!engine.hasSession()) {
+                        pendingName = clean;
+                        paint();
+                        return;
+                    }
+                    if (studioIoBusy) return;
+                    final Context appCtx = requireContext().getApplicationContext();
+                    final long srcId = editSourceId;
+                    studioIoBusy = true;
+                    if (!executeStudioIo(() -> {
+                        Exception err = null;
+                        String newName = clean;
+                        try {
+                            engine.renameSession(appCtx, clean);
+                            newName = engine.takeName;
+                            if (srcId != -1 && engine.rawFile != null) {
+                                EditLink.save(appCtx, srcId,
                                         clean, engine.rawFile.getAbsolutePath());
                             }
-                        } else {
-                            pendingName = clean;
+                        } catch (Exception e) {
+                            err = e;
                         }
-                        paint();
-                    } catch (Exception e) {
-                        Toast.makeText(requireContext(),
-                                R.string.rename_failed_msg, Toast.LENGTH_SHORT).show();
+                        final Exception finalErr = err;
+                        final String finalName = newName;
+                        handler.post(() -> {
+                            studioIoBusy = false;
+                            if (!isAdded()) return;
+                            if (finalErr != null) {
+                                Toast.makeText(requireContext(),
+                                        R.string.rename_failed_msg, Toast.LENGTH_SHORT).show();
+                            } else {
+                                pendingName = finalName;
+                                if (srcId != -1) {
+                                    editSourceTitle = clean;
+                                }
+                                paint();
+                            }
+                        });
+                    })) {
+                        studioIoBusy = false;
                     }
                 });
     }
 
+    @android.annotation.SuppressLint("ClickableViewAccessibility")
     private void attachRenameGestures(View target) {
         final GestureDetector gd = new GestureDetector(requireContext(),
                 new GestureDetector.SimpleOnGestureListener() {
@@ -1216,15 +1692,17 @@ public class StudioFragment extends Fragment {
                                         && engine.dataBytes > 0)) {
                                     try {
                                         PressAnim.nudge(settingsRow, 1.02f);
-                                        Toast.makeText(requireContext(),
-                                                R.string.preset_locked,
-                                                Toast.LENGTH_SHORT).show();
+                                        OptionsSheet.showResult(requireContext(), false,
+                                                getString(R.string.preset_locked_title), null, null);
                                     } catch (Exception ignored) {}
                                     return;
                                 }
                                 preset = pick;
                                 preset.save(requireContext());
                                 paint();
+                                if (settingsRow != null) {
+                                    PressAnim.nudge(settingsRow, 1.04f);
+                                }
                             }));
                 }
                 return items;
@@ -1259,7 +1737,9 @@ public class StudioFragment extends Fragment {
                                 saveFormat = pick;
                                 saveFormat.save(requireContext());
                                 if (engine.hasSession()) {
-                                    engine.abortStreaming();
+                                    executeStudioIo(() -> {
+                                        try { engine.abortStreaming(); } catch (Exception ignored) {}
+                                    });
                                 }
                                 paint();
                             }));
@@ -1273,6 +1753,7 @@ public class StudioFragment extends Fragment {
                         + TakeSaver.labelFor(preset, SaveFormat.AUTO);
             }
         };
+        OptionsSheet.setAnchorView(getView());
         OptionsSheet.showRecordingSettings(requireContext(),
                 getString(R.string.settings_title),
                 getString(R.string.preset_title), micCapabilityLine(),
@@ -1312,13 +1793,38 @@ public class StudioFragment extends Fragment {
         // The control chrome overlays the top of the panel: keep the reading
         // centre in the middle of the visible area, not the middle of the
         // view, as the chrome height settles.
-        final View chrome = requireView().findViewById(R.id.teleChrome);
-        if (chrome != null && telePanel != null) {
+        if (telePanel != null) {
             telePanel.addOnLayoutChangeListener(
                     (v, left, top, right, bottom,
                      oldLeft, oldTop, oldRight, oldBottom) -> {
-                        if (teleView != null) {
-                            teleView.setCenterShiftPx(chrome.getHeight() / 2f);
+                        int panelW = right - left;
+                        if (panelW > 0) {
+                            applyWideTeleprompterConstraints(panelW);
+                        }
+                    });
+            View teleChrome = telePanel.findViewById(R.id.teleChrome);
+            if (teleChrome != null) {
+                teleChrome.addOnLayoutChangeListener(
+                        (v, left, top, right, bottom,
+                         oldLeft, oldTop, oldRight, oldBottom) -> {
+                            if (teleView != null && bottom > 0) {
+                                int chromeBottom = Math.max(bottom, bottom - top);
+                                teleView.setCenterShiftPx(chromeBottom / 2f);
+                                teleView.setTopInsetPx(chromeBottom);
+                            }
+                        });
+            }
+        }
+        if (fxPanel != null) {
+            fxPanel.addOnLayoutChangeListener(
+                    (v, left, top, right, bottom,
+                     oldLeft, oldTop, oldRight, oldBottom) -> {
+                        int newW = right - left;
+                        int oldW = oldRight - oldLeft;
+                        if (newW <= 0 || newW == oldW) return;
+                        applyWideFxRackConstraints(newW);
+                        if (fxPanelOpen && lastBuiltWideFxCard != isWideFxCardWidth(newW)) {
+                            fxPanel.post(this::rebuildFxRackList);
                         }
                     });
         }
@@ -1358,13 +1864,15 @@ public class StudioFragment extends Fragment {
                                 Toast.LENGTH_SHORT).show();
                     } else {
                         final String imported = r.text;
-                        new android.app.AlertDialog.Builder(requireContext())
-                                .setTitle(R.string.tele_import_replace_title)
-                                .setMessage(R.string.tele_import_replace_msg)
-                                .setPositiveButton(R.string.tele_import_replace_ok,
-                                        (d, w) -> persistTeleScript(imported))
-                                .setNegativeButton(R.string.cancel, null)
-                                .show();
+                        OptionsSheet.setAnchorView(getView());
+                        OptionsSheet.showConfirm(
+                                requireContext(),
+                                getString(R.string.tele_import_replace_title),
+                                getString(R.string.tele_import_replace_msg),
+                                getString(R.string.tele_import_replace_ok),
+                                R.drawable.ic_tele_edit,
+                                false,
+                                () -> persistTeleScript(imported));
                     }
                 });
     }
@@ -1397,8 +1905,248 @@ public class StudioFragment extends Fragment {
         if (telePanel == null) return;
         // Teleprompter is always present unless the inline FX screen is open.
         boolean showTele = visible || !fxPanelOpen;
-        telePanel.setVisibility(showTele ? View.VISIBLE : View.GONE);
+        int targetVis = showTele ? View.VISIBLE : View.GONE;
+        boolean changed = telePanel.getVisibility() != targetVis;
+        if (changed && telePanel.isLaidOut() && telePanel.getParent() instanceof ViewGroup) {
+            beginPanelTransition((ViewGroup) telePanel.getParent(), 200L);
+        }
+        telePanel.setVisibility(targetVis);
         setTeleActive(showTele);
+        updateDesktopInspectorVisibility(changed && telePanel.isLaidOut());
+    }
+
+    private void applyWideTeleprompterConstraints(int panelWidthPx) {
+        if (telePanel == null || !isAdded() || panelWidthPx <= 0) return;
+        View chrome = telePanel.findViewById(R.id.teleChrome);
+        View chromeInner = telePanel.findViewById(R.id.teleChromeInner);
+        float dens = getResources().getDisplayMetrics().density;
+        if (chromeInner != null) {
+            ViewGroup.LayoutParams dlp = chromeInner.getLayoutParams();
+            if (dlp != null) {
+                int targetDockW;
+                if (studioSideInspector != null) {
+                    targetDockW = ViewGroup.LayoutParams.MATCH_PARENT;
+                } else {
+                    int maxDockPx = Math.round(520 * dens);
+                    targetDockW = Math.min(panelWidthPx - Math.round(28 * dens), maxDockPx);
+                }
+                if ((targetDockW == ViewGroup.LayoutParams.MATCH_PARENT || targetDockW > 0)
+                        && dlp.width != targetDockW) {
+                    dlp.width = targetDockW;
+                    chromeInner.setLayoutParams(dlp);
+                }
+            }
+        }
+        if (teleView != null) {
+            if (chrome != null) {
+                int chromeBottom = Math.max(chrome.getBottom(), chrome.getHeight());
+                teleView.setCenterShiftPx(chromeBottom / 2f);
+                teleView.setTopInsetPx(chromeBottom);
+            }
+            int sidePad;
+            if (studioSideInspector != null) {
+                sidePad = 0;
+            } else {
+                int maxReadPx = Math.round(640 * dens);
+                sidePad = panelWidthPx > maxReadPx ? (panelWidthPx - maxReadPx) / 2 : 0;
+            }
+            if (teleView.getPaddingLeft() != sidePad || teleView.getPaddingRight() != sidePad) {
+                teleView.setPadding(sidePad, teleView.getPaddingTop(), sidePad, teleView.getPaddingBottom());
+            }
+        }
+    }
+
+    private void adaptDesktopInspectorWidth(int studioBodyWidthPx) {
+        if (studioSideInspector == null || !isAdded() || studioBodyWidthPx <= 0) return;
+        float dens = getResources().getDisplayMetrics().density;
+        float bodyWidthDp = studioBodyWidthPx / Math.max(0.5f, dens);
+        int targetDp;
+        if (bodyWidthDp >= 1150f) {
+            targetDp = 540;
+        } else if (bodyWidthDp >= 860f) {
+            targetDp = 480;
+        } else {
+            targetDp = 420;
+        }
+        int minStagePx = Math.round(340 * dens);
+        int maxSafeInspectorPx = Math.max(Math.round(280 * dens), studioBodyWidthPx - minStagePx);
+        int targetPx = Math.min(Math.round(targetDp * dens), maxSafeInspectorPx);
+        ViewGroup.LayoutParams lp = studioSideInspector.getLayoutParams();
+        if (lp != null && lp.width != targetPx) {
+            lp.width = targetPx;
+            studioSideInspector.setLayoutParams(lp);
+        }
+    }
+
+    private void adaptEditorStripChips(int availableWidthPx) {
+        if (editorStrip == null || !isAdded() || availableWidthPx <= 0) return;
+        float dens = Math.max(0.5f, getResources().getDisplayMetrics().density);
+        float availDp = availableWidthPx / dens;
+        boolean compact = availDp < 440f;
+        if (lastCompactEditorChips != null && lastCompactEditorChips == compact) return;
+        lastCompactEditorChips = compact;
+
+        int padL = Math.round((compact ? 7f : (studioSideInspector != null ? 11f : 10f)) * dens);
+        int padR = Math.round((compact ? 8f : (studioSideInspector != null ? 12f : 11f)) * dens);
+        int iconPad = Math.round((compact ? 3f : 5f) * dens);
+        int gapPx = Math.round((compact ? 4f : (studioSideInspector != null ? 8f : 6f)) * dens);
+        float textSp = compact ? 10f : (studioSideInspector != null ? 11.5f : 11f);
+
+        TextView[] textChips = {btnDspFx, btnPreviewPlay, btnSelectRange, btnReplaceSeg, btnTrimCrop};
+        for (int i = 0; i < textChips.length; i++) {
+            TextView chip = textChips[i];
+            if (chip == null) continue;
+            chip.setPadding(padL, chip.getPaddingTop(), padR, chip.getPaddingBottom());
+            chip.setCompoundDrawablePadding(iconPad);
+            chip.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, textSp);
+            if (chip.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+                ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) chip.getLayoutParams();
+                int targetStart = (i == 0) ? 0 : gapPx;
+                if (mlp.getMarginStart() != targetStart) {
+                    mlp.setMarginStart(targetStart);
+                    chip.setLayoutParams(mlp);
+                }
+            }
+        }
+        for (TextView iconChip : new TextView[]{btnEditUndo, btnEditRedo}) {
+            if (iconChip == null) continue;
+            if (iconChip.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+                ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) iconChip.getLayoutParams();
+                if (mlp.getMarginStart() != gapPx) {
+                    mlp.setMarginStart(gapPx);
+                    iconChip.setLayoutParams(mlp);
+                }
+            }
+        }
+    }
+
+    private void applyTimerFixedSizeSp(float sp) {
+        if (timerText == null) return;
+        TextViewCompat.setAutoSizeTextTypeWithDefaults(
+                timerText, TextViewCompat.AUTO_SIZE_TEXT_TYPE_NONE);
+        timerText.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, sp);
+    }
+
+    private void restoreTimerAutoSize() {
+        if (timerText == null) return;
+        int maxSp = Math.max(20, savedTimerAutoSizeMaxSp);
+        int minSp = Math.min(18, Math.max(12, maxSp - 2));
+        TextViewCompat.setAutoSizeTextTypeUniformWithConfiguration(
+                timerText, minSp, maxSp, 2, android.util.TypedValue.COMPLEX_UNIT_SP);
+    }
+
+    private void refreshTimerTextLayout() {
+        if (timerText == null || !isAdded()) return;
+        timerText.post(() -> {
+            if (timerText == null || !isAdded()) return;
+            CharSequence cur = timerText.getText();
+            if (cur != null) {
+                timerText.setText(cur);
+            }
+            timerText.requestLayout();
+            timerText.invalidate();
+        });
+    }
+
+    private void updateDesktopInspectorVisibility(boolean animate) {
+        if (studioSideInspector == null) return;
+        boolean hasContent = fxPanelOpen
+                || (telePanel != null && telePanel.getVisibility() == View.VISIBLE);
+        boolean shouldShow = !desktopInspectorUserHidden && hasContent;
+        desktopInspectorShowing = shouldShow;
+        int targetVis = shouldShow ? View.VISIBLE : View.GONE;
+        boolean changed = studioSideInspector.getVisibility() != targetVis
+                || (studioInspectorDivider != null
+                        && studioInspectorDivider.getVisibility() != targetVis);
+        Runnable settleCallback = () -> {
+            refreshTimerTextLayout();
+            syncDesktopTransportBarAlignment(false);
+        };
+        if (changed && animate && studioBody instanceof ViewGroup) {
+            beginPanelTransition((ViewGroup) studioBody, 220L, settleCallback);
+        }
+        studioSideInspector.setVisibility(targetVis);
+        if (studioInspectorDivider != null) {
+            studioInspectorDivider.setVisibility(targetVis);
+        }
+        updateDesktopInspectorToggleUi(shouldShow);
+        syncDesktopTransportBarAlignment(animate && changed);
+        if (studioBody != null) {
+            studioBody.post(settleCallback);
+        } else {
+            settleCallback.run();
+        }
+    }
+
+    private void syncDesktopTransportBarAlignment() {
+        syncDesktopTransportBarAlignment(false);
+    }
+
+    private void syncDesktopTransportBarAlignment(boolean animate) {
+        if (!(getActivity() instanceof MainActivity)) return;
+        MainActivity act = (MainActivity) getActivity();
+        if (studioBody == null || studioMainStage == null || studioSideInspector == null) {
+            act.setTransportBarHorizontalOffset(0f, animate);
+            return;
+        }
+        if (!desktopInspectorShowing) {
+            act.setTransportBarHorizontalOffset(0f, animate);
+            return;
+        }
+        int bodyW = studioBody.getWidth();
+        if (bodyW <= 0) return;
+        int stageW = studioMainStage.getWidth();
+        if (stageW > 0 && stageW < bodyW - 4) {
+            float stageCenterX = studioMainStage.getLeft() + stageW / 2f;
+            float bodyCenterX = bodyW / 2f;
+            act.setTransportBarHorizontalOffset(stageCenterX - bodyCenterX, animate);
+            return;
+        }
+        // Fallback before layout settles: estimate stage center from inspector width
+        int inspectorW = studioSideInspector.getWidth();
+        if (inspectorW <= 0 && studioSideInspector.getLayoutParams() != null) {
+            inspectorW = studioSideInspector.getLayoutParams().width;
+        }
+        if (inspectorW > 0 && inspectorW < bodyW) {
+            act.setTransportBarHorizontalOffset(-(inspectorW / 2f), animate);
+        }
+    }
+
+    private void updateDesktopInspectorToggleUi(boolean inspectorVisible) {
+        if (desktopInspectorToggle == null) return;
+        desktopInspectorToggle.setText(inspectorVisible ? R.string.studio_hide_panel : R.string.studio_inspector);
+        desktopInspectorToggle.setBackgroundResource(inspectorVisible
+                ? R.drawable.bg_chip_selected : R.drawable.bg_chip);
+        desktopInspectorToggle.setTextColor(inspectorVisible ? 0xFFFFFFFF : 0xFF98A2B3);
+        androidx.core.view.ViewCompat.setStateDescription(desktopInspectorToggle,
+                inspectorVisible ? getString(R.string.a11y_expanded)
+                        : getString(R.string.a11y_collapsed));
+    }
+
+    private void setEditorStripVisible(int visibility, boolean animate) {
+        if (editorStrip == null) return;
+        boolean stripChanged = editorStrip.getVisibility() != visibility;
+        boolean dockChanged = editorConsoleDock != null
+                && editorConsoleDock.getVisibility() != visibility;
+        if ((stripChanged || dockChanged) && animate) {
+            View parent = editorConsoleDock != null
+                    ? (editorConsoleDock.getParent() instanceof View ? (View) editorConsoleDock.getParent() : null)
+                    : (editorStrip.getParent() instanceof View ? (View) editorStrip.getParent() : null);
+            if (parent instanceof ViewGroup) {
+                beginPanelTransition((ViewGroup) parent, 180L);
+            }
+        }
+        editorStrip.setVisibility(visibility);
+        if (editorConsoleDock != null) {
+            editorConsoleDock.setVisibility(visibility);
+        }
+        if (visibility == View.VISIBLE) {
+            View chipHost = (editorConsoleDock != null && editorConsoleDock.getParent() instanceof View)
+                    ? (View) editorConsoleDock.getParent()
+                    : (editorStrip.getParent() instanceof View ? (View) editorStrip.getParent() : null);
+            int hostW = chipHost != null ? chipHost.getWidth() : 0;
+            if (hostW > 0) adaptEditorStripChips(hostW);
+        }
     }
 
     private void toggleTeleprompter() {
@@ -1417,7 +2165,15 @@ public class StudioFragment extends Fragment {
                     ? R.drawable.bg_chip_selected : R.drawable.bg_search);
         }
         if (teleToggleIcon != null) {
-            teleToggleIcon.setAlpha(active ? 1f : 0.55f);
+            float targetIconAlpha = active ? 1f : 0.55f;
+            if (Math.abs(teleToggleIcon.getAlpha() - targetIconAlpha) > 0.01f) {
+                teleToggleIcon.animate().cancel();
+                teleToggleIcon.animate()
+                        .alpha(targetIconAlpha)
+                        .setDuration(180L)
+                        .setInterpolator(STUDIO_EASE_OUT)
+                        .start();
+            }
         }
         if (teleState != null) {
             teleState.setText(active ? R.string.tele_hide_short : R.string.tele_show);
@@ -1435,6 +2191,7 @@ public class StudioFragment extends Fragment {
                 },
                 () -> {
                     try {
+                        AdMobManager.get(requireContext()).suppressNextAppOpen();
                         scriptPicker.launch(new String[]{
                                 "text/plain",
                                 "application/vnd.openxmlformats-officedocument"
@@ -1598,6 +2355,8 @@ public class StudioFragment extends Fragment {
         if (telePauseBtn != null) {
             telePauseBtn.setText(telePaused
                     ? R.string.tele_resume_short : R.string.tele_pause_short);
+            telePauseBtn.setContentDescription(getString(
+                    telePaused ? R.string.tele_resume_btn : R.string.tele_pause));
             telePauseBtn.setCompoundDrawablesRelativeWithIntrinsicBounds(
                     telePaused ? R.drawable.ic_tele_play : R.drawable.ic_tele_pause,
                     0, 0, 0);
@@ -1621,7 +2380,15 @@ public class StudioFragment extends Fragment {
         if (teleMirrorBtn == null) return;
         boolean on = tele != null && tele.mirror;
         teleMirrorBtn.setSelected(on);
-        teleMirrorBtn.setAlpha(on ? 1f : 0.55f);
+        float targetMirrorAlpha = on ? 1f : 0.55f;
+        if (Math.abs(teleMirrorBtn.getAlpha() - targetMirrorAlpha) > 0.01f) {
+            teleMirrorBtn.animate().cancel();
+            teleMirrorBtn.animate()
+                    .alpha(targetMirrorAlpha)
+                    .setDuration(180L)
+                    .setInterpolator(STUDIO_EASE_OUT)
+                    .start();
+        }
         TextViewCompat.setCompoundDrawableTintList(teleMirrorBtn,
                 ColorStateList.valueOf(on ? 0xFFFF3B30 : 0xFFF2F4F7));
     }
@@ -1641,6 +2408,9 @@ public class StudioFragment extends Fragment {
         teleSizeValue.setCaption(getString(R.string.tele_size_short));
         teleSpeedValue.setCaption(getString(R.string.tele_speed_short));
         teleWplValue.setCaption(getString(R.string.tele_wpl_short));
+        teleSizeValue.setStacked(true);
+        teleSpeedValue.setStacked(true);
+        teleWplValue.setStacked(true);
         zoomValue.setCaption(getString(R.string.zoom));
         zoomValue.setStacked(true);
         // A vertical pass over the zoom rail zooms, like the waveform itself.
@@ -1712,7 +2482,7 @@ public class StudioFragment extends Fragment {
                 applyZoomValue(percent);
             }
         });
-        zoomValue.setOnValueChanged(this::applyZoomValue);
+        zoomValue.setOnValueChanged(this::animateZoomToBp);
         paintTeleMirror();
     }
 
@@ -1745,16 +2515,42 @@ public class StudioFragment extends Fragment {
 
     private void applyZoomValue(int bp) {
         if (waveform == null) return;
-        if (isAdded() && !TrialAndBillingManager.requireProOrShowPaywall(
-                requireActivity(), "Waveform Zoom", null)) {
-            refreshZoomValue();
-            return;
+        if (zoomAnimator != null) {
+            zoomAnimator.cancel();
+            zoomAnimator = null;
         }
         if (bp <= zoomValue.getMin()) {
             waveform.setZoom(waveform.minimumZoom());
         } else {
             waveform.setZoom(bp / 10000f);
         }
+        paintZoomLabel();
+    }
+
+    private void animateZoomToBp(int bp) {
+        if (waveform == null) return;
+        float target = (zoomValue != null && bp <= zoomValue.getMin())
+                ? waveform.minimumZoom()
+                : (bp / 10000f);
+        float start = waveform.getZoom();
+        if (zoomAnimator != null) {
+            zoomAnimator.cancel();
+            zoomAnimator = null;
+        }
+        if (Math.abs(target - start) < 0.0001f) {
+            waveform.setZoom(target);
+            paintZoomLabel();
+            return;
+        }
+        zoomAnimator = android.animation.ValueAnimator.ofFloat(start, target);
+        zoomAnimator.setDuration(160L);
+        zoomAnimator.setInterpolator(STUDIO_EASE_OUT);
+        zoomAnimator.addUpdateListener(anim -> {
+            if (waveform != null) {
+                waveform.setZoom((float) anim.getAnimatedValue());
+            }
+        });
+        zoomAnimator.start();
         paintZoomLabel();
     }
 
@@ -1773,6 +2569,10 @@ public class StudioFragment extends Fragment {
                 : Math.max(minBp, Math.round(waveform.getZoom() * 10000f));
         zoomValue.configure(minBp, 40000, 10, curBp, "%");
         if (followMin) {
+            if (zoomAnimator != null) {
+                zoomAnimator.cancel();
+                zoomAnimator = null;
+            }
             waveform.setZoom(waveform.minimumZoom());
         }
         paintZoomLabel();
@@ -1797,10 +2597,6 @@ public class StudioFragment extends Fragment {
 
     private void stepZoom(int dir) {
         if (waveform == null || zoomValue == null) return;
-        if (isAdded() && !TrialAndBillingManager.requireProOrShowPaywall(
-                requireActivity(), "Waveform Zoom", null)) {
-            return;
-        }
         int minBp = currentMinZoomBp();
         int curBp = Math.max(minBp, Math.round(waveform.getZoom() * 10000f));
         int stepBp;
@@ -1838,13 +2634,13 @@ public class StudioFragment extends Fragment {
         if (!isAdded()) return false;
         if (engine.state == RecordingEngine.State.RECORDING) {
             Toast.makeText(requireContext(),
-                    "Pause the recording first to use editing options",
+                    R.string.err_pause_to_edit,
                     Toast.LENGTH_SHORT).show();
             return false;
         }
         if (!isSessionEditable()) {
             Toast.makeText(requireContext(),
-                    "Record and pause first to edit audio",
+                    R.string.err_record_and_pause_to_edit,
                     Toast.LENGTH_SHORT).show();
             return false;
         }
@@ -1866,8 +2662,7 @@ public class StudioFragment extends Fragment {
         paintFxPanelControls();
         if (hintText != null) {
             hintText.setVisibility(View.VISIBLE);
-            hintText.setText("Select enabled — drag the red [ ] handles, then tap "
-                    + actionName + " again");
+            hintText.setText(getString(R.string.edit_select_enabled_hint, actionName));
         }
         return false;
     }
@@ -1952,34 +2747,44 @@ public class StudioFragment extends Fragment {
         //    Nuance: if the playhead is already at the end of the take, deactivate
         //    Replace and append to the recording like normal.
         if (replaceModeArmed) {
-            if (atEnd) {
-                replaceModeArmed = false;
-                replacePassStartFrame = -1L;
-                replaceTargetEndFrame = -1L;
-                if (waveform != null) {
-                    waveform.setSelectionLocked(false);
+            final long targetCurFrames = curFrames;
+            final long targetTotalFrames = totalFrames;
+            final boolean targetAtEnd = atEnd;
+            ensurePermissionThenRun(() -> {
+                if (!isAdded() || !isSessionEditable() || saving) return;
+                if (targetAtEnd) {
+                    replaceModeArmed = false;
+                    replacePassStartFrame = -1L;
+                    replaceTargetEndFrame = -1L;
+                    if (waveform != null) {
+                        waveform.setSelectionLocked(false);
+                    }
+                    userScrolledWhilePaused = false;
+                    engine.seekCursorFrame(targetTotalFrames);
+                    paintEditorStrip();
+                    paintFxPanelControls();
+                    startOrResumeCapture();
+                    return;
                 }
-                userScrolledWhilePaused = false;
-                engine.seekCursorFrame(totalFrames);
-                paintEditorStrip();
-                paintFxPanelControls();
+                // Lock cursorExplicit = true at the exact current playhead!
+                replacePassStartFrame = targetCurFrames;
+                replaceTargetEndFrame = targetTotalFrames;
+                engine.seekCursorFrame(targetCurFrames);
                 startOrResumeCapture();
-                return;
-            }
-            // Lock cursorExplicit = true at the exact current playhead!
-            replacePassStartFrame = curFrames;
-            replaceTargetEndFrame = totalFrames;
-            engine.seekCursorFrame(curFrames);
-            startOrResumeCapture();
+            });
             return;
         }
 
         // 2) Replace is NOT selected: if parked at the end with no selection,
         //    append more audio to the recording!
         if (atEnd && !hasSel) {
-            userScrolledWhilePaused = false;
-            engine.seekCursorFrame(totalFrames);
-            startOrResumeCapture();
+            final long targetTotalFrames = totalFrames;
+            ensurePermissionThenRun(() -> {
+                if (!isAdded() || !isSessionEditable() || saving) return;
+                userScrolledWhilePaused = false;
+                engine.seekCursorFrame(targetTotalFrames);
+                startOrResumeCapture();
+            });
             return;
         }
 
@@ -1991,14 +2796,32 @@ public class StudioFragment extends Fragment {
 
     /** Split stop button: pause, then ask save vs discard in a styled modal. */
     public void onStopPressed() {
-        if (saving) return;
+        if (saving || studioIoBusy) return;
         if (!engine.hasSession()) return;
         if (engine.state == RecordingEngine.State.RECORDING) {
-            engine.pauseCapture();
-            setTelePaused(true);
-            paint();
-            activity().syncFabWithEngine();
+            studioIoBusy = true;
+            if (!executeStudioIo(() -> {
+                try {
+                    engine.pauseCapture();
+                } catch (Exception ignored) {}
+                handler.post(() -> {
+                    studioIoBusy = false;
+                    if (!isAdded()) return;
+                    setTelePaused(true);
+                    paint();
+                    activity().syncFabWithEngine();
+                    continueStopAfterPause();
+                });
+            })) {
+                studioIoBusy = false;
+            }
+            return;
         }
+        continueStopAfterPause();
+    }
+
+    private void continueStopAfterPause() {
+        if (!isAdded() || saving) return;
         // Effects mode: the transport Stop only stops audition playback.
         // Applying is an explicit action in the FX header.
         if (fxPanelOpen) {
@@ -2009,25 +2832,27 @@ public class StudioFragment extends Fragment {
         }
         // Select & Replace sub-editor: Discard on the left, Apply on the right.
         if (inSelectAndReplaceEditor) {
+            OptionsSheet.setAnchorView(getView());
             OptionsSheet.showTwoChoiceModal(requireContext(),
-                    "Replace selection?",
-                    "Apply the new recording or discard it?",
+                    getString(R.string.replace_selection_title),
+                    getString(R.string.replace_selection_msg),
                     OptionsSheet.Item.danger(R.drawable.ic_trash,
-                            "Discard",
+                            getString(R.string.action_discard),
                             () -> closeSelectAndReplaceSubEditor(false)),
                     OptionsSheet.Item.of(R.drawable.ic_check,
-                            "Apply",
+                            getString(R.string.fx_apply),
                             () -> closeSelectAndReplaceSubEditor(true)));
             return;
         }
         // Normal recording stop: Discard on the left, Save on the right.
+        OptionsSheet.setAnchorView(getView());
         OptionsSheet.showTwoChoiceModal(requireContext(),
-                "Finish take?",
-                "Save to library or discard this recording?",
+                getString(R.string.finish_take_title),
+                getString(R.string.finish_take_msg),
                 OptionsSheet.Item.danger(R.drawable.ic_trash,
-                        "Discard", this::doDiscardSequence),
+                        getString(R.string.action_discard), this::doDiscardSequence),
                 OptionsSheet.Item.of(R.drawable.ic_check,
-                        "Save", this::doSaveSequence));
+                        getString(R.string.action_save), this::doSaveSequence));
     }
 
     /**
@@ -2053,10 +2878,24 @@ public class StudioFragment extends Fragment {
         }
         if (inSelectAndReplaceEditor) {
             if (engine.state == RecordingEngine.State.RECORDING) {
-                engine.pauseCapture();
-                setTelePaused(true);
-                paint();
-                activity().syncFabWithEngine();
+                if (studioIoBusy) return true;
+                studioIoBusy = true;
+                if (!executeStudioIo(() -> {
+                    try {
+                        engine.pauseCapture();
+                    } catch (Exception ignored) {}
+                    handler.post(() -> {
+                        studioIoBusy = false;
+                        if (!isAdded()) return;
+                        setTelePaused(true);
+                        paint();
+                        activity().syncFabWithEngine();
+                        closeSelectAndReplaceSubEditor(false);
+                    });
+                })) {
+                    studioIoBusy = false;
+                }
+                return true;
             }
             closeSelectAndReplaceSubEditor(false);
             return true;
@@ -2075,11 +2914,21 @@ public class StudioFragment extends Fragment {
                 && !engine.isInPlaceEdited()
                 && (activeUndoJournal() == null || !activeUndoJournal().canUndo())) {
             final Context appCtx = requireContext().getApplicationContext();
+            final java.lang.ref.WeakReference<MainActivity> actRef =
+                    new java.lang.ref.WeakReference<>(activity());
             editSourceId = -1;
             editSourceTitle = null;
-            engine.abortAndDelete();
-            EditLink.clear(appCtx);
             activity().exitStudio();
+            executeStudioIo(() -> {
+                try {
+                    engine.abortAndDelete();
+                } catch (Exception ignored) {}
+                EditLink.clear(appCtx);
+                handler.post(() -> {
+                    MainActivity live = actRef.get();
+                    if (live != null) live.syncFabWithEngine();
+                });
+            });
             return true;
         }
         // Switch straight to background recording / Library with no modal.
@@ -2087,46 +2936,155 @@ public class StudioFragment extends Fragment {
         boolean wasRecording = engine.state == RecordingEngine.State.RECORDING;
         act.exitStudio();
         if (wasRecording) {
-            OptionsSheet.showTopPopup(act, "Background recording");
+            OptionsSheet.showTopPopup(act, act.getString(R.string.studio_bg_recording));
         } else if (engine.dataBytes > 0) {
-            OptionsSheet.showTopPopup(act, "Take kept in background — unsaved");
+            OptionsSheet.showTopPopup(act, act.getString(R.string.studio_bg_kept_unsaved));
         }
         return true;
     }
 
     // ---- capture ----
 
-    private void ensurePermissionThenStart() {
-        if (ContextCompat.checkSelfPermission(requireContext(),
-                Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            micPermission.launch(Manifest.permission.RECORD_AUDIO);
-            return;
+    private void dismissActivePermissionSheet() {
+        OptionsSheet.PermissionSheetHandle handle = activePermissionSheet;
+        activePermissionSheet = null;
+        if (handle != null) {
+            handle.dismiss();
         }
-        ensureNotifThenStart();
     }
 
-    private void ensureNotifThenStart() {
-        if (!notifAsked && HardwareApiManager.get()
-                .requiresPostNotificationsPermission(requireContext())) {
-            try {
-                notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS);
-                return;
-            } catch (Exception ignored) {}
+    private void showRestrictionModal(@NonNull OptionsSheet.PermissionConfig config) {
+        if (!isAdded()) return;
+        dismissActivePermissionSheet();
+        OptionsSheet.setAnchorView(getView());
+        activePermissionSheet = OptionsSheet.showPermissionSheet(requireContext(), config);
+    }
+
+    private void ensurePermissionThenStart() {
+        ensurePermissionThenRun(this::beginCapture);
+    }
+
+    private void ensurePermissionThenRun(@NonNull Runnable onReady) {
+        if (!isAdded()) return;
+        Context ctx = requireContext();
+        if (PermissionsHelper.hasMicPermission(ctx)) {
+            PermissionsHelper.onPermissionGranted(ctx, Manifest.permission.RECORD_AUDIO);
+            ensureOptionalPermissionsThenRun(onReady);
+            return;
         }
-        ensureBluetoothThenStart();
+        showMicPermissionModal(PermissionsHelper.isMicPermanentlyDenied(ctx), onReady);
+    }
+
+    private void showMicPermissionModal(boolean permanentlyDenied,
+                                        @Nullable Runnable onReady) {
+        if (!isAdded()) return;
+        Context ctx = requireContext();
+        dismissActivePermissionSheet();
+        pendingPermissionAction = onReady;
+        OptionsSheet.setAnchorView(getView());
+        OptionsSheet.PermissionConfig cfg = PermissionsHelper.buildMicConfig(
+                ctx,
+                permanentlyDenied,
+                () -> {
+                    if (!isAdded()) return;
+                    micWasRationaleBeforeAsk =
+                            shouldShowRequestPermissionRationale(
+                                    Manifest.permission.RECORD_AUDIO);
+                    micLaunchAtMs = SystemClock.elapsedRealtime();
+                    try {
+                        micPermission.launch(Manifest.permission.RECORD_AUDIO);
+                    } catch (Exception ignored) {
+                        dismissActivePermissionSheet();
+                        pendingPermissionAction = null;
+                    }
+                },
+                () -> {
+                    if (!isAdded()) return;
+                    activePermissionSheet = null;
+                    PermissionsHelper.openAppSettings(requireContext());
+                },
+                () -> {
+                    activePermissionSheet = null;
+                    pendingPermissionAction = null;
+                });
+        activePermissionSheet = OptionsSheet.showPermissionSheet(ctx, cfg);
     }
 
     @android.annotation.SuppressLint("InlinedApi")
-    private void ensureBluetoothThenStart() {
-        if (!btAsked && HardwareApiManager.get()
-                .shouldRequestBluetoothConnectPermission(
-                        requireContext(), audioManager)) {
-            try {
-                btPermission.launch(Manifest.permission.BLUETOOTH_CONNECT);
-                return;
-            } catch (Exception ignored) {}
+    private void ensureOptionalPermissionsThenRun(@NonNull Runnable onReady) {
+        if (!isAdded()) return;
+        Context ctx = requireContext();
+        if (HardwareApiManager.sdkInt() >= 33
+                && !PermissionsHelper.hasNotificationPermission(ctx)
+                && !PermissionsHelper.isOptionalDeclined(
+                        ctx, Manifest.permission.POST_NOTIFICATIONS)) {
+            dismissActivePermissionSheet();
+            pendingOptionalAction = onReady;
+            OptionsSheet.setAnchorView(getView());
+            OptionsSheet.PermissionConfig cfg = PermissionsHelper.buildNotificationsConfig(
+                    ctx,
+                    () -> {
+                        if (!isAdded()) return;
+                        activePermissionSheet = null;
+                        try {
+                            notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS);
+                        } catch (Exception ignored) {
+                            Runnable act = pendingOptionalAction;
+                            pendingOptionalAction = null;
+                            if (act != null) ensureBluetoothThenRun(act);
+                        }
+                    },
+                    () -> {
+                        activePermissionSheet = null;
+                        Runnable act = pendingOptionalAction;
+                        pendingOptionalAction = null;
+                        if (act != null) {
+                            ensureBluetoothThenRun(act);
+                        }
+                    });
+            activePermissionSheet = OptionsSheet.showPermissionSheet(ctx, cfg);
+            return;
         }
-        beginCapture();
+        ensureBluetoothThenRun(onReady);
+    }
+
+    @android.annotation.SuppressLint("InlinedApi")
+    private void ensureBluetoothThenRun(@NonNull Runnable onReady) {
+        if (!isAdded()) return;
+        Context ctx = requireContext();
+        if (HardwareApiManager.sdkInt() >= 31
+                && HardwareApiManager.get().findBluetoothInputDevice(audioManager) != null
+                && !PermissionsHelper.hasBluetoothConnectPermission(ctx)
+                && !PermissionsHelper.isOptionalDeclined(
+                        ctx, Manifest.permission.BLUETOOTH_CONNECT)) {
+            dismissActivePermissionSheet();
+            pendingOptionalAction = onReady;
+            OptionsSheet.setAnchorView(getView());
+            OptionsSheet.PermissionConfig cfg = PermissionsHelper.buildBluetoothConfig(
+                    ctx,
+                    () -> {
+                        if (!isAdded()) return;
+                        activePermissionSheet = null;
+                        try {
+                            btPermission.launch(Manifest.permission.BLUETOOTH_CONNECT);
+                        } catch (Exception ignored) {
+                            Runnable act = pendingOptionalAction;
+                            pendingOptionalAction = null;
+                            if (act != null) act.run();
+                        }
+                    },
+                    () -> {
+                        activePermissionSheet = null;
+                        Runnable act = pendingOptionalAction;
+                        pendingOptionalAction = null;
+                        if (act != null) {
+                            act.run();
+                        }
+                    });
+            activePermissionSheet = OptionsSheet.showPermissionSheet(ctx, cfg);
+            return;
+        }
+        onReady.run();
     }
 
     private void beginCapture() {
@@ -2138,6 +3096,7 @@ public class StudioFragment extends Fragment {
         // New session: dual-mic check first so a stereo preset on single-mic
         // hardware warns, then records mono instead of failing.
         if (preset.wantsStereo() && MicSupport.dualAbsent(audioManager)) {
+            OptionsSheet.setAnchorView(getView());
             OptionsSheet.showConfirm(requireContext(),
                     getString(R.string.mono_warn_title),
                     getString(R.string.mono_warn_msg, getString(preset.titleRes)),
@@ -2149,35 +3108,43 @@ public class StudioFragment extends Fragment {
     }
 
     private void createSessionAndStart(int outChannels) {
-        if (!isAdded() || saving) return;
-        try {
-            String name = pendingName != null ? pendingName : nextTakeName();
-            engine.startNewSession(requireContext(), name, outChannels);
-            pendingName = engine.takeName;
-            // A fresh recording is never an edit: drop any stale linkage so
-            // a later save cannot inherit a previous take's replace choice.
-            editSourceId = -1;
-            editSourceTitle = null;
-            dspBakedToRaw = false;
-            dspSubRangeBaked = false;
-            lastEditWasSubRangeBake = false;
-            if (!TrialAndBillingManager.get(requireContext()).hasProAccess()) {
-                replaceModeArmed = false;
-                if (fxPanelOpen) setFxPanelVisible(false);
-                if (dspConfig != null && dspConfig.isActive()) {
-                    dspConfig.resetAll();
-                    dspConfig.save(requireContext());
-                }
+        if (!isAdded() || saving || studioIoBusy) return;
+        final Context appCtx = requireContext().getApplicationContext();
+        final String name = pendingName != null ? pendingName : nextTakeName();
+        studioIoBusy = true;
+        if (!executeStudioIo(() -> {
+            Exception failure = null;
+            try {
+                engine.startNewSession(appCtx, name, outChannels);
+            } catch (Exception e) {
+                failure = e;
             }
-            EditLink.clear(requireContext());
-            waveform.clear();
-            dbMeter.reset();
-        } catch (Exception e) {
-            Toast.makeText(requireContext(), "Could not start recording",
-                    Toast.LENGTH_SHORT).show();
-            return;
+            final Exception err = failure;
+            handler.post(() -> {
+                studioIoBusy = false;
+                if (!isAdded()) return;
+                if (err != null) {
+                    Toast.makeText(requireContext(), getString(R.string.err_start_recording),
+                            Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                if (saving) return;
+                pendingName = engine.takeName;
+                // A fresh recording is never an edit: drop any stale linkage so
+                // a later save cannot inherit a previous take's replace choice.
+                editSourceId = -1;
+                editSourceTitle = null;
+                dspBakedToRaw = false;
+                dspSubRangeBaked = false;
+                lastEditWasSubRangeBake = false;
+                EditLink.clear(requireContext());
+                if (waveform != null) waveform.clear();
+                if (dbMeter != null) dbMeter.reset();
+                startOrResumeCapture();
+            });
+        })) {
+            studioIoBusy = false;
         }
-        startOrResumeCapture();
     }
 
     /**
@@ -2195,85 +3162,201 @@ public class StudioFragment extends Fragment {
             waveform.toggleSelectionAtPlayhead();
             paintEditorStrip();
             Toast.makeText(requireContext(),
-                    "Drag [ ] handles on the waveform, then tap Replace again",
+                    R.string.hint_drag_handles_replace,
                     Toast.LENGTH_SHORT).show();
             return;
         }
         if (RecordingService.isCallActive(requireContext())) {
-            Toast.makeText(requireContext(), R.string.msg_call_active,
-                    Toast.LENGTH_SHORT).show();
+            showRestrictionModal(PermissionsHelper.buildActiveCallRestrictionConfig(
+                    requireContext(), () -> activePermissionSheet = null));
             return;
         }
-        try {
-            File raw = engine.rawFile;
-            long totalFrames = engine.totalFrames();
-            float sFrac = waveform.selectionStartFraction();
-            float eFrac = waveform.selectionEndFraction();
-            long startF = Math.round(sFrac * totalFrames);
-            long endF = Math.round(eFrac * totalFrames);
+        ensurePermissionThenRun(() -> {
+            if (!isAdded() || isStudioRawBusy()) return;
+            if (engine.state == RecordingEngine.State.RECORDING) return;
+            if (!engine.hasSession() || engine.dataBytes <= 0 || waveform == null
+                    || !waveform.hasSelection()) return;
+            final File raw = engine.rawFile;
+            if (raw == null) return;
+            final long totalFrames = engine.totalFrames();
+            final float sFrac = waveform.selectionStartFraction();
+            final float eFrac = waveform.selectionEndFraction();
+            final long startF = Math.round(sFrac * totalFrames);
+            final long endF = Math.round(eFrac * totalFrames);
             if (endF <= startF) return;
+            final EditEngine.UndoJournal journal = undoJournal;
+            studioIoBusy = true;
+            boolean submitted = executeStudioIo(() -> {
+                boolean undoPushed = false;
+                File tailFile = null;
+                Exception err = null;
+                try {
+                    FormatConverter.WavInfo rInfo = FormatConverter.readFloatWav(raw);
+                    long frameBytes = Math.max(1, rInfo.channels) * 4L;
+                    long touchStart = Math.max(0L, startF - Dsp.CROSSFADE_FRAMES);
+                    long touchEnd = Math.min(totalFrames, endF + 2L * Dsp.CROSSFADE_FRAMES);
+                    long touchByteOff = rInfo.dataStart + touchStart * frameBytes;
+                    long touchByteLen = Math.max(0L, (touchEnd - touchStart) * frameBytes);
+                    if (journal != null
+                            && journal.recordRangeSnapshot(raw, touchByteOff, touchByteLen)) {
+                        undoPushed = true;
+                    }
+                    tailFile = new File(raw.getParentFile(),
+                            raw.getName() + ".reptail");
+                    EditEngine.saveTailFrom(raw, endF, tailFile);
+                } catch (Exception e) {
+                    err = e;
+                    if (tailFile != null) {
+                        // noinspection ResultOfMethodCallIgnored
+                        tailFile.delete();
+                        tailFile = null;
+                    }
+                }
+                final boolean finalUndoPushed = undoPushed;
+                final File finalTail = tailFile;
+                final Exception finalErr = err;
+                handler.post(() -> {
+                    studioIoBusy = false;
+                    if (!isAdded()) {
+                        if (finalTail != null) {
+                            // noinspection ResultOfMethodCallIgnored
+                            finalTail.delete();
+                        }
+                        if (finalUndoPushed && journal != null) {
+                            executeStudioIo(() -> {
+                                try { journal.discardTopUndo(); } catch (Exception ignored) {}
+                            });
+                        }
+                        return;
+                    }
+                    if (finalErr != null || finalTail == null) {
+                        if (finalUndoPushed && journal != null) {
+                            executeStudioIo(() -> {
+                                try { journal.discardTopUndo(); } catch (Exception ignored) {}
+                            });
+                        }
+                        rollbackSelectAndReplaceOnCaptureFailure();
+                        Toast.makeText(requireContext(), getString(R.string.err_start_replace),
+                                Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    boolean peaksPushed = false;
+                    if (finalUndoPushed && waveform != null) {
+                        // Snapshot & stash post-selection waveform peaks so the red
+                        // waveform stays at 20 bars/sec without reloading 400 bars/sec
+                        // from disk!
+                        waveform.recordUndoPeaks();
+                        peaksPushed = true;
+                    }
+                    pendingReplaceUndoJournal = finalUndoPushed ? journal : null;
+                    pendingReplaceUndoPushed = finalUndoPushed;
+                    pendingReplacePeaksPushed = peaksPushed;
+                    if (waveform != null) {
+                        waveform.beginReplaceSelection();
+                    }
+                    replaceSavedTailFile = finalTail;
+                    replacingSelectionActive = true;
+                    dspBakedToRaw = false;
+                    dspSubRangeBaked = false;
+                    lastEditWasSubRangeBake = false;
 
-            FormatConverter.WavInfo rInfo = FormatConverter.readFloatWav(raw);
-            long frameBytes = Math.max(1, rInfo.channels) * 4L;
-            long touchStart = Math.max(0L, startF - Dsp.CROSSFADE_FRAMES);
-            long touchEnd = Math.min(totalFrames, endF + 2L * Dsp.CROSSFADE_FRAMES);
-            long touchByteOff = rInfo.dataStart + touchStart * frameBytes;
-            long touchByteLen = Math.max(0L, (touchEnd - touchStart) * frameBytes);
-            if (undoJournal != null
-                    && undoJournal.recordRangeSnapshot(raw, touchByteOff, touchByteLen)) {
-                // Snapshot & stash post-selection waveform peaks so the red
-                // waveform stays at 20 bars/sec without reloading 400 bars/sec
-                // from disk!
-                waveform.recordUndoPeaks();
+                    engine.seekCursorFrame(startF);
+                    startOrResumeCapture();
+                });
+            });
+            if (!submitted) {
+                studioIoBusy = false;
             }
-            waveform.beginReplaceSelection();
+        });
+    }
 
-            replaceSavedTailFile = new File(raw.getParentFile(),
-                    raw.getName() + ".reptail");
-            EditEngine.saveTailFrom(raw, endF, replaceSavedTailFile);
-            replacingSelectionActive = true;
-            dspBakedToRaw = false;
-            dspSubRangeBaked = false;
-            lastEditWasSubRangeBake = false;
-
-            engine.seekCursorFrame(startF);
-            ensurePermissionThenStart();
-        } catch (Exception e) {
+    /** Rolls back Select &amp; Replace state, undo snapshots, and orphaned tail file when capture fails. */
+    private void rollbackSelectAndReplaceOnCaptureFailure() {
+        if (pendingReplaceUndoPushed && pendingReplaceUndoJournal != null) {
+            final EditEngine.UndoJournal rollbackJournal = pendingReplaceUndoJournal;
+            pendingReplaceUndoJournal = null;
+            pendingReplaceUndoPushed = false;
+            executeStudioIo(() -> {
+                try { rollbackJournal.discardTopUndo(); } catch (Exception ignored) {}
+            });
+        } else {
+            pendingReplaceUndoJournal = null;
+            pendingReplaceUndoPushed = false;
+        }
+        if (pendingReplacePeaksPushed) {
+            pendingReplacePeaksPushed = false;
+            if (waveform != null) {
+                waveform.discardTopUndoPeaks();
+            }
+        }
+        if (replacingSelectionActive) {
             replacingSelectionActive = false;
-            if (replaceSavedTailFile != null) {
-                // noinspection ResultOfMethodCallIgnored
-                replaceSavedTailFile.delete();
-                replaceSavedTailFile = null;
+            if (waveform != null) {
+                waveform.endReplaceSelection();
             }
-            Toast.makeText(requireContext(), "Could not start replace",
-                    Toast.LENGTH_SHORT).show();
+        }
+        if (replaceSavedTailFile != null) {
+            // noinspection ResultOfMethodCallIgnored
+            replaceSavedTailFile.delete();
+            replaceSavedTailFile = null;
         }
     }
 
     /** Splices both the audio tail and the red waveform peak tail back on Pause/Stop. */
     private void finishSelectAndReplaceIfNeeded() {
-        if (!replacingSelectionActive) return;
+        finishSelectAndReplaceIfNeeded(null);
+    }
+
+    private void finishSelectAndReplaceIfNeeded(Runnable onComplete) {
+        if (!replacingSelectionActive) {
+            if (onComplete != null) onComplete.run();
+            return;
+        }
         replacingSelectionActive = false;
-        File tail = replaceSavedTailFile;
+        final File tail = replaceSavedTailFile;
         replaceSavedTailFile = null;
-        File raw = engine.rawFile;
-        if (raw == null || !raw.exists() || tail == null || !tail.exists()) return;
-        try {
-            long replaceEndFrame = engine.cursorFrames();
-            long newBytes = EditEngine.spliceTailAfterReplace(
-                    raw, replaceEndFrame, tail);
-            engine.abortStreaming();
-            engine.dataBytes = newBytes;
-            long newTotal = engine.totalFrames();
-            engine.seekCursorFrame(Math.min(replaceEndFrame, newTotal));
-            if (waveform != null) {
-                waveform.finishReplaceSelection();
-                refreshZoomValue();
+        final File raw = engine.rawFile;
+        if (raw == null || !raw.exists() || tail == null || !tail.exists()) {
+            if (onComplete != null) onComplete.run();
+            return;
+        }
+        final long replaceEndFrame = engine.cursorFrames();
+        studioIoBusy = true;
+        boolean submitted = executeStudioIo(() -> {
+            long newBytes = -1L;
+            try {
+                newBytes = EditEngine.spliceTailAfterReplace(
+                        raw, replaceEndFrame, tail);
+                if (newBytes >= 0L) {
+                    engine.abortStreaming();
+                    if (tail.exists()) {
+                        // noinspection ResultOfMethodCallIgnored
+                        tail.delete();
+                    }
+                }
+            } catch (Exception ignored) {
+                // Preserve .reptail on disk for recovery when splice fails.
             }
-            paintEditorStrip();
-        } catch (Exception ignored) {
-            // noinspection ResultOfMethodCallIgnored
-            tail.delete();
+            final long finalNewBytes = newBytes;
+            handler.post(() -> {
+                studioIoBusy = false;
+                if (!isAdded()) return;
+                if (finalNewBytes >= 0L) {
+                    engine.dataBytes = finalNewBytes;
+                    long newTotal = engine.totalFrames();
+                    engine.seekCursorFrame(Math.min(replaceEndFrame, newTotal));
+                    if (waveform != null) {
+                        waveform.finishReplaceSelection();
+                        refreshZoomValue();
+                    }
+                    paintEditorStrip();
+                }
+                if (onComplete != null) onComplete.run();
+            });
+        });
+        if (!submitted) {
+            studioIoBusy = false;
+            if (onComplete != null) onComplete.run();
         }
     }
 
@@ -2282,13 +3365,14 @@ public class StudioFragment extends Fragment {
         stopStudioPreview();
         if (!ensureSelectionOrAutoEnable("Trim")) return;
 
+        OptionsSheet.setAnchorView(getView());
         OptionsSheet.showTwoChoiceModal(requireContext(),
-                "Trim audio",
-                "Keep only selection or delete selection?",
+                getString(R.string.trim_audio_title),
+                getString(R.string.trim_audio_msg),
                 OptionsSheet.Item.danger(R.drawable.ic_trash,
-                        "Delete", () -> runEditOperation(false)),
+                        getString(R.string.action_delete), () -> runEditOperation(false)),
                 OptionsSheet.Item.of(R.drawable.ic_check,
-                        "Keep", () -> runEditOperation(true)));
+                        getString(R.string.action_keep_short), () -> runEditOperation(true)));
     }
 
     /**
@@ -2309,227 +3393,394 @@ public class StudioFragment extends Fragment {
         long endF = Math.round(waveform.selectionEndFraction() * totalFrames);
         if (endF <= startF) return;
 
-        try {
-            if (subEditorUndoJournal != null) subEditorUndoJournal.clear();
-            waveform.enterSubEditorMode();
-            engine.enterSelectAndReplaceSubSession(requireContext(), startF, endF);
-            inSelectAndReplaceEditor = true;
-            dspBakedToRaw = false;
-            dspSubRangeBaked = false;
-            lastEditWasSubRangeBake = false;
-            replaceModeArmed = false;
-            if (waveform != null) waveform.setSelectionLocked(false);
-            userScrolledWhilePaused = false;
-            timerText.setText(formatTimer(0));
-            refreshZoomValue();
-            paint();
-            activity().syncFabWithEngine();
+        if (studioIoBusy) return;
+        final Context appCtx = requireContext().getApplicationContext();
+        if (subEditorUndoJournal != null) subEditorUndoJournal.clear();
+        waveform.enterSubEditorMode();
+        studioIoBusy = true;
+        if (!executeStudioIo(() -> {
+            Exception err = null;
+            try {
+                engine.enterSelectAndReplaceSubSession(appCtx, startF, endF);
+            } catch (Exception e) {
+                err = e;
+            }
+            final Exception finalErr = err;
+            handler.post(() -> {
+                studioIoBusy = false;
+                if (!isAdded()) return;
+                if (finalErr != null) {
+                    inSelectAndReplaceEditor = false;
+                    if (waveform != null) waveform.exitSubEditorMode(false);
+                    Toast.makeText(requireContext(), getString(R.string.err_open_select_replace),
+                            Toast.LENGTH_SHORT).show();
+                    paint();
+                    return;
+                }
+                inSelectAndReplaceEditor = true;
+                dspBakedToRaw = false;
+                dspSubRangeBaked = false;
+                lastEditWasSubRangeBake = false;
+                replaceModeArmed = false;
+                if (waveform != null) waveform.setSelectionLocked(false);
+                userScrolledWhilePaused = false;
+                if (timerText != null) timerText.setText(formatTimer(0));
+                refreshZoomValue();
+                paint();
+                activity().syncFabWithEngine();
 
-            // Non-blocking guidance: replace mode is already armed.
-            OptionsSheet.showTopPopup(requireContext(), "Press Record");
-        } catch (Exception e) {
-            inSelectAndReplaceEditor = false;
-            Toast.makeText(requireContext(), "Could not open Select & Replace editor",
-                    Toast.LENGTH_SHORT).show();
+                // Non-blocking guidance: replace mode is already armed.
+                OptionsSheet.showTopPopup(requireContext(), getString(R.string.studio_press_record));
+            });
+        })) {
+            studioIoBusy = false;
         }
     }
 
     private void closeSelectAndReplaceSubEditor(boolean commit) {
-        if (!inSelectAndReplaceEditor) return;
+        closeSelectAndReplaceSubEditor(commit, null);
+    }
+
+    private void closeSelectAndReplaceSubEditor(boolean commit, Runnable onComplete) {
+        if (!inSelectAndReplaceEditor) {
+            if (onComplete != null) onComplete.run();
+            return;
+        }
+        if (studioIoBusy) {
+            if (onComplete != null) {
+                handler.postDelayed(() -> {
+                    if (isAdded()) closeSelectAndReplaceSubEditor(commit, onComplete);
+                }, 80L);
+            }
+            return;
+        }
         stopStudioPreview();
-        try {
-            boolean hasReplacementAudio = commit
-                    && engine.rawFile != null
-                    && RecordingEngine.payloadBytesOf(engine.rawFile) > 0;
-            engine.exitSelectAndReplaceSubSession(hasReplacementAudio, undoJournal);
-            inSelectAndReplaceEditor = false;
-            if (hasReplacementAudio) {
-                dspBakedToRaw = false;
-                dspSubRangeBaked = false;
-                lastEditWasSubRangeBake = false;
+        final EditEngine.UndoJournal journal = undoJournal;
+        studioIoBusy = true;
+        if (!executeStudioIo(() -> {
+            boolean hasReplacementAudio = false;
+            Exception err = null;
+            try {
+                hasReplacementAudio = commit
+                        && engine.rawFile != null
+                        && RecordingEngine.payloadBytesOf(engine.rawFile) > 0;
+                engine.exitSelectAndReplaceSubSession(hasReplacementAudio, journal);
+            } catch (Exception e) {
+                err = e;
             }
-            replaceModeArmed = false;
-            if (waveform != null) waveform.setSelectionLocked(false);
-            userScrolledWhilePaused = false;
-            if (waveform != null) {
-                waveform.exitSubEditorMode(hasReplacementAudio);
-                long total = Math.max(1L, engine.totalFrames());
-                waveform.syncFramesPerBar(total);
-                waveform.setPlayheadFraction(engine.cursorFrames() / (float) total);
-                refreshZoomValue();
-            }
-            if (timerText != null) {
-                timerText.setText(formatTimer(engine.cursorMs()));
-            }
-            paint();
-            activity().syncFabWithEngine();
-            OptionsSheet.showTopPopup(requireContext(),
-                    hasReplacementAudio
-                            ? "Selection replaced" : "Replace discarded");
-        } catch (Exception e) {
-            inSelectAndReplaceEditor = false;
-            paint();
+            final boolean finalHasAudio = hasReplacementAudio;
+            final Exception finalErr = err;
+            handler.post(() -> {
+                studioIoBusy = false;
+                if (!isAdded()) return;
+                inSelectAndReplaceEditor = false;
+                if (finalErr != null) {
+                    replaceModeArmed = false;
+                    if (waveform != null) {
+                        waveform.setSelectionLocked(false);
+                        waveform.exitSubEditorMode(false);
+                    }
+                    paint();
+                    if (getActivity() instanceof MainActivity) {
+                        ((MainActivity) getActivity()).syncFabWithEngine();
+                    }
+                    android.app.Activity act = getActivity();
+                    if (act != null && !act.isFinishing()) {
+                        OptionsSheet.setAnchorView(getView());
+                        String detail = finalErr.getMessage();
+                        String msg = (detail != null && !detail.trim().isEmpty())
+                                ? act.getString(R.string.err_replace_splice_detail, detail.trim())
+                                : act.getString(R.string.err_replace_splice);
+                        OptionsSheet.showErrorPopup(act,
+                                act.getString(R.string.err_replace_failed_title), msg);
+                    }
+                    return;
+                }
+                if (finalHasAudio) {
+                    dspBakedToRaw = false;
+                    dspSubRangeBaked = false;
+                    lastEditWasSubRangeBake = false;
+                }
+                replaceModeArmed = false;
+                if (waveform != null) waveform.setSelectionLocked(false);
+                userScrolledWhilePaused = false;
+                if (waveform != null) {
+                    waveform.exitSubEditorMode(finalHasAudio);
+                    long total = Math.max(1L, engine.totalFrames());
+                    waveform.syncFramesPerBar(total);
+                    waveform.setPlayheadFraction(engine.cursorFrames() / (float) total);
+                    refreshZoomValue();
+                }
+                if (timerText != null) {
+                    timerText.setText(formatTimer(engine.cursorMs()));
+                }
+                paint();
+                activity().syncFabWithEngine();
+                OptionsSheet.showTopPopup(requireContext(),
+                        getString(finalHasAudio
+                                ? R.string.studio_selection_replaced
+                                : R.string.studio_replace_discarded));
+                if (onComplete != null) onComplete.run();
+            });
+        })) {
+            studioIoBusy = false;
         }
     }
 
     private void startOrResumeCapture() {
-        if (!isAdded() || saving) return;
+        if (!isAdded() || isStudioRawBusy()) {
+            rollbackSelectAndReplaceOnCaptureFailure();
+            return;
+        }
         stopStudioPreview();
         RawFloatPlayer.releaseWarmSpeaker();
         // Block capture if a phone/VoIP call is active so the mic never records
         // silent 0.0f samples during a call!
         if (RecordingService.isCallActive(requireContext())) {
-            Toast.makeText(requireContext(), R.string.msg_call_active,
-                    Toast.LENGTH_SHORT).show();
+            rollbackSelectAndReplaceOnCaptureFailure();
+            showRestrictionModal(PermissionsHelper.buildActiveCallRestrictionConfig(
+                    requireContext(), () -> activePermissionSheet = null));
             return;
         }
         if (fxPanelOpen) {
             setFxPanelVisible(false);
         }
-        boolean wasPaused = (engine.state == RecordingEngine.State.PAUSED);
-        boolean isEditOrRecovery = (editSourceId != -1 || engine.dataBytes > 0);
-        try {
-            if (engine.hasSession() && engine.dataBytes > 0 && waveform != null) {
-                long totalFrames = engine.totalFrames();
-                long curFrames = engine.cursorFrames();
-                waveform.syncFramesPerBar(totalFrames);
-                if (replaceModeArmed && curFrames < totalFrames - 480) {
-                    // In-place Replace from playhead: snapshot for Undo, keep
-                    // the entire take forward of curFrames intact (do NOT
-                    // call waveform.truncateToPlayhead()), and smoothly morph
-                    // the waveform bars as new audio is recorded!
-                    replacePassStartFrame = curFrames;
-                    replaceTargetEndFrame = totalFrames;
-                    waveform.setReplacingInPlace(true);
-                    FormatConverter.WavInfo repInfo =
-                            FormatConverter.readFloatWav(engine.rawFile);
-                    long repFrameBytes = Math.max(1, repInfo.channels) * 4L;
-                    long repTouchStart = Math.max(0L, curFrames - Dsp.CROSSFADE_FRAMES);
-                    long repByteOff = repInfo.dataStart + repTouchStart * repFrameBytes;
-                    long repByteLen = Math.max(0L,
-                            (totalFrames - repTouchStart) * repFrameBytes);
-                    if (activeUndoJournal().recordRangeSnapshot(
-                            engine.rawFile, repByteOff, repByteLen)) {
-                        waveform.recordUndoPeaks();
-                    }
-                    dspBakedToRaw = false;
-                    dspSubRangeBaked = false;
-                    lastEditWasSubRangeBake = false;
-                } else {
-                    if (replaceModeArmed) {
-                        // Already at end of take: deactivate Replace and append
-                        replaceModeArmed = false;
-                        waveform.setSelectionLocked(false);
-                    }
-                    // Appending new dry audio invalidates the "whole take is
-                    // baked" flag and any pending sub-range rollback.
-                    dspBakedToRaw = false;
-                    dspSubRangeBaked = false;
-                    lastEditWasSubRangeBake = false;
-                    replacePassStartFrame = -1L;
-                    replaceTargetEndFrame = -1L;
-                    if (waveform != null) waveform.setReplacingInPlace(false);
-                }
-            } else {
-                replacePassStartFrame = -1L;
-                replaceTargetEndFrame = -1L;
-                if (waveform != null) {
-                    waveform.setReplacingInPlace(false);
-                    waveform.syncFramesPerBar(0L);
-                }
-            }
-            if (wasPaused) {
-                engine.resumeCapture(requireContext(), preset.audioSource);
-            } else if (engine.state != RecordingEngine.State.RECORDING) {
-                engine.startCapture(requireContext(), preset.audioSource);
-            } else {
-                return;
-            }
-            engine.abortStreaming();
-            if (engine.fellBackToMono) {
-                Toast.makeText(requireContext(), R.string.mono_fallback_toast,
-                        Toast.LENGTH_LONG).show();
-            }
-            if (engine.state == RecordingEngine.State.RECORDING) {
-                if (!wasPaused && !isEditOrRecovery && !fxPanelOpen) {
-                    teleprompterArmForTake();
-                } else if (!fxPanelOpen) {
-                    setTelePaused(false);
-                }
-            }
-            RecordingService.start(requireContext(), preset.id);
-        } catch (Exception e) {
-            Toast.makeText(requireContext(), R.string.msg_speaker_engaged,
-                    Toast.LENGTH_SHORT).show();
+        if (engine.state == RecordingEngine.State.RECORDING) {
+            rollbackSelectAndReplaceOnCaptureFailure();
             return;
         }
-        lastPushedCursorFrame = engine.cursorFrames();
-        handler.removeCallbacks(tick);
-        handler.post(tick);
-        scheduleWaveFrame();
-        paint();
-        syncStudioFabIcon();
+        final boolean wasPaused = (engine.state == RecordingEngine.State.PAUSED);
+        final boolean isEditOrRecovery = (editSourceId != -1 || engine.dataBytes > 0);
+        final Context appCtx = requireContext().getApplicationContext();
+        final int audioSource = preset.audioSource;
+        final String presetId = preset.id;
+
+        boolean doInPlaceReplace = false;
+        long totalFramesForReplace = 0L;
+        long curFramesForReplace = 0L;
+        if (engine.hasSession() && engine.dataBytes > 0 && waveform != null) {
+            long totalFrames = engine.totalFrames();
+            long curFrames = engine.cursorFrames();
+            waveform.syncFramesPerBar(totalFrames);
+            if (replaceModeArmed && curFrames < totalFrames - 480) {
+                // In-place Replace from playhead: snapshot for Undo, keep
+                // the entire take forward of curFrames intact (do NOT
+                // call waveform.truncateToPlayhead()), and smoothly morph
+                // the waveform bars as new audio is recorded!
+                doInPlaceReplace = true;
+                totalFramesForReplace = totalFrames;
+                curFramesForReplace = curFrames;
+                replacePassStartFrame = curFrames;
+                replaceTargetEndFrame = totalFrames;
+                waveform.setReplacingInPlace(true);
+                dspBakedToRaw = false;
+                dspSubRangeBaked = false;
+                lastEditWasSubRangeBake = false;
+            } else {
+                if (replaceModeArmed) {
+                    // Already at end of take: deactivate Replace and append
+                    replaceModeArmed = false;
+                    waveform.setSelectionLocked(false);
+                }
+                // Appending new dry audio invalidates the "whole take is
+                // baked" flag and any pending sub-range rollback.
+                dspBakedToRaw = false;
+                dspSubRangeBaked = false;
+                lastEditWasSubRangeBake = false;
+                replacePassStartFrame = -1L;
+                replaceTargetEndFrame = -1L;
+                waveform.setReplacingInPlace(false);
+            }
+        } else {
+            replacePassStartFrame = -1L;
+            replaceTargetEndFrame = -1L;
+            if (waveform != null) {
+                waveform.setReplacingInPlace(false);
+                waveform.syncFramesPerBar(0L);
+            }
+        }
+
+        if (getActivity() instanceof MainActivity) {
+            ((MainActivity) getActivity()).onStudioAudioStarted();
+        }
+
+        final boolean finalInPlaceReplace = doInPlaceReplace;
+        final long finalTotalFrames = totalFramesForReplace;
+        final long finalCurFrames = curFramesForReplace;
+        final File rawFile = engine.rawFile;
+        final EditEngine.UndoJournal journal = finalInPlaceReplace ? activeUndoJournal() : null;
+
+        studioIoBusy = true;
+        boolean submitted = executeStudioIo(() -> {
+            boolean undoPushed = false;
+            Exception captureErr = null;
+            try {
+                if (finalInPlaceReplace && rawFile != null) {
+                    FormatConverter.WavInfo repInfo =
+                            FormatConverter.readFloatWav(rawFile);
+                    long repFrameBytes = Math.max(1, repInfo.channels) * 4L;
+                    long repTouchStart = Math.max(0L, finalCurFrames - Dsp.CROSSFADE_FRAMES);
+                    long repByteOff = repInfo.dataStart + repTouchStart * repFrameBytes;
+                    long repByteLen = Math.max(0L,
+                            (finalTotalFrames - repTouchStart) * repFrameBytes);
+                    if (journal != null && journal.recordRangeSnapshot(
+                            rawFile, repByteOff, repByteLen)) {
+                        undoPushed = true;
+                    }
+                }
+                if (wasPaused) {
+                    engine.resumeCapture(appCtx, audioSource);
+                } else {
+                    engine.startCapture(appCtx, audioSource);
+                }
+                engine.abortStreaming();
+            } catch (Exception e) {
+                captureErr = e;
+            }
+            final boolean finalUndoPushed = undoPushed;
+            final Exception finalErr = captureErr;
+            handler.post(() -> {
+                studioIoBusy = false;
+                if (!isAdded()) {
+                    if (finalErr != null) {
+                        if (finalUndoPushed && journal != null) {
+                            executeStudioIo(() -> {
+                                try { journal.discardTopUndo(); } catch (Exception ignored) {}
+                            });
+                        }
+                        rollbackSelectAndReplaceOnCaptureFailure();
+                    }
+                    return;
+                }
+                if (finalErr != null) {
+                    if (finalUndoPushed && journal != null) {
+                        executeStudioIo(() -> {
+                            try { journal.discardTopUndo(); } catch (Exception ignored) {}
+                        });
+                    }
+                    if (waveform != null) waveform.setReplacingInPlace(false);
+                    rollbackSelectAndReplaceOnCaptureFailure();
+                    Context ctx = getContext();
+                    if (ctx != null) {
+                        if (finalErr instanceof SecurityException
+                                || !PermissionsHelper.hasMicPermission(ctx)) {
+                            showMicPermissionModal(
+                                    PermissionsHelper.isMicPermanentlyDenied(ctx),
+                                    this::startOrResumeCapture);
+                        } else if (finalErr instanceof java.io.IOException
+                                || (finalErr.getMessage() != null
+                                && finalErr.getMessage()
+                                        .toLowerCase(java.util.Locale.US)
+                                        .contains("space"))) {
+                            OptionsSheet.setAnchorView(getView());
+                            OptionsSheet.showErrorPopup(ctx,
+                                    getString(R.string.a11y_storage_error_title),
+                                    getString(R.string.a11y_storage_error_msg));
+                        } else {
+                            showRestrictionModal(
+                                    PermissionsHelper.buildMicInUseRestrictionConfig(
+                                            ctx, () -> activePermissionSheet = null));
+                        }
+                    }
+                    paint();
+                    syncStudioFabIcon();
+                    return;
+                }
+                pendingReplaceUndoJournal = null;
+                pendingReplaceUndoPushed = false;
+                pendingReplacePeaksPushed = false;
+                if (finalUndoPushed && waveform != null) {
+                    waveform.recordUndoPeaks();
+                }
+                if (engine.fellBackToMono) {
+                    Toast.makeText(requireContext(), R.string.mono_fallback_toast,
+                            Toast.LENGTH_LONG).show();
+                }
+                if (engine.state == RecordingEngine.State.RECORDING) {
+                    if (!wasPaused && !isEditOrRecovery && !fxPanelOpen) {
+                        teleprompterArmForTake();
+                    } else if (!fxPanelOpen) {
+                        setTelePaused(false);
+                    }
+                }
+                RecordingService.start(requireContext(), presetId);
+                lastPushedCursorFrame = engine.cursorFrames();
+                handler.removeCallbacks(tick);
+                handler.post(tick);
+                scheduleWaveFrame();
+                paint();
+                syncStudioFabIcon();
+            });
+        });
+        if (!submitted) {
+            studioIoBusy = false;
+            if (waveform != null) waveform.setReplacingInPlace(false);
+            rollbackSelectAndReplaceOnCaptureFailure();
+        }
     }
 
     private void pauseTake() {
-        pauseTake(false);
-    }
-
-    private void pauseTake(boolean fromInterruption) {
-        if (engine.state != RecordingEngine.State.RECORDING) return;
-        engine.pauseCapture();
-        long pausedAtFrame = engine.cursorFrames();
-        setTelePaused(true);
-        if (waveform != null) waveform.setReplacingInPlace(false);
-        if (replacingSelectionActive) {
-            replaceModeArmed = false;
-            if (waveform != null) waveform.setSelectionLocked(false);
-            finishSelectAndReplaceIfNeeded();
-        } else {
-            long total = Math.max(1L, engine.totalFrames());
-            long target = (pausedAtFrame >= 0 && pausedAtFrame <= total)
-                    ? pausedAtFrame : total;
-            userScrolledWhilePaused = (target < total - 480);
-            // If the user was in Replace mode and reached the end of the take,
-            // Replace auto-deactivates; if they paused mid-take before the end,
-            // keep Replace active so the user can disable it manually after pausing!
-            if (replaceModeArmed && target >= total - 480) {
-                replaceModeArmed = false;
-            }
-            if (waveform != null) {
-                waveform.setSelectionLocked(replaceModeArmed);
-            }
-            engine.seekCursorFrame(target);
-            if (waveform != null) {
-                // Do NOT call reloadSelectionPeaksFromWav here! The in-memory
-                // bars were already updated frame-accurately during capture;
-                // reloading from disk re-buckets the whole WAV and changes the
-                // shape of the previous waveform on Pause.
-                waveform.setPlayheadFraction(target / (float) total);
-            }
-            replacePassStartFrame = -1L;
-            replaceTargetEndFrame = -1L;
-            if (!replaceModeArmed) {
-                RawFloatPlayer.warmUpSpeaker(engine.channels);
-            }
-        }
-        if (fromInterruption) {
+        if (engine.state != RecordingEngine.State.RECORDING || studioIoBusy) return;
+        studioIoBusy = true;
+        if (!executeStudioIo(() -> {
             try {
-                Context c = getContext();
-                if (c != null) {
-                    boolean call = RecordingService.isCallActive(c);
-                    Toast.makeText(c,
-                            call ? R.string.msg_paused_call : R.string.msg_speaker_engaged,
-                            Toast.LENGTH_SHORT).show();
-                }
+                engine.pauseCapture();
             } catch (Exception ignored) {}
+            final long pausedAtFrame = engine.cursorFrames();
+            handler.post(() -> {
+                studioIoBusy = false;
+                if (!isAdded()) return;
+                setTelePaused(true);
+                if (waveform != null) waveform.setReplacingInPlace(false);
+                if (replacingSelectionActive) {
+                    replaceModeArmed = false;
+                    if (waveform != null) waveform.setSelectionLocked(false);
+                    finishSelectAndReplaceIfNeeded(() -> {
+                        try {
+                            if (isAdded() && getView() != null) {
+                                paint();
+                                syncStudioFabIcon();
+                            }
+                        } catch (Exception ignored) {}
+                    });
+                    return;
+                }
+                long total = Math.max(1L, engine.totalFrames());
+                long target = (pausedAtFrame >= 0 && pausedAtFrame <= total)
+                        ? pausedAtFrame : total;
+                userScrolledWhilePaused = (target < total - 480);
+                // If the user was in Replace mode and reached the end of the take,
+                // Replace auto-deactivates; if they paused mid-take before the end,
+                // keep Replace active so the user can disable it manually after pausing!
+                if (replaceModeArmed && target >= total - 480) {
+                    replaceModeArmed = false;
+                }
+                if (waveform != null) {
+                    waveform.setSelectionLocked(replaceModeArmed);
+                }
+                engine.seekCursorFrame(target);
+                if (waveform != null) {
+                    // Do NOT call reloadSelectionPeaksFromWav here! The in-memory
+                    // bars were already updated frame-accurately during capture;
+                    // reloading from disk re-buckets the whole WAV and changes the
+                    // shape of the previous waveform on Pause.
+                    waveform.setPlayheadFraction(target / (float) total);
+                }
+                replacePassStartFrame = -1L;
+                replaceTargetEndFrame = -1L;
+                if (!replaceModeArmed) {
+                    RawFloatPlayer.warmUpSpeaker(engine.channels);
+                }
+                try {
+                    if (isAdded() && getView() != null) {
+                        paint();
+                        syncStudioFabIcon();
+                    }
+                } catch (Exception ignored) {}
+            });
+        })) {
+            studioIoBusy = false;
         }
-        try {
-            if (isAdded() && getView() != null) {
-                paint();
-                syncStudioFabIcon();
-            }
-        } catch (Exception ignored) {}
     }
 
     private EditEngine.UndoJournal activeUndoJournal() {
@@ -2540,16 +3791,23 @@ public class StudioFragment extends Fragment {
     // ---- stop: save (convert) or discard ----
 
     private void doSaveSequence() {
-        if (saving || !engine.hasSession()) return;
+        if (isStudioRawBusy() || !engine.hasSession()) return;
         if (inSelectAndReplaceEditor) {
-            closeSelectAndReplaceSubEditor(true);
+            closeSelectAndReplaceSubEditor(true, this::doSaveSequenceAfterSplice);
+            return;
         }
         // A Stop tap while a Select & Replace take is paused must splice the
         // saved tail back before dispatching, or the save ships a truncated take.
         if (replacingSelectionActive
                 && engine.state != RecordingEngine.State.RECORDING) {
-            finishSelectAndReplaceIfNeeded();
+            finishSelectAndReplaceIfNeeded(this::doSaveSequenceAfterSplice);
+            return;
         }
+        doSaveSequenceAfterSplice();
+    }
+
+    private void doSaveSequenceAfterSplice() {
+        if (!isAdded() || isStudioRawBusy() || !engine.hasSession()) return;
         // Ensure any enabled-but-unbaked FX chain is saved to SharedPreferences
         // and flagged on the engine so ConversionJobs.dispatchSave() bakes it on
         // the background worker thread (after the user answers any Edit
@@ -2577,14 +3835,15 @@ public class StudioFragment extends Fragment {
         String sessionTitle = engine.takeName != null ? engine.takeName : "";
         String target = editTitle != null && !editTitle.isEmpty()
                 ? editTitle : sessionTitle;
+        OptionsSheet.setAnchorView(getView());
         OptionsSheet.showTwoChoiceModal(requireContext(),
-                "Save edits?",
-                "Replace original take or save as a new copy?",
+                getString(R.string.save_edits_title),
+                getString(R.string.save_edits_msg),
                 OptionsSheet.Item.of(R.drawable.ic_check,
-                        "Replace",
+                        getString(R.string.edit_replace_short),
                         () -> runSaveDispatch(editId, target, true)),
                 OptionsSheet.Item.of(R.drawable.ic_upload,
-                        "New", () -> {
+                        getString(R.string.action_new), () -> {
                             // Save-as-new drops the lineage now; the save
                             // below is an ordinary one.
                             editSourceId = -1;
@@ -2620,6 +3879,9 @@ public class StudioFragment extends Fragment {
         }
         saving = true;
         engine.setSaving(true);
+        if (isAdded() && getView() != null) {
+            paint();
+        }
         final RecordPreset p = preset;
         final SaveFormat s = saveFormat;
         // A4-02: resolve the application context while still attached; the
@@ -2640,9 +3902,15 @@ public class StudioFragment extends Fragment {
             ConversionJobs.SaveResult r = null;
             String fail = null;
             try {
-                if (rollbackSubBake && saveRaw != null
-                        && rollbackJournal != null && rollbackJournal.canUndo()
-                        && rollbackJournal.undo(saveRaw)) {
+                if (rollbackSubBake) {
+                    boolean rolledBack = saveRaw != null
+                            && rollbackJournal != null
+                            && rollbackJournal.canUndo()
+                            && rollbackJournal.undo(saveRaw);
+                    if (!rolledBack) {
+                        engine.setFxBakeRequired(false);
+                        throw new java.io.IOException("Failed to restore pre-FX audio before save");
+                    }
                     engine.abortStreaming();
                     engine.dataBytes = RecordingEngine.payloadBytesOf(saveRaw);
                 }
@@ -2652,6 +3920,13 @@ public class StudioFragment extends Fragment {
                         replacing ? replaceTitle : null);
                 if (r != null && !r.adopted && r.job != null) {
                     ConversionService.startJob(appCtx, r.job.jobId);
+                }
+                if (r != null) {
+                    try {
+                        if (engine.rawFile == null || engine.rawFile.equals(saveRaw)) {
+                            engine.clearSession();
+                        }
+                    } catch (Exception ignored) {}
                 }
             } catch (Throwable e) {
                 fail = e.getMessage() != null ? e.getMessage() : e.toString();
@@ -2663,113 +3938,130 @@ public class StudioFragment extends Fragment {
                     saving = false;
                     engine.setSaving(false);
                     if (res == null) {
-                        try {
-                            if (saveRaw != null && saveRaw.exists()) {
-                                RecordingEngine.writePendingMarker(saveRaw,
-                                        takeTitle, saveChannels);
-                            }
-                        } catch (Exception ignored) {}
-                    } else {
-                        try {
-                            RecordingService.stopService(appCtx);
-                            if (engine.rawFile == null || engine.rawFile.equals(saveRaw)) {
-                                engine.clearSession();
-                            }
-                            if (!res.adopted && res.job != null) {
-                                ConversionService.startJob(appCtx, res.job.jobId);
-                            }
-                        } catch (Exception ignored) {}
-                    }
-                    if (res != null && res.adopted) {
-                        onSaveAdopted(res,
-                                replacing ? res.recordingId : -1,
-                                replacing ? replaceTitle : null);
+                        if (saveRaw != null) {
+                            executeStudioIo(() -> {
+                                try {
+                                    if (saveRaw.exists()) {
+                                        RecordingEngine.writePendingMarker(saveRaw,
+                                                takeTitle, saveChannels);
+                                    }
+                                } catch (Exception ignored) {}
+                            });
+                        }
                         MainActivity hostAct = hostActRef.get();
                         if (hostAct != null) {
                             hostAct.refreshLibraryIfShown();
                             hostAct.syncFabWithEngine();
                         }
-                        return;
-                    }
-                    MainActivity hostAct = hostActRef.get();
-                    if (hostAct != null) {
-                        hostAct.refreshLibraryIfShown();
-                        hostAct.syncFabWithEngine();
-                    }
-                    if (!isAdded()) return;
-                    activity().syncFabWithEngine();
-                    if (res == null) {
+                        if (failure != null) {
+                            final String failMsg = "save dispatch failed: " + failure;
+                            executeStudioIo(() -> {
+                                try {
+                                    CrashLog.breadcrumb(appCtx, failMsg);
+                                } catch (Exception ignored) {}
+                            });
+                        }
+                        if (!isAdded()) return;
                         paint();
+                        activity().syncFabWithEngine();
+                        OptionsSheet.setAnchorView(getView());
                         OptionsSheet.showResult(requireContext(), false,
                                 getString(R.string.convert_failed_title),
                                 getString(R.string.convert_failed_msg,
                                         takeTitle));
+                        return;
                     }
-                    if (failure != null && res == null) {
-                        CrashLog.breadcrumb(getContext(),
-                                "save dispatch failed: " + failure);
+                    try {
+                        RecordingService.stopService(appCtx);
+                    } catch (Exception ignored) {}
+                    final Runnable finishSaveUi = () -> {
+                        MainActivity act = isAdded() ? activity() : hostActRef.get();
+                        if (act != null && !act.isFinishing() && !act.isDestroyed()) {
+                            act.refreshLibraryIfShown();
+                            act.syncFabWithEngine();
+                            act.exitStudio();
+                            OptionsSheet.showTopPopup(act,
+                                    replacing ? act.getString(R.string.take_replaced)
+                                            : act.getString(R.string.take_saved));
+                            AdMobManager.get(act).onTakeSaved(act);
+                        }
+                    };
+                    if (res.adopted) {
+                        onSaveAdopted(res,
+                                saveRaw,
+                                replacing ? res.recordingId : -1,
+                                replacing ? replaceTitle : null,
+                                finishSaveUi);
+                    } else {
+                        finishSaveUi.run();
                     }
                 } catch (Exception ex) {
-                    try {
-                        CrashLog.breadcrumb(getContext(),
-                                "completion-block FAILED: " + ex);
-                    } catch (Exception ignored) {}
+                    final String exMsg = "completion-block FAILED: " + ex;
+                    executeStudioIo(() -> {
+                        try {
+                            CrashLog.breadcrumb(appCtx, exMsg);
+                        } catch (Exception ignored) {}
+                    });
                 }
             });
         }).start();
-        // Leave for the Library immediately: conversion runs entirely in the
-        // background and the synthetic converting card appears as soon as the
-        // job sidecar is written. The 2-word banner is shown on MainActivity,
-        // never as a bottom snackbar.
-        if (isAdded()) {
-            MainActivity act = activity();
-            act.exitStudio();
-            OptionsSheet.showTopPopup(act,
-                    replacing ? "Take replaced" : "Take saved");
-            AdMobManager.get(act).onTakeSaved(act);
-        }
     }
 
-    /** Incremental output adopted: the take is saved, synchronously. */
-    private void onSaveAdopted(ConversionJobs.SaveResult res, long editId,
-                               String editTitle) {
+    /** Incremental output adopted: persist repository entry off the main thread. */
+    private void onSaveAdopted(ConversionJobs.SaveResult res, File raw, long editId,
+                               String editTitle, Runnable onCompleteUi) {
         // The file is already converted: record it even if a rotation
         // detached the fragment mid-save. UI feedback below still needs an
         // attached fragment.
-        String target = null;
-        boolean replaceFailed = false;
-        if (editId == -1) {
-            String t = editTitle != null && !editTitle.isEmpty()
-                    ? editTitle : res.title;
-            TakesRepository.addRecordingWithId(res.recordingId, res.file,
-                    res.durationMs, t, res.label);
-        } else {
-            // Replace was chosen up front: apply it directly while preserving
-            // the original recording's immutable ID.
-            target = editTitle != null && !editTitle.isEmpty()
-                    ? editTitle : res.title;
-            try {
-                TakesRepository.replaceRecording(editId, res.file,
-                        res.durationMs, target, res.label);
-            } catch (Exception e) {
-                replaceFailed = true;
+        final String resolvedTitle = editTitle != null && !editTitle.isEmpty()
+                ? editTitle : res.title;
+        final Runnable ioTask = () -> {
+            boolean replaceFailed = false;
+            if (editId == -1) {
+                TakesRepository.addRecordingWithId(res.recordingId, res.file,
+                        res.durationMs, resolvedTitle, res.label);
+            } else {
+                // Replace was chosen up front: apply it directly while preserving
+                // the original recording's immutable ID.
+                try {
+                    TakesRepository.replaceRecording(editId, res.file,
+                            res.durationMs, resolvedTitle, res.label);
+                } catch (Exception e) {
+                    replaceFailed = true;
+                }
             }
+            if (!replaceFailed) {
+                if (raw != null) {
+                    RecordingEngine.deletePendingMarker(raw);
+                }
+                if (res.file != null && !res.file.equals(raw)) {
+                    RecordingEngine.deletePendingMarker(res.file);
+                }
+            }
+            final boolean finalReplaceFailed = replaceFailed;
+            completionHandler.post(() -> {
+                if (editId != -1 && isAdded()) {
+                    if (finalReplaceFailed) {
+                        OptionsSheet.setAnchorView(getView());
+                        OptionsSheet.showResult(requireContext(), false,
+                                getString(R.string.err_save_failed), null);
+                        return;
+                    }
+                    editSourceId = -1;
+                    try {
+                        EditLink.clear(requireContext());
+                    } catch (Exception ignored) {}
+                }
+                if (!finalReplaceFailed && onCompleteUi != null) {
+                    onCompleteUi.run();
+                }
+            });
+        };
+        if (!executeStudioIo(ioTask)) {
+            Thread fallback = new Thread(ioTask, "takeone-save-adopt");
+            fallback.setDaemon(true);
+            fallback.start();
         }
-        engine.clearSession();
-        if (!isAdded()) return;
-        if (editId == -1) {
-            // Save feedback already shown when Studio exited.
-            return;
-        }
-        if (replaceFailed) {
-            OptionsSheet.showResult(requireContext(), false,
-                    "Save failed", null);
-            return;
-        }
-        editSourceId = -1;
-        try {
-            EditLink.clear(requireContext());
-        } catch (Exception ignored) {}
     }
 
     private void doDiscardSequence() {
@@ -2777,39 +4069,45 @@ public class StudioFragment extends Fragment {
         saving = true;
         engine.setSaving(true);
         // Discarding abandons any in-flight Select & Replace: drop the flag
-        // and its orphan tail file so nothing leaks or resurrects later.
+        // and snapshot its orphan tail file so nothing leaks or resurrects later.
         replacingSelectionActive = false;
-        if (replaceSavedTailFile != null) {
-            // noinspection ResultOfMethodCallIgnored
-            replaceSavedTailFile.delete();
-            replaceSavedTailFile = null;
-        }
+        final File staleTail = replaceSavedTailFile;
+        replaceSavedTailFile = null;
         final Context appCtx = requireContext().getApplicationContext();
         final java.lang.ref.WeakReference<MainActivity> actRef =
                 new java.lang.ref.WeakReference<>(activity());
         final boolean wasEdit = (editSourceId != -1);
         editSourceId = -1;
         editSourceTitle = null;
+        final RecordingEngine eng = engine;
+        final RecordingEngine.DetachedSession detached = eng.detachSessionForDiscard();
+        EditLink.clear(appCtx);
+        saving = false;
+        eng.setSaving(false);
 
         // Leave Studio immediately; never wait for file cleanup or a popup.
         MainActivity act = actRef.get();
         if (act != null) {
             act.exitStudio();
             OptionsSheet.showTopPopup(act,
-                    wasEdit ? "Edit discarded" : "Take discarded");
+                    wasEdit ? act.getString(R.string.edit_discarded)
+                            : act.getString(R.string.msg_discarded));
         }
 
-        new Thread(() -> {
-            engine.abortAndDelete();
-            EditLink.clear(appCtx);
+        DISCARD_EXECUTOR.execute(() -> {
+            if (staleTail != null) {
+                // noinspection ResultOfMethodCallIgnored
+                staleTail.delete();
+            }
+            detached.deleteFiles(eng);
             completionHandler.post(() -> {
-                saving = false;
-                engine.setSaving(false);
-                RecordingService.stopService(appCtx);
+                if (!eng.hasSession()) {
+                    RecordingService.stopService(appCtx);
+                }
                 MainActivity live = actRef.get();
                 if (live != null) live.syncFabWithEngine();
             });
-        }).start();
+        });
     }
 
     /**
@@ -2821,25 +4119,206 @@ public class StudioFragment extends Fragment {
         saving = true;
         engine.setSaving(true);
         replacingSelectionActive = false;
-        if (replaceSavedTailFile != null) {
-            // noinspection ResultOfMethodCallIgnored
-            replaceSavedTailFile.delete();
-            replaceSavedTailFile = null;
-        }
+        final File staleTail = replaceSavedTailFile;
+        replaceSavedTailFile = null;
         final Context appCtx = requireContext().getApplicationContext();
-        new Thread(() -> {
-            engine.abortAndDelete();
-            editSourceId = -1;
-            editSourceTitle = null;
-            EditLink.clear(appCtx);
-            completionHandler.post(() -> {
-                saving = false;
-                engine.setSaving(false);
-                RecordingService.stopService(appCtx);
-                if (isAdded()) activity().exitStudio();
-            });
-        }).start();
+        editSourceId = -1;
+        editSourceTitle = null;
+        final RecordingEngine eng = engine;
+        final RecordingEngine.DetachedSession detached = eng.detachSessionForDiscard();
+        EditLink.clear(appCtx);
+        saving = false;
+        eng.setSaving(false);
         if (isAdded()) activity().exitStudio();
+        DISCARD_EXECUTOR.execute(() -> {
+            if (staleTail != null) {
+                // noinspection ResultOfMethodCallIgnored
+                staleTail.delete();
+            }
+            detached.deleteFiles(eng);
+            completionHandler.post(() -> {
+                if (!eng.hasSession()) {
+                    RecordingService.stopService(appCtx);
+                }
+            });
+        });
+    }
+
+    // ---- two-pane concurrency & edge-case callbacks (called by MainActivity) ----
+
+    public void onExternalTakesDeleted(java.util.Set<Long> deletedIds) {
+        if (editSourceId == -1L || deletedIds == null || !deletedIds.contains(editSourceId)) {
+            return;
+        }
+        stopStudioPreview();
+        discardRenderedFxPreview();
+        cancelActiveFxPreview();
+        replacingSelectionActive = false;
+        final File tailToDelete = replaceSavedTailFile;
+        replaceSavedTailFile = null;
+        inSelectAndReplaceEditor = false;
+        replaceModeArmed = false;
+        if (waveform != null) {
+            waveform.setSelectionLocked(false);
+            waveform.exitSubEditorMode(false);
+        }
+        final Context ctx = getContext() != null ? getContext().getApplicationContext() : null;
+        if (ctx != null) {
+            RecordingService.stopService(ctx);
+        }
+        editSourceId = -1L;
+        editSourceTitle = null;
+        pendingName = null;
+        initialSessionBytes = 0L;
+        final RecordingEngine eng = engine;
+        final RecordingEngine.DetachedSession detached =
+                eng != null ? eng.detachSessionForDiscard() : null;
+        if (ctx != null) {
+            EditLink.clear(ctx);
+            Toast.makeText(ctx, ctx.getString(R.string.studio_take_deleted_library), Toast.LENGTH_SHORT).show();
+        }
+        final java.lang.ref.WeakReference<MainActivity> actRef =
+                (getActivity() instanceof MainActivity)
+                        ? new java.lang.ref.WeakReference<>((MainActivity) getActivity())
+                        : null;
+        if (actRef != null && actRef.get() != null) {
+            actRef.get().exitStudio();
+        }
+        DISCARD_EXECUTOR.execute(() -> {
+            if (tailToDelete != null) {
+                // noinspection ResultOfMethodCallIgnored
+                tailToDelete.delete();
+            }
+            if (detached != null) {
+                try { detached.deleteFiles(eng); } catch (Exception ignored) {}
+            }
+            completionHandler.post(() -> {
+                MainActivity live = actRef != null ? actRef.get() : null;
+                if (live != null) live.syncFabWithEngine();
+            });
+        });
+    }
+
+    public void onExternalTakeRenamed(long takeId, String newTitle) {
+        if (editSourceId == -1L || editSourceId != takeId
+                || newTitle == null || newTitle.trim().isEmpty()) {
+            return;
+        }
+        String clean = newTitle.trim();
+        editSourceTitle = clean;
+        pendingName = clean;
+        if (engine != null && engine.hasSession()) {
+            engine.takeName = clean;
+            Context ctx = getContext() != null ? getContext().getApplicationContext() : null;
+            if (ctx != null && engine.rawFile != null) {
+                EditLink.save(ctx, editSourceId, clean, engine.rawFile.getAbsolutePath());
+            }
+        }
+        if (statusText != null) {
+            statusText.setText(clean);
+        }
+        if (takeNameView != null) {
+            takeNameView.setText(clean);
+        }
+        lastPaintedName = clean;
+        if (isAdded() && getView() != null) {
+            paint();
+        }
+    }
+
+    public boolean isRecordingOrPaused() {
+        return engine != null && engine.hasSession()
+                && (engine.state == RecordingEngine.State.RECORDING
+                        || engine.state == RecordingEngine.State.PAUSED);
+    }
+
+    public boolean hasUnsavedChangesForSwitch() {
+        if (engine == null || !engine.hasSession()) return false;
+        if (inSelectAndReplaceEditor) return true;
+        if (editSourceId == -1L) {
+            return engine.dataBytes > 0
+                    || engine.state == RecordingEngine.State.RECORDING
+                    || engine.state == RecordingEngine.State.PAUSED;
+        }
+        EditEngine.UndoJournal uj = activeUndoJournal();
+        return dspBakedToRaw
+                || engine.isInPlaceEdited()
+                || (initialSessionBytes > 0 && engine.dataBytes != initialSessionBytes)
+                || (uj != null && uj.canUndo());
+    }
+
+    public long getOpenEditSourceId() {
+        return editSourceId;
+    }
+
+    public void pausePreviewIfPlaying() {
+        if (studioPreviewPlayer == null && !fxPreviewPreparing) return;
+        stopStudioPreview();
+        cancelActiveFxPreview();
+        if (isAdded() && getView() != null) {
+            paintEditorStrip();
+            paintFxPanelControls();
+            syncStudioFabIcon();
+        }
+    }
+
+    public void discardAndCloseForExternalSwitch() {
+        stopStudioPreview();
+        discardRenderedFxPreview();
+        cancelActiveFxPreview();
+        replacingSelectionActive = false;
+        final File tailToDelete = replaceSavedTailFile;
+        replaceSavedTailFile = null;
+        inSelectAndReplaceEditor = false;
+        replaceModeArmed = false;
+        userScrolledWhilePaused = false;
+        dspBakedToRaw = false;
+        dspSubRangeBaked = false;
+        lastEditWasSubRangeBake = false;
+        if (fxPanelOpen) {
+            fxPanelOpen = false;
+            if (fxPanel != null) fxPanel.setVisibility(View.GONE);
+            if (telePanel != null) telePanel.setVisibility(View.VISIBLE);
+        }
+        if (waveform != null) {
+            waveform.setSelectionLocked(false);
+            waveform.clearSelection();
+            waveform.clearFxRegionPeaks();
+            waveform.clear();
+        }
+        final Context ctx = getContext() != null ? getContext().getApplicationContext() : null;
+        if (ctx != null) {
+            RecordingService.stopService(ctx);
+        }
+        editSourceId = -1L;
+        editSourceTitle = null;
+        pendingName = null;
+        initialSessionBytes = 0L;
+        final RecordingEngine eng = engine;
+        final RecordingEngine.DetachedSession detached =
+                eng != null ? eng.detachSessionForDiscard() : null;
+        if (ctx != null) {
+            EditLink.clear(ctx);
+        }
+        DISCARD_EXECUTOR.execute(() -> {
+            if (tailToDelete != null) {
+                // noinspection ResultOfMethodCallIgnored
+                tailToDelete.delete();
+            }
+            if (detached != null) {
+                try { detached.deleteFiles(eng); } catch (Exception ignored) {}
+            }
+            handler.post(() -> {
+                if (isAdded() && getView() != null) {
+                    paint();
+                    syncStudioFabIcon();
+                }
+            });
+        });
+        if (isAdded() && getView() != null) {
+            paint();
+            syncStudioFabIcon();
+        }
     }
 
     /** Notification save/cancel finished while the studio is open. */
@@ -2875,7 +4354,8 @@ public class StudioFragment extends Fragment {
         }
         final String resultTitle = doneTitle;
         try {
-            OptionsSheet.showResult(requireContext(), ok, resultTitle,
+            OptionsSheet.setAnchorView(getView());
+        OptionsSheet.showResult(requireContext(), ok, resultTitle,
                     msg != null ? msg : "",
                     () -> {
                         if (isAdded() && !engine.hasSession()) {
@@ -2900,7 +4380,7 @@ public class StudioFragment extends Fragment {
         public void run() {
             if (getView() == null || !isAdded()) return;
             try {
-                String captureError = engine.consumeCaptureError();
+                String captureError = engine.consumeCaptureError(requireContext());
                 if (captureError != null) {
                     Toast.makeText(requireContext(), captureError,
                             Toast.LENGTH_LONG).show();
@@ -2984,7 +4464,7 @@ public class StudioFragment extends Fragment {
             if (waveform == null || !engine.hasSession()) return;
             File raw = engine.rawFile;
             if (raw == null || !raw.exists()) return;
-            if (RecordingEngine.payloadBytesOf(raw) <= 0) return;
+            if (engine.dataBytes <= 0) return;
             if (waveform.historyCount() > 0) return;
             RecordingEngine.LivePeaksSnapshot snap = engine.snapshotLivePeaks();
             if (snap != null && snap.overviewCount > 0) {
@@ -3070,8 +4550,8 @@ public class StudioFragment extends Fragment {
         }
         if (engine.state == RecordingEngine.State.RECORDING) return;
         if (RecordingService.isCallActive(requireContext())) {
-            Toast.makeText(requireContext(), R.string.msg_speaker_engaged_play,
-                    Toast.LENGTH_SHORT).show();
+            showRestrictionModal(PermissionsHelper.buildActiveCallRestrictionConfig(
+                    requireContext(), () -> activePermissionSheet = null));
             return;
         }
         File raw = engine.rawFile;
@@ -3088,94 +4568,137 @@ public class StudioFragment extends Fragment {
             }
             return;
         }
-        try {
-            FormatConverter.WavInfo info = FormatConverter.readFloatWav(raw);
-            if (info.channels < 1 || info.channels > 2) return;
-            long totalFrames = info.dataBytes / 4 / info.channels;
-            if (totalFrames <= 0) return;
-            DspChain.Config activeCfg = previewConfigFor(withLiveFx,
-                    dspBakedToRaw, dspSubRangeBaked,
-                    waveform.hasSelection(), dspConfig);
-            livePreviewDsp = new DspChain(info.channels, activeCfg);
+        final int previewGen = ++studioPreviewGen;
+        final DspChain.Config activeCfg = previewConfigFor(withLiveFx,
+                dspBakedToRaw, dspSubRangeBaked,
+                waveform.hasSelection(), dspConfig);
+        executeStudioIo(() -> {
             final RawFloatPlayer[] slot = new RawFloatPlayer[1];
-            slot[0] = new RawFloatPlayer(raw, completed -> handler.post(() -> {
-                if (studioPreviewPlayer == slot[0]) {
-                    studioPreviewPlayer = null;
-                    previewPlaysLiveFx = false;
-                    livePreviewDsp = null;
-                    try {
-                        slot[0].stop();
-                    } catch (Exception ignored) {}
-                    if (engine.hasSession() && engine.state != RecordingEngine.State.RECORDING) {
-                        long totalF = Math.max(1L, engine.totalFrames());
-                        float endFrac = fxPanelOpen
-                                ? fxApplyTargetEnd
-                                : (waveform != null
-                                        ? waveform.selectionEndFraction() : 1f);
-                        boolean hasRange = fxPanelOpen
-                                ? fxApplyTargetHasSelection
-                                : (waveform != null && waveform.hasSelection());
-                        long endF = completed
-                                ? (hasRange
-                                        ? Math.round(endFrac * totalF)
-                                        : totalF)
-                                : slot[0].positionFrames();
-                        userScrolledWhilePaused = (endF < totalF - 480);
-                        engine.seekCursorFrame(endF);
-                        if (waveform != null) {
-                            waveform.setPlayheadFraction(endF / (float) totalF);
+            DspChain dsp = null;
+            long totalFrames = 0L;
+            try {
+                FormatConverter.WavInfo info = FormatConverter.readFloatWav(raw);
+                if (info.channels < 1 || info.channels > 2) return;
+                totalFrames = info.dataBytes / 4 / info.channels;
+                if (totalFrames <= 0) return;
+                dsp = new DspChain(info.channels, activeCfg);
+                slot[0] = new RawFloatPlayer(raw, completed -> handler.post(() -> {
+                    if (studioPreviewPlayer == slot[0]) {
+                        studioPreviewPlayer = null;
+                        previewPlaysLiveFx = false;
+                        livePreviewDsp = null;
+                        abandonPreviewAudioFocus();
+                        if (getContext() != null) {
+                            AdMobManager.get(getContext()).setAudioPlaybackActive(false);
                         }
-                        if (timerText != null) {
-                            timerText.setText(formatTimer(engine.cursorMs()));
+                        try {
+                            slot[0].stop();
+                        } catch (Exception ignored) {}
+                        if (engine.hasSession() && engine.state != RecordingEngine.State.RECORDING) {
+                            long totalF = Math.max(1L, engine.totalFrames());
+                            float endFrac = fxPanelOpen
+                                    ? fxApplyTargetEnd
+                                    : (waveform != null
+                                            ? waveform.selectionEndFraction() : 1f);
+                            boolean hasRange = fxPanelOpen
+                                    ? fxApplyTargetHasSelection
+                                    : (waveform != null && waveform.hasSelection());
+                            long endF = completed
+                                    ? (hasRange
+                                            ? Math.round(endFrac * totalF)
+                                            : totalF)
+                                    : slot[0].positionFrames();
+                            userScrolledWhilePaused = (endF < totalF - 480);
+                            engine.seekCursorFrame(endF);
+                            if (waveform != null) {
+                                waveform.setPlayheadFraction(endF / (float) totalF);
+                            }
+                            if (timerText != null) {
+                                timerText.setText(formatTimer(engine.cursorMs()));
+                            }
                         }
+                        paintEditorStrip();
+                        paintFxPanelControls();
                     }
-                    paintEditorStrip();
-                    paintFxPanelControls();
-                }
-            }));
-            RawFloatPlayer player = slot[0];
-            player.setDspChain(livePreviewDsp);
-            studioPreviewPlayer = player;
-            scheduleWaveFrame();
-            previewPlaysLiveFx = withLiveFx;
-            previewPlaysRenderedFx = false;
-            // In effects mode the audition follows the frozen apply target,
-            // not whatever happens to be selected right now.
-            boolean rangeSel = fxPanelOpen
-                    ? fxApplyTargetHasSelection
-                    : (waveform != null && waveform.hasSelection());
-            float rangeStart = fxPanelOpen
-                    ? fxApplyTargetStart
-                    : (waveform != null ? waveform.selectionStartFraction() : 0f);
-            float rangeEnd = fxPanelOpen
-                    ? fxApplyTargetEnd
-                    : (waveform != null ? waveform.selectionEndFraction() : 1f);
-            if (rangeSel) {
-                long start = Math.round(rangeStart * totalFrames);
-                long end = Math.round(rangeEnd * totalFrames);
-                start = auditionStartFrame(start, end,
-                        Math.max(0L, Math.min(totalFrames,
-                                engine.cursorFrames())));
-                if (end > start) {
-                    player.playRange(start, end);
-                } else {
-                    player.playFrom(0);
-                }
-            } else {
-                // Play from the current playhead position! If parked at the very
-                // end of the take (within 25ms), rewind to 0 so Preview plays the take.
-                long start = engine.cursorFrames();
-                if (start >= totalFrames - 1200) {
-                    start = 0;
-                    engine.seekCursorFrame(0);
-                    waveform.setPlayheadFraction(0f);
-                }
-                player.playFrom(start);
+                }));
+            } catch (Exception e) {
+                handler.post(() -> {
+                    if (previewGen == studioPreviewGen && isAdded()) {
+                        stopStudioPreview();
+                        paintEditorStrip();
+                    }
+                });
+                return;
             }
-        } catch (Exception e) {
-            stopStudioPreview();
-        }
-        paintEditorStrip();
+            final DspChain readyDsp = dsp;
+            final RawFloatPlayer player = slot[0];
+            final long readyTotalFrames = totalFrames;
+            handler.post(() -> {
+                if (!isAdded() || previewGen != studioPreviewGen
+                        || engine.state == RecordingEngine.State.RECORDING
+                        || waveform == null) {
+                    try { player.stop(); } catch (Exception ignored) {}
+                    return;
+                }
+                try {
+                    livePreviewDsp = readyDsp;
+                    player.setDspChain(livePreviewDsp);
+                    if (!requestPreviewAudioFocus()) {
+                        try { player.stop(); } catch (Exception ignored) {}
+                        stopStudioPreview();
+                        paintEditorStrip();
+                        paintFxPanelControls();
+                        return;
+                    }
+                    if (getActivity() instanceof MainActivity) {
+                        ((MainActivity) getActivity()).onStudioAudioStarted();
+                    }
+                    if (getContext() != null) {
+                        AdMobManager.get(getContext()).setAudioPlaybackActive(true);
+                    }
+                    studioPreviewPlayer = player;
+                    scheduleWaveFrame();
+                    previewPlaysLiveFx = withLiveFx;
+                    previewPlaysRenderedFx = false;
+                    // In effects mode the audition follows the frozen apply target,
+                    // not whatever happens to be selected right now.
+                    boolean rangeSel = fxPanelOpen
+                            ? fxApplyTargetHasSelection
+                            : waveform.hasSelection();
+                    float rangeStart = fxPanelOpen
+                            ? fxApplyTargetStart
+                            : waveform.selectionStartFraction();
+                    float rangeEnd = fxPanelOpen
+                            ? fxApplyTargetEnd
+                            : waveform.selectionEndFraction();
+                    if (rangeSel) {
+                        long start = Math.round(rangeStart * readyTotalFrames);
+                        long end = Math.round(rangeEnd * readyTotalFrames);
+                        start = auditionStartFrame(start, end,
+                                Math.max(0L, Math.min(readyTotalFrames,
+                                        engine.cursorFrames())));
+                        if (end > start) {
+                            player.playRange(start, end);
+                        } else {
+                            player.playFrom(0);
+                        }
+                    } else {
+                        // Play from the current playhead position! If parked at the very
+                        // end of the take (within 25ms), rewind to 0 so Preview plays the take.
+                        long start = engine.cursorFrames();
+                        if (start >= readyTotalFrames - 1200) {
+                            start = 0;
+                            engine.seekCursorFrame(0);
+                            waveform.setPlayheadFraction(0f);
+                        }
+                        player.playFrom(start);
+                    }
+                } catch (Exception e) {
+                    stopStudioPreview();
+                }
+                paintEditorStrip();
+            });
+        });
     }
 
     /**
@@ -3185,7 +4708,8 @@ public class StudioFragment extends Fragment {
      * plays. Stop still applies the rack to the real raw file.
      */
     private void startRenderedFxPreview(File raw, DspChain.Config activeCfg) {
-        if (fxPreviewPreparing || !isAdded() || waveform == null) return;
+        if (fxPreviewPreparing || isStudioRawBusy() || !isAdded()
+                || waveform == null || raw == null) return;
         final DspChain.Config cfg = activeCfg;
         final float startFrac = fxApplyTargetStart;
         final float endFrac = fxApplyTargetEnd;
@@ -3193,80 +4717,137 @@ public class StudioFragment extends Fragment {
         final int gen = ++fxPreviewRenderGen;
         final int baseBuckets = waveform.getBaseHistoryCount();
         final File cacheDir = requireContext().getCacheDir();
+        final String rawPath = raw.getAbsolutePath();
         fxPreviewPreparing = true;
+        studioIoBusy = true;
         paintEditorStrip();
         paintFxPanelControls();
-        new Thread(() -> {
+        boolean submitted = executeStudioIo(() -> {
             File temp = null;
+            final int ch;
+            final long total;
+            final long start;
+            final long end;
+            ConversionJobs.beginRawRead(rawPath);
             try {
                 FormatConverter.WavInfo info = FormatConverter.readFloatWav(raw);
-                int ch = Math.max(1, info.channels);
-                long total = info.dataBytes / 4 / ch;
+                ch = Math.max(1, info.channels);
+                total = info.dataBytes / 4 / ch;
                 if (total <= 0) throw new IllegalStateException("empty");
-                long start = hasRange ? Math.round(startFrac * total) : 0L;
-                long end = hasRange ? Math.round(endFrac * total) : total;
-                if (end <= start) end = total;
+                start = hasRange ? Math.round(startFrac * total) : 0L;
+                long rawEnd = hasRange ? Math.round(endFrac * total) : total;
+                end = rawEnd <= start ? total : rawEnd;
                 temp = File.createTempFile("takeone_fxpreview_", ".wav",
                         cacheDir);
                 EditEngine.copyFile(raw, temp);
-                DspChain chain = new DspChain(ch, cfg);
-                long regionEnd = end;
-                long newTotal = total;
-                for (AudioProcessor proc : chain.offlineProcessors()) {
-                    long next = EditEngine.applyLengthChangingEffectToRange(
-                            temp, start, regionEnd, proc, null);
-                    if (next < 0) throw new IllegalStateException("render failed");
-                    regionEnd = start + (next - (newTotal - regionEnd));
-                    newTotal = next;
-                }
-                if (chain.hasInPlaceProcessors()) {
-                    DspChain inPlace = new DspChain(ch, cfg);
-                    inPlace.clearOfflineProcessors();
-                    EditEngine.applyDspToRange(temp, start, regionEnd,
-                            inPlace, null);
-                }
-                final File rendered = temp;
-                final long renderedTotal = newTotal;
-                final long renderedEnd = regionEnd;
-                long rawTotal = Math.max(1L, engine.totalFrames());
-                long rFrames = Math.max(1L, regionEnd - start);
-                int regionBuckets = Math.max(1, Math.min(8192,
-                        Math.round((float) rFrames * baseBuckets / rawTotal)));
-                float[] peaks = null;
-                try {
-                    peaks = Dsp.loadPeaks(rendered,
-                            Math.max(regionBuckets * 2, baseBuckets));
-                } catch (Exception ignored) {
-                    peaks = null;
-                }
-                final float[] precomputedPeaks = peaks;
-                final int outBuckets = regionBuckets;
-                handler.post(() -> {
-                    if (gen != fxPreviewRenderGen || !isAdded() || !fxPanelOpen) {
-                        // noinspection ResultOfMethodCallIgnored
-                        rendered.delete();
-                        return;
-                    }
-                    fxPreviewPreparing = false;
-                    beginRenderedFxPreview(rendered, renderedTotal, start,
-                            renderedEnd, precomputedPeaks, outBuckets);
-                });
             } catch (Throwable t) {
                 if (temp != null) {
                     // noinspection ResultOfMethodCallIgnored
                     temp.delete();
                 }
                 handler.post(() -> {
+                    studioIoBusy = false;
                     if (gen != fxPreviewRenderGen) return;
                     fxPreviewPreparing = false;
                     if (isAdded() && fxHint != null) {
-                        fxHint.setText("Could not render FX preview");
+                        fxHint.setText(R.string.fx_preview_render_failed);
                     }
                     paintEditorStrip();
                     paintFxPanelControls();
                 });
+                return;
+            } finally {
+                ConversionJobs.endRawRead(rawPath);
             }
-        }, "takeone-fx-preview-render").start();
+            handler.post(() -> studioIoBusy = false);
+            final File workTemp = temp;
+            if (!executeFxPreview(() -> {
+                if (gen != fxPreviewRenderGen || !viewAlive.get()) {
+                    // noinspection ResultOfMethodCallIgnored
+                    workTemp.delete();
+                    return;
+                }
+                try {
+                    DspChain chain = new DspChain(ch, cfg);
+                    long regionEnd = end;
+                    long newTotal = total;
+                    for (AudioProcessor proc : chain.offlineProcessors()) {
+                        long next = EditEngine.applyLengthChangingEffectToRange(
+                                workTemp, start, regionEnd, proc, null);
+                        if (next < 0) throw new IllegalStateException("render failed");
+                        regionEnd = Math.max(start, Math.min(next, next - (newTotal - regionEnd)));
+                        newTotal = next;
+                    }
+                    if (chain.hasInPlaceProcessors()) {
+                        DspChain inPlace = new DspChain(ch, cfg);
+                        inPlace.clearOfflineProcessors();
+                        EditEngine.applyDspToRange(workTemp, start, regionEnd,
+                                inPlace, null);
+                    }
+                    final File rendered = workTemp;
+                    final long renderedTotal = newTotal;
+                    final long renderedEnd = regionEnd;
+                    long rawTotal = Math.max(1L, total);
+                    long rFrames = Math.max(1L, regionEnd - start);
+                    int regionBuckets = Math.max(1, Math.min(8192,
+                            Math.round((float) rFrames * baseBuckets / rawTotal)));
+                    float[] peaks = null;
+                    try {
+                        peaks = Dsp.loadPeaks(rendered,
+                                Math.max(regionBuckets * 2, baseBuckets));
+                    } catch (Exception ignored) {
+                        peaks = null;
+                    }
+                    if (gen != fxPreviewRenderGen || !viewAlive.get()) {
+                        // noinspection ResultOfMethodCallIgnored
+                        rendered.delete();
+                        return;
+                    }
+                    final float[] precomputedPeaks = peaks;
+                    final int outBuckets = regionBuckets;
+                    handler.post(() -> {
+                        if (gen != fxPreviewRenderGen || !isAdded() || !fxPanelOpen) {
+                            final File staleRendered = rendered;
+                            DISCARD_EXECUTOR.execute(() -> {
+                                // noinspection ResultOfMethodCallIgnored
+                                staleRendered.delete();
+                            });
+                            return;
+                        }
+                        fxPreviewPreparing = false;
+                        beginRenderedFxPreview(rendered, renderedTotal, start,
+                                renderedEnd, precomputedPeaks, outBuckets);
+                    });
+                } catch (Throwable t) {
+                    // noinspection ResultOfMethodCallIgnored
+                    workTemp.delete();
+                    handler.post(() -> {
+                        if (gen != fxPreviewRenderGen) return;
+                        fxPreviewPreparing = false;
+                        if (isAdded() && fxHint != null) {
+                            fxHint.setText(R.string.fx_preview_render_failed);
+                        }
+                        paintEditorStrip();
+                        paintFxPanelControls();
+                    });
+                }
+            })) {
+                // noinspection ResultOfMethodCallIgnored
+                workTemp.delete();
+                handler.post(() -> {
+                    if (gen != fxPreviewRenderGen) return;
+                    fxPreviewPreparing = false;
+                    paintEditorStrip();
+                    paintFxPanelControls();
+                });
+            }
+        });
+        if (!submitted) {
+            studioIoBusy = false;
+            fxPreviewPreparing = false;
+            paintEditorStrip();
+            paintFxPanelControls();
+        }
     }
 
     private void beginRenderedFxPreview(File rendered, long totalFrames,
@@ -3274,13 +4855,20 @@ public class StudioFragment extends Fragment {
                                         float[] precomputedPeaks,
                                         int regionBuckets) {
         if (!isAdded() || waveform == null || !fxPanelOpen) {
-            // noinspection ResultOfMethodCallIgnored
-            rendered.delete();
+            final File staleRendered = rendered;
+            executeStudioIo(() -> {
+                // noinspection ResultOfMethodCallIgnored
+                staleRendered.delete();
+            });
             return;
         }
         if (fxRenderedPreviewFile != null && fxRenderedPreviewFile != rendered) {
-            // noinspection ResultOfMethodCallIgnored
-            fxRenderedPreviewFile.delete();
+            final File stalePreview = fxRenderedPreviewFile;
+            fxRenderedPreviewFile = null;
+            executeStudioIo(() -> {
+                // noinspection ResultOfMethodCallIgnored
+                stalePreview.delete();
+            });
         }
         fxRenderedPreviewFile = rendered;
         fxRenderedPreviewTotalFrames = totalFrames;
@@ -3309,8 +4897,11 @@ public class StudioFragment extends Fragment {
             refreshZoomValue();
             playLoadedRenderedFxPreview();
         } catch (Exception e) {
-            // noinspection ResultOfMethodCallIgnored
-            rendered.delete();
+            final File staleRendered = rendered;
+            executeStudioIo(() -> {
+                // noinspection ResultOfMethodCallIgnored
+                staleRendered.delete();
+            });
             fxRenderedPreviewFile = null;
             fxRenderedPreviewTotalFrames = 0;
             if (fxRenderedPreviewWaveLoaded) {
@@ -3327,66 +4918,120 @@ public class StudioFragment extends Fragment {
      * without re-rendering or resetting the timeline.
      */
     private void playLoadedRenderedFxPreview() {
-        File rendered = fxRenderedPreviewFile;
-        long totalFrames = fxRenderedPreviewTotalFrames;
+        final File rendered = fxRenderedPreviewFile;
+        final long totalFrames = fxRenderedPreviewTotalFrames;
         if (!isAdded() || waveform == null || !fxPanelOpen
                 || rendered == null || !rendered.exists() || totalFrames <= 0) {
             return;
         }
-        try {
-            long start = auditionStartFrame(fxRenderedPreviewStartFrame,
-                    fxRenderedPreviewEndFrame, fxPreviewPlayheadFrame);
-            fxPreviewPlayheadFrame = start;
-            waveform.setPlayheadFraction(start / (float) totalFrames);
+        final long start = auditionStartFrame(fxRenderedPreviewStartFrame,
+                fxRenderedPreviewEndFrame, fxPreviewPlayheadFrame);
+        fxPreviewPlayheadFrame = start;
+        waveform.setPlayheadFraction(start / (float) totalFrames);
+        final int previewGen = ++studioPreviewGen;
+        executeStudioIo(() -> {
             final RawFloatPlayer[] slot = new RawFloatPlayer[1];
-            slot[0] = new RawFloatPlayer(rendered, completed -> handler.post(() -> {
-                if (studioPreviewPlayer != slot[0]) return;
-                studioPreviewPlayer = null;
-                previewPlaysLiveFx = false;
-                previewPlaysRenderedFx = false;
-                livePreviewDsp = null;
-                try {
-                    slot[0].stop();
-                } catch (Exception ignored) {}
-                if (fxRenderedPreviewFile == rendered && totalFrames > 0) {
-                    long endPos = completed
-                            ? fxRenderedPreviewEndFrame
-                            : Math.max(fxRenderedPreviewStartFrame,
-                                    Math.min(fxRenderedPreviewEndFrame,
-                                            slot[0].positionFrames()));
-                    fxPreviewPlayheadFrame = endPos;
-                    userScrolledWhilePaused = !completed;
-                    if (waveform != null) {
-                        waveform.setPlayheadFraction(
-                                endPos / (float) totalFrames);
+            try {
+                slot[0] = new RawFloatPlayer(rendered, completed -> handler.post(() -> {
+                    if (studioPreviewPlayer != slot[0]) return;
+                    studioPreviewPlayer = null;
+                    previewPlaysLiveFx = false;
+                    previewPlaysRenderedFx = false;
+                    livePreviewDsp = null;
+                    abandonPreviewAudioFocus();
+                    if (getContext() != null) {
+                        AdMobManager.get(getContext()).setAudioPlaybackActive(false);
                     }
-                    if (timerText != null) {
-                        long shown = completed ? totalFrames : endPos;
-                        timerText.setText(formatTimer(shown * 1000L
-                                / RecordingEngine.SAMPLE_RATE));
+                    try {
+                        slot[0].stop();
+                    } catch (Exception ignored) {}
+                    if (fxRenderedPreviewFile == rendered && totalFrames > 0) {
+                        long endPos = completed
+                                ? fxRenderedPreviewEndFrame
+                                : Math.max(fxRenderedPreviewStartFrame,
+                                        Math.min(fxRenderedPreviewEndFrame,
+                                                slot[0].positionFrames()));
+                        fxPreviewPlayheadFrame = endPos;
+                        userScrolledWhilePaused = !completed;
+                        if (waveform != null) {
+                            waveform.setPlayheadFraction(
+                                    endPos / (float) totalFrames);
+                        }
+                        if (timerText != null) {
+                            long shown = completed ? totalFrames : endPos;
+                            timerText.setText(formatTimer(shown * 1000L
+                                    / RecordingEngine.SAMPLE_RATE));
+                        }
                     }
-                }
-                paintEditorStrip();
-                paintFxPanelControls();
-                syncStudioFabIcon();
-            }));
-            RawFloatPlayer player = slot[0];
-            player.setDspChain(null);
-            studioPreviewPlayer = player;
-            previewPlaysLiveFx = true;
-            previewPlaysRenderedFx = true;
-            scheduleWaveFrame();
-            if (fxRenderedPreviewEndFrame > start) {
-                player.playRange(start, fxRenderedPreviewEndFrame);
-            } else {
-                player.playFrom(start);
+                    paintEditorStrip();
+                    paintFxPanelControls();
+                    syncStudioFabIcon();
+                }));
+            } catch (Exception ignored) {
+                handler.post(() -> {
+                    if (previewGen == studioPreviewGen && isAdded()) {
+                        studioPreviewPlayer = null;
+                        previewPlaysLiveFx = false;
+                        previewPlaysRenderedFx = false;
+                        abandonPreviewAudioFocus();
+                        if (getContext() != null) {
+                            AdMobManager.get(getContext()).setAudioPlaybackActive(false);
+                        }
+                        paintEditorStrip();
+                        paintFxPanelControls();
+                    }
+                });
+                return;
             }
-            paintEditorStrip();
-            paintFxPanelControls();
-        } catch (Exception ignored) {
-            paintEditorStrip();
-            paintFxPanelControls();
-        }
+            final RawFloatPlayer player = slot[0];
+            handler.post(() -> {
+                if (!isAdded() || previewGen != studioPreviewGen
+                        || !fxPanelOpen || waveform == null
+                        || engine.state == RecordingEngine.State.RECORDING
+                        || fxRenderedPreviewFile != rendered) {
+                    try { player.stop(); } catch (Exception ignored) {}
+                    return;
+                }
+                try {
+                    player.setDspChain(null);
+                    if (!requestPreviewAudioFocus()) {
+                        try { player.stop(); } catch (Exception ignored) {}
+                        stopStudioPreview();
+                        paintEditorStrip();
+                        paintFxPanelControls();
+                        return;
+                    }
+                    if (getActivity() instanceof MainActivity) {
+                        ((MainActivity) getActivity()).onStudioAudioStarted();
+                    }
+                    if (getContext() != null) {
+                        AdMobManager.get(getContext()).setAudioPlaybackActive(true);
+                    }
+                    studioPreviewPlayer = player;
+                    previewPlaysLiveFx = true;
+                    previewPlaysRenderedFx = true;
+                    scheduleWaveFrame();
+                    if (fxRenderedPreviewEndFrame > start) {
+                        player.playRange(start, fxRenderedPreviewEndFrame);
+                    } else {
+                        player.playFrom(start);
+                    }
+                    paintEditorStrip();
+                    paintFxPanelControls();
+                } catch (Exception ignored) {
+                    try { player.stop(); } catch (Exception ignored2) {}
+                    studioPreviewPlayer = null;
+                    previewPlaysLiveFx = false;
+                    previewPlaysRenderedFx = false;
+                    abandonPreviewAudioFocus();
+                    if (getContext() != null) {
+                        AdMobManager.get(getContext()).setAudioPlaybackActive(false);
+                    }
+                    paintEditorStrip();
+                    paintFxPanelControls();
+                }
+            });
+        });
     }
 
     private void cancelRenderedFxPreviewRender() {
@@ -3397,9 +5042,12 @@ public class StudioFragment extends Fragment {
     /** Drops a rendered preview and returns the waveform to the session raw. */
     private void discardRenderedFxPreview() {
         if (fxRenderedPreviewFile != null) {
-            // noinspection ResultOfMethodCallIgnored
-            fxRenderedPreviewFile.delete();
+            final File stalePreview = fxRenderedPreviewFile;
             fxRenderedPreviewFile = null;
+            executeStudioIo(() -> {
+                // noinspection ResultOfMethodCallIgnored
+                stalePreview.delete();
+            });
         }
         fxRenderedPreviewTotalFrames = 0;
         fxRenderedPreviewStartFrame = 0;
@@ -3427,12 +5075,17 @@ public class StudioFragment extends Fragment {
     }
 
     private void stopStudioPreview() {
+        studioPreviewGen++;
+        abandonPreviewAudioFocus();
         RawFloatPlayer player = studioPreviewPlayer;
         boolean wasRendered = previewPlaysRenderedFx;
         studioPreviewPlayer = null;
         previewPlaysLiveFx = false;
         previewPlaysRenderedFx = false;
         livePreviewDsp = null;
+        if (getContext() != null) {
+            AdMobManager.get(getContext()).setAudioPlaybackActive(false);
+        }
         if (fxPreviewPreparing) cancelRenderedFxPreviewRender();
         if (player != null) {
             long lastFrame = player.positionFrames();
@@ -3472,19 +5125,7 @@ public class StudioFragment extends Fragment {
         // background here! btnPreviewPlay is the "Replace" toggle button and
         // is styled exclusively by paintEditorStrip() based on replaceModeArmed.
         if (btnPreviewPlay != null && isAdded()) {
-            boolean proUnlocked = TrialAndBillingManager.get(requireContext())
-                    .hasProAccess();
-            boolean showActive = proUnlocked && replaceModeArmed
-                    && (isSessionEditable()
-                            || engine.state == RecordingEngine.State.RECORDING);
-            boolean replaceLive = proUnlocked && isSessionEditable() && !fxPanelOpen;
-            btnPreviewPlay.setText("Replace");
-            btnPreviewPlay.setBackgroundResource(showActive
-                    ? R.drawable.bg_chip_selected : R.drawable.bg_chip);
-            int col = showActive ? 0xFFFFFFFF
-                    : (replaceLive ? 0xFFF2F4F7 : 0xFF5D6672);
-            btnPreviewPlay.setTextColor(col);
-            setChipIconAndTint(btnPreviewPlay, R.drawable.ic_edit_replace, col);
+            paintEditorStrip();
         }
     }
 
@@ -3492,8 +5133,9 @@ public class StudioFragment extends Fragment {
         if (editorStrip == null || !isAdded()) return;
         // Keep the audio editing rack always visible in Studio; only enable its
         // buttons when the recording is in the PAUSED state with audio.
-        if (editorStrip.getVisibility() != View.VISIBLE) {
-            editorStrip.setVisibility(View.VISIBLE);
+        if (editorStrip.getVisibility() != View.VISIBLE
+                || (editorConsoleDock != null && editorConsoleDock.getVisibility() != View.VISIBLE)) {
+            setEditorStripVisible(View.VISIBLE, true);
             editorStrip.setAlpha(1f);
             editorStrip.setTranslationY(0f);
         }
@@ -3509,19 +5151,13 @@ public class StudioFragment extends Fragment {
         // Effects mode is a separate mode: the rack owns the selection and the
         // transport, so every other editing action is locked until it closes.
         //
-        // Button state rules:
-        // - When proUnlocked is true (paid Pro, including the Play-managed
-        //   free trial, or the lifetime unlock):
-        //   * Active buttons are visually enabled (alpha = 1f, 0xFFF2F4F7)
-        //     and clickable (setEnabled(true), setClickable(true)).
-        //   * Disabled buttons (e.g. before/during recording when !canEdit,
-        //     Undo/Redo with no history, or buttons locked by Replace/FX mode)
-        //     are visually disabled (alpha = 0.35f, 0xFF5D6672) and
-        //     NON-clickable (setEnabled(false), setClickable(false)).
-        // - When proUnlocked is false (free tier):
-        //   * All locked buttons are visually disabled (alpha = 0.35f,
-        //     0xFF5D6672) AND clickable (setEnabled(true), setClickable(true))
-        //     so pressing any of them immediately opens the paywall.
+        // Button state rules (TakeOne v1.3.0 is 100% free with all FX tools unlocked):
+        // - Active buttons are visually enabled (alpha = 1f, 0xFFF2F4F7)
+        //   and clickable (setEnabled(true), setClickable(true)).
+        // - Disabled buttons (e.g. before/during recording when !canEdit,
+        //   Undo/Redo with no history, or buttons locked by Replace/FX mode)
+        //   are visually disabled (alpha = 0.35f, 0xFF5D6672) and
+        //   NON-clickable (setEnabled(false), setClickable(false)).
         boolean fxMode = proUnlocked && canEdit && fxPanelOpen;
         boolean othersEnabled = proUnlocked && canEdit && !replaceModeArmed && !fxMode;
         boolean selectEnabled = proUnlocked && canEdit && !replaceModeArmed;
@@ -3533,59 +5169,54 @@ public class StudioFragment extends Fragment {
             boolean showReplaceActive = proUnlocked && replaceModeArmed
                     && (canEdit || engine.state == RecordingEngine.State.RECORDING);
             boolean tapAllowed = canEdit && (!proUnlocked || replaceEnabled);
-            btnPreviewPlay.setText("Replace");
-            btnPreviewPlay.setEnabled(tapAllowed);
-            btnPreviewPlay.setClickable(tapAllowed);
-            btnPreviewPlay.setAlpha(replaceEnabled ? 1f
-                    : (showReplaceActive ? 0.75f : 0.35f));
-            btnPreviewPlay.setBackgroundResource(showReplaceActive
-                    ? R.drawable.bg_chip_selected : R.drawable.bg_chip);
+            btnPreviewPlay.setText(R.string.edit_replace_short);
             int col = showReplaceActive ? 0xFFFFFFFF
-                    : (replaceEnabled ? 0xFFF2F4F7 : 0xFF5D6672);
-            btnPreviewPlay.setTextColor(col);
-            setChipIconAndTint(btnPreviewPlay, R.drawable.ic_edit_replace, col);
+                    : (replaceEnabled ? 0xFFF2F4F7 : 0xFF8A95A5);
+            btnPreviewPlay.setSelected(showReplaceActive);
+            applyEditorChipState(btnPreviewPlay, showReplaceActive, tapAllowed,
+                    replaceEnabled ? 1f : (showReplaceActive ? 0.75f : 0.55f),
+                    showReplaceActive ? R.drawable.bg_chip_selected : R.drawable.bg_chip,
+                    col, R.drawable.ic_edit_replace);
         }
 
         // 2) Select Button:
         if (btnSelectRange != null) {
             boolean tapAllowed = !proUnlocked || selectEnabled;
-            btnSelectRange.setText("Select");
-            btnSelectRange.setEnabled(tapAllowed);
-            btnSelectRange.setClickable(tapAllowed);
-            btnSelectRange.setAlpha(selectEnabled ? 1f : 0.35f);
-            btnSelectRange.setBackgroundResource(hasSel
-                    ? R.drawable.bg_chip_selected : R.drawable.bg_chip);
-            int col = !selectEnabled ? 0xFF5D6672
+            btnSelectRange.setText(R.string.edit_select);
+            int col = !selectEnabled ? 0xFF8A95A5
                     : (hasSel ? 0xFFFFFFFF : 0xFFF2F4F7);
-            btnSelectRange.setTextColor(col);
-            setChipIconAndTint(btnSelectRange, R.drawable.ic_edit_select, col);
+            btnSelectRange.setSelected(hasSel);
+            applyEditorChipState(btnSelectRange, hasSel, tapAllowed,
+                    selectEnabled ? 1f : 0.55f,
+                    hasSel ? R.drawable.bg_chip_selected : R.drawable.bg_chip,
+                    col, R.drawable.ic_edit_select);
         }
 
         // 3) Select & Replace Button:
         if (btnReplaceSeg != null) {
             boolean tapAllowed = !proUnlocked || othersEnabled;
-            btnReplaceSeg.setVisibility(inSelectAndReplaceEditor ? View.GONE : View.VISIBLE);
-            btnReplaceSeg.setText("Select & Replace");
-            btnReplaceSeg.setEnabled(tapAllowed);
-            btnReplaceSeg.setClickable(tapAllowed);
-            btnReplaceSeg.setAlpha(othersEnabled ? 1f : 0.35f);
-            btnReplaceSeg.setBackgroundResource(R.drawable.bg_chip);
-            int col = othersEnabled ? 0xFFF2F4F7 : 0xFF5D6672;
-            btnReplaceSeg.setTextColor(col);
-            setChipIconAndTint(btnReplaceSeg, R.drawable.ic_edit_select_replace, col);
+            int targetReplaceSegVis = inSelectAndReplaceEditor ? View.GONE : View.VISIBLE;
+            if (btnReplaceSeg.getVisibility() != targetReplaceSegVis) {
+                if (editorStrip instanceof ViewGroup && editorStrip.isLaidOut()) {
+                    beginPanelTransition((ViewGroup) editorStrip, 180L);
+                }
+                btnReplaceSeg.setVisibility(targetReplaceSegVis);
+            }
+            btnReplaceSeg.setText(R.string.edit_select_replace);
+            int col = othersEnabled ? 0xFFF2F4F7 : 0xFF8A95A5;
+            applyEditorChipState(btnReplaceSeg, false, tapAllowed,
+                    othersEnabled ? 1f : 0.55f, R.drawable.bg_chip,
+                    col, R.drawable.ic_edit_select_replace);
         }
 
         // 4) Trim Button:
         if (btnTrimCrop != null) {
             boolean tapAllowed = !proUnlocked || othersEnabled;
-            btnTrimCrop.setText("Trim");
-            btnTrimCrop.setEnabled(tapAllowed);
-            btnTrimCrop.setClickable(tapAllowed);
-            btnTrimCrop.setAlpha(othersEnabled ? 1f : 0.35f);
-            btnTrimCrop.setBackgroundResource(R.drawable.bg_chip);
-            int col = othersEnabled ? 0xFFF2F4F7 : 0xFF5D6672;
-            btnTrimCrop.setTextColor(col);
-            setChipIconAndTint(btnTrimCrop, R.drawable.ic_edit_trim, col);
+            btnTrimCrop.setText(R.string.edit_trim);
+            int col = othersEnabled ? 0xFFF2F4F7 : 0xFF8A95A5;
+            applyEditorChipState(btnTrimCrop, false, tapAllowed,
+                    othersEnabled ? 1f : 0.55f, R.drawable.bg_chip,
+                    col, R.drawable.ic_edit_trim);
         }
 
         // 5) FX Button:
@@ -3594,16 +5225,14 @@ public class StudioFragment extends Fragment {
             boolean tapAllowed = !proUnlocked || fxAvailable;
             boolean fxActive = fxAvailable && fxPanelOpen;
             boolean fxPending = proUnlocked && dspConfig != null && dspConfig.isActive();
-            btnDspFx.setText(fxPending ? dspConfig.badgeSummary() : "FX");
-            btnDspFx.setEnabled(tapAllowed);
-            btnDspFx.setClickable(tapAllowed);
-            btnDspFx.setAlpha(fxAvailable ? 1f : 0.35f);
-            btnDspFx.setBackgroundResource(fxActive
-                    ? R.drawable.bg_chip_selected : R.drawable.bg_chip);
-            int col = !fxAvailable ? 0xFF5D6672
+            btnDspFx.setText(fxPending ? dspConfig.badgeSummary() : getString(R.string.fx_title_short));
+            int col = !fxAvailable ? 0xFF8A95A5
                     : (fxActive ? 0xFFFFFFFF : 0xFFF2F4F7);
-            btnDspFx.setTextColor(col);
-            setChipIconAndTint(btnDspFx, R.drawable.ic_edit_fx, col);
+            btnDspFx.setSelected(fxActive);
+            applyEditorChipState(btnDspFx, fxActive, tapAllowed,
+                    fxAvailable ? 1f : 0.55f,
+                    fxActive ? R.drawable.bg_chip_selected : R.drawable.bg_chip,
+                    col, R.drawable.ic_edit_fx);
         }
 
         // 6) Undo & Redo Buttons:
@@ -3611,46 +5240,41 @@ public class StudioFragment extends Fragment {
         if (btnEditUndo != null) {
             boolean canUndo = othersEnabled && uj != null && uj.canUndo();
             boolean tapAllowed = !proUnlocked || canUndo;
-            btnEditUndo.setEnabled(tapAllowed);
-            btnEditUndo.setClickable(tapAllowed);
-            btnEditUndo.setAlpha(canUndo ? 1f : 0.35f);
-            int col = canUndo ? 0xFFF2F4F7 : 0xFF5D6672;
-            btnEditUndo.setTextColor(col);
-            setChipIconAndTint(btnEditUndo, R.drawable.ic_edit_undo, col);
+            int col = canUndo ? 0xFFF2F4F7 : 0xFF8A95A5;
+            applyEditorChipState(btnEditUndo, false, tapAllowed,
+                    canUndo ? 1f : 0.55f, R.drawable.bg_chip,
+                    col, R.drawable.ic_edit_undo);
         }
         if (btnEditRedo != null) {
             boolean canRedo = othersEnabled && uj != null && uj.canRedo();
             boolean tapAllowed = !proUnlocked || canRedo;
-            btnEditRedo.setEnabled(tapAllowed);
-            btnEditRedo.setClickable(tapAllowed);
-            btnEditRedo.setAlpha(canRedo ? 1f : 0.35f);
-            int col = canRedo ? 0xFFF2F4F7 : 0xFF5D6672;
-            btnEditRedo.setTextColor(col);
-            setChipIconAndTint(btnEditRedo, R.drawable.ic_edit_redo, col);
+            int col = canRedo ? 0xFFF2F4F7 : 0xFF8A95A5;
+            applyEditorChipState(btnEditRedo, false, tapAllowed,
+                    canRedo ? 1f : 0.55f, R.drawable.bg_chip,
+                    col, R.drawable.ic_edit_redo);
         }
 
         if (hintText != null && canEdit) {
             if (fxPanelOpen) {
-                hintText.setText("FX mode • Play auditions the effect-applied "
-                        + "audio • Apply commits it");
+                hintText.setText(R.string.hint_fx_mode);
             } else if (inSelectAndReplaceEditor) {
-                hintText.setText("Select & Replace Take • Tap Stop to splice into main take");
+                hintText.setText(R.string.hint_select_replace_mode);
             } else if (studioPreviewPlayer != null) {
-                hintText.setText("Playing preview • Tap Pause FAB or scroll to stop");
+                hintText.setText(R.string.hint_playing_preview);
             } else if (replaceModeArmed) {
-                hintText.setText("Replace armed at " + formatTimer(engine.cursorMs())
-                        + " • Tap Resume to overwrite");
+                hintText.setText(getString(R.string.hint_replace_armed,
+                        formatTimer(engine.cursorMs())));
             } else if (hasSel) {
                 long sMs = Math.round(waveform.selectionStartFraction() * durMs);
                 long eMs = Math.round(waveform.selectionEndFraction() * durMs);
-                hintText.setText(formatTimer(sMs) + " – " + formatTimer(eMs)
-                        + " • Tap Trim, FX, or Select & Replace");
+                hintText.setText(getString(R.string.hint_selection_range,
+                        formatTimer(sMs), formatTimer(eMs)));
             } else if (userScrolledWhilePaused
                     || engine.cursorFrames() < engine.totalFrames() - 1200) {
-                hintText.setText("Playhead " + formatTimer(engine.cursorMs())
-                        + " • Tap Resume to play or tap Replace");
+                hintText.setText(getString(R.string.hint_playhead_ready,
+                        formatTimer(engine.cursorMs())));
             } else {
-                hintText.setText("Scroll waveform to scrub or tap Select");
+                hintText.setText(R.string.hint_scroll_scrub);
             }
         }
         syncStudioFabIcon();
@@ -3669,6 +5293,63 @@ public class StudioFragment extends Fragment {
         if (btn == null) return;
         btn.setCompoundDrawablesRelativeWithIntrinsicBounds(iconRes, 0, 0, 0);
         TextViewCompat.setCompoundDrawableTintList(btn, ColorStateList.valueOf(color));
+    }
+
+    /** Smoothly transitions editorStrip chip background, text, tint, alpha, and active-state pop. */
+    private void applyEditorChipState(TextView chip, boolean active,
+                                      boolean tapAllowed, float targetAlpha,
+                                      int bgRes, int color, int iconRes) {
+        if (chip == null) return;
+        Context ctx = chip.getContext();
+        Object prevTag = chip.getTag(R.id.editorStrip);
+        boolean wasActive = Boolean.TRUE.equals(prevTag);
+        chip.setTag(R.id.editorStrip, active);
+        chip.setEnabled(tapAllowed);
+        chip.setClickable(tapAllowed);
+
+        boolean canAnimate = chip.isLaidOut() && PressAnim.areAnimatorsEnabled(ctx);
+        Object prevBgObj = chip.getTag(R.id.tag_chip_bg);
+        int prevBgRes = prevBgObj instanceof Integer ? (Integer) prevBgObj : 0;
+        chip.setTag(R.id.tag_chip_bg, bgRes);
+        if (prevBgRes != bgRes) {
+            if (canAnimate && prevBgRes != 0) {
+                PressAnim.crossfadeBackground(chip,
+                        ContextCompat.getDrawable(ctx, prevBgRes),
+                        ContextCompat.getDrawable(ctx, bgRes),
+                        180);
+            } else {
+                chip.setBackgroundResource(bgRes);
+            }
+        }
+
+        Object prevColObj = chip.getTag(R.id.tag_chip_color);
+        int prevColor = prevColObj instanceof Integer ? (Integer) prevColObj : color;
+        boolean hadPrevColor = prevColObj instanceof Integer;
+        chip.setTag(R.id.tag_chip_color, color);
+        chip.setCompoundDrawablesRelativeWithIntrinsicBounds(iconRes, 0, 0, 0);
+        if (canAnimate && hadPrevColor && prevColor != color) {
+            PressAnim.animateTextColor(chip, color, 180L);
+            PressAnim.animateDrawableTint(chip, prevColor, color, 180L);
+        } else {
+            chip.setTextColor(color);
+            TextViewCompat.setCompoundDrawableTintList(chip, ColorStateList.valueOf(color));
+        }
+
+        if (Math.abs(chip.getAlpha() - targetAlpha) > 0.01f) {
+            chip.animate().cancel();
+            if (canAnimate) {
+                chip.animate()
+                        .alpha(targetAlpha)
+                        .setDuration(180L)
+                        .setInterpolator(STUDIO_EASE_OUT)
+                        .start();
+            } else {
+                chip.setAlpha(targetAlpha);
+            }
+        }
+        if (active && !wasActive && canAnimate) {
+            PressAnim.nudge(chip, 1.04f);
+        }
     }
 
     private void syncStudioFabIcon() {
@@ -3712,6 +5393,7 @@ public class StudioFragment extends Fragment {
             android.widget.ProgressBar bar = root.findViewById(R.id.progressBar);
             if (bar != null) bar.setIndeterminate(indeterminate);
             dialog.setCancelable(false);
+            OptionsSheet.setAnchorView(getView());
             OptionsSheet.styleAsCentered(dialog);
             dialog.show();
             return dialog;
@@ -3730,60 +5412,63 @@ public class StudioFragment extends Fragment {
             waveform.toggleSelectionAtPlayhead();
             paintEditorStrip();
             Toast.makeText(requireContext(),
-                    "Drag the red [ ] handles on the waveform, then tap "
-                            + (isTrim ? "Trim" : "Cut") + " again",
+                    getString(R.string.hint_drag_handles_action,
+                            getString(isTrim ? R.string.edit_trim : R.string.edit_cut)),
                     Toast.LENGTH_SHORT).show();
             return;
         }
-        final FormatConverter.WavInfo info;
-        try {
-            info = FormatConverter.readFloatWav(raw);
-        } catch (Exception e) {
-            Toast.makeText(requireContext(), "Edit failed",
-                    Toast.LENGTH_SHORT).show();
-            return;
-        }
-        final long totalFrames = info.dataBytes / 4 / Math.max(1, info.channels);
-        final long start = Math.round(waveform.selectionStartFraction() * totalFrames);
-        final long end = Math.round(waveform.selectionEndFraction() * totalFrames);
+        final float selStartFrac = waveform.selectionStartFraction();
+        final float selEndFrac = waveform.selectionEndFraction();
         final EditEngine.UndoJournal uj = activeUndoJournal();
-        final boolean undoRecorded = uj == null || uj.wouldRecord(raw);
-
-        if (raw.length() <= ASYNC_EDIT_THRESHOLD_BYTES) {
-            try {
-                if (isTrim) {
-                    EditEngine.cropToSelection(raw, start, end, uj);
-                } else {
-                    EditEngine.deleteSelection(raw, start, end, uj);
-                }
-                finishEditOperationOnUi(raw, isTrim, start, undoRecorded);
-            } catch (IllegalArgumentException iae) {
-                Toast.makeText(requireContext(), iae.getMessage(),
-                        Toast.LENGTH_SHORT).show();
-            } catch (Exception e) {
-                Toast.makeText(requireContext(), "Edit failed",
-                        Toast.LENGTH_SHORT).show();
-            }
-            paint();
-            return;
-        }
 
         editOpRunning = true;
         final android.app.Dialog dlg = showStudioProgress(
-                isTrim ? "Trimming audio" : "Deleting selection",
-                "Processing audio…", true);
-        new Thread(() -> {
+                getString(isTrim ? R.string.studio_trimming_audio_title
+                        : R.string.studio_deleting_selection_title),
+                getString(R.string.studio_processing_audio), true);
+        boolean submitted = executeStudioIo(() -> {
             Exception err = null;
+            long start = 0L;
+            boolean undoRecorded = false;
+            long newPayloadBytes = -1L;
             try {
+                FormatConverter.WavInfo info = FormatConverter.readFloatWav(raw);
+                long totalFrames = info.dataBytes / 4 / Math.max(1, info.channels);
+                start = Math.round(selStartFrac * totalFrames);
+                long end = Math.round(selEndFrac * totalFrames);
+                if (!isTrim && end <= start) {
+                    throw new IllegalArgumentException("Selection too short");
+                }
+                int undoBefore = uj != null ? uj.undoDepth() : 0;
+                boolean couldRecordUndo = uj != null && uj.wouldRecord(raw);
+                long editedPayloadBytes;
                 if (isTrim) {
-                    EditEngine.cropToSelection(raw, start, end, uj);
+                    editedPayloadBytes = EditEngine.cropToSelection(raw, start, end, uj);
                 } else {
-                    EditEngine.deleteSelection(raw, start, end, uj);
+                    editedPayloadBytes = EditEngine.deleteSelection(raw, start, end, uj);
+                }
+                if (editedPayloadBytes <= 0L) {
+                    throw new java.io.IOException("Edit failed");
+                }
+                if (uj != null && couldRecordUndo) {
+                    int undoAfter = uj.undoDepth();
+                    undoRecorded = uj.canUndo()
+                            && (undoAfter > undoBefore
+                                    || (undoBefore >= EditEngine.MAX_UNDO_STEPS
+                                            && undoAfter == undoBefore));
+                }
+                try { engine.abortStreaming(); } catch (Exception ignored) {}
+                newPayloadBytes = RecordingEngine.payloadBytesOf(raw);
+                if (newPayloadBytes <= 0L) {
+                    throw new java.io.IOException("Edit failed");
                 }
             } catch (Exception e) {
                 err = e;
             }
             final Exception finalErr = err;
+            final long finalStart = start;
+            final boolean finalUndoRecorded = undoRecorded;
+            final long finalPayloadBytes = newPayloadBytes;
             handler.post(() -> {
                 editOpRunning = false;
                 if (dlg != null) {
@@ -3794,18 +5479,30 @@ public class StudioFragment extends Fragment {
                     Toast.makeText(requireContext(), finalErr.getMessage(),
                             Toast.LENGTH_SHORT).show();
                 } else if (finalErr != null) {
-                    Toast.makeText(requireContext(), "Edit failed",
+                    Toast.makeText(requireContext(), getString(R.string.err_edit_failed),
                             Toast.LENGTH_SHORT).show();
                 } else {
-                    finishEditOperationOnUi(raw, isTrim, start, undoRecorded);
+                    finishEditOperationOnUi(isTrim, finalStart,
+                            finalUndoRecorded, finalPayloadBytes);
                 }
                 paint();
             });
-        }, "takeone-edit-op").start();
+        });
+        if (!submitted) {
+            editOpRunning = false;
+            if (dlg != null) {
+                try { dlg.dismiss(); } catch (Exception ignored) {}
+            }
+        }
     }
 
-    private void finishEditOperationOnUi(File raw, boolean isTrim, long start,
-                                         boolean undoRecorded) {
+    private void finishEditOperationOnUi(boolean isTrim, long start,
+                                         boolean undoRecorded, long newPayloadBytes) {
+        if (newPayloadBytes <= 0L) {
+            Toast.makeText(requireContext(), getString(R.string.err_edit_failed),
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
         if (waveform != null) {
             if (undoRecorded) waveform.recordUndoPeaks();
             if (isTrim) {
@@ -3818,8 +5515,7 @@ public class StudioFragment extends Fragment {
         dspSubRangeBaked = false;
         lastEditWasSubRangeBake = false;
         userScrolledWhilePaused = false;
-        engine.abortStreaming();
-        engine.dataBytes = RecordingEngine.payloadBytesOf(raw);
+        engine.dataBytes = newPayloadBytes;
         long newTotal = engine.totalFrames();
         if (waveform != null) {
             waveform.syncFramesPerBar(newTotal);
@@ -3834,7 +5530,8 @@ public class StudioFragment extends Fragment {
             timerText.setText(formatTimer(engine.cursorMs()));
         }
         OptionsSheet.showTopPopup(requireContext(),
-                isTrim ? "Audio trimmed" : "Selection deleted");
+                getString(isTrim ? R.string.msg_audio_trimmed
+                        : R.string.msg_selection_deleted));
     }
 
     private void performStudioUndo() {
@@ -3843,23 +5540,22 @@ public class StudioFragment extends Fragment {
         final File raw = engine.rawFile;
         final EditEngine.UndoJournal uj = activeUndoJournal();
         if (raw == null || uj == null || !uj.canUndo()) return;
-        if (raw.length() <= ASYNC_EDIT_THRESHOLD_BYTES) {
-            try {
-                if (uj.undo(raw)) {
-                    finishUndoRedoOnUi(raw, true);
-                }
-            } catch (Exception ignored) {}
-            paint();
-            return;
-        }
         editOpRunning = true;
-        final android.app.Dialog dlg = showStudioProgress("Undoing", "Restoring audio…", true);
-        new Thread(() -> {
+        final android.app.Dialog dlg = showStudioProgress(
+                getString(R.string.studio_undoing_title),
+                getString(R.string.studio_restoring_audio), true);
+        boolean submitted = executeStudioIo(() -> {
             boolean ok = false;
+            long newPayloadBytes = -1L;
             try {
                 ok = uj.undo(raw);
+                if (ok) {
+                    try { engine.abortStreaming(); } catch (Exception ignored) {}
+                    newPayloadBytes = RecordingEngine.payloadBytesOf(raw);
+                }
             } catch (Exception ignored) {}
             final boolean restored = ok;
+            final long finalPayloadBytes = newPayloadBytes;
             handler.post(() -> {
                 editOpRunning = false;
                 if (dlg != null) {
@@ -3867,11 +5563,17 @@ public class StudioFragment extends Fragment {
                 }
                 if (!isAdded()) return;
                 if (restored) {
-                    finishUndoRedoOnUi(raw, true);
+                    finishUndoRedoOnUi(raw, true, finalPayloadBytes);
                 }
                 paint();
             });
-        }, "takeone-undo").start();
+        });
+        if (!submitted) {
+            editOpRunning = false;
+            if (dlg != null) {
+                try { dlg.dismiss(); } catch (Exception ignored) {}
+            }
+        }
     }
 
     private void performStudioRedo() {
@@ -3880,23 +5582,22 @@ public class StudioFragment extends Fragment {
         final File raw = engine.rawFile;
         final EditEngine.UndoJournal uj = activeUndoJournal();
         if (raw == null || uj == null || !uj.canRedo()) return;
-        if (raw.length() <= ASYNC_EDIT_THRESHOLD_BYTES) {
-            try {
-                if (uj.redo(raw)) {
-                    finishUndoRedoOnUi(raw, false);
-                }
-            } catch (Exception ignored) {}
-            paint();
-            return;
-        }
         editOpRunning = true;
-        final android.app.Dialog dlg = showStudioProgress("Redoing", "Restoring audio…", true);
-        new Thread(() -> {
+        final android.app.Dialog dlg = showStudioProgress(
+                getString(R.string.studio_redoing_title),
+                getString(R.string.studio_restoring_audio), true);
+        boolean submitted = executeStudioIo(() -> {
             boolean ok = false;
+            long newPayloadBytes = -1L;
             try {
                 ok = uj.redo(raw);
+                if (ok) {
+                    try { engine.abortStreaming(); } catch (Exception ignored) {}
+                    newPayloadBytes = RecordingEngine.payloadBytesOf(raw);
+                }
             } catch (Exception ignored) {}
             final boolean restored = ok;
+            final long finalPayloadBytes = newPayloadBytes;
             handler.post(() -> {
                 editOpRunning = false;
                 if (dlg != null) {
@@ -3904,20 +5605,25 @@ public class StudioFragment extends Fragment {
                 }
                 if (!isAdded()) return;
                 if (restored) {
-                    finishUndoRedoOnUi(raw, false);
+                    finishUndoRedoOnUi(raw, false, finalPayloadBytes);
                 }
                 paint();
             });
-        }, "takeone-redo").start();
+        });
+        if (!submitted) {
+            editOpRunning = false;
+            if (dlg != null) {
+                try { dlg.dismiss(); } catch (Exception ignored) {}
+            }
+        }
     }
 
-    private void finishUndoRedoOnUi(File raw, boolean isUndo) {
+    private void finishUndoRedoOnUi(File raw, boolean isUndo, long newPayloadBytes) {
         dspBakedToRaw = false;
         dspSubRangeBaked = false;
         lastEditWasSubRangeBake = false;
         userScrolledWhilePaused = false;
-        engine.abortStreaming();
-        engine.dataBytes = RecordingEngine.payloadBytesOf(raw);
+        engine.dataBytes = newPayloadBytes;
         long total = engine.totalFrames();
         engine.seekCursorFrame(total);
         if (waveform != null) {
@@ -3956,6 +5662,183 @@ public class StudioFragment extends Fragment {
         setFxPanelVisible(true);
     }
 
+    /** Smoothly shows or hides a top-bar badge with a 180ms fade + subtle scale. */
+    private void setBadgeVisibleAnimated(@Nullable View view, boolean show) {
+        if (view == null) return;
+        Object stateTag = view.getTag();
+        boolean alreadyShown = view.getVisibility() == View.VISIBLE
+                && !Boolean.FALSE.equals(stateTag);
+        boolean alreadyHidden = view.getVisibility() != View.VISIBLE
+                && !Boolean.TRUE.equals(stateTag);
+        if (show && alreadyShown) return;
+        if (!show && alreadyHidden) return;
+        view.setTag(show);
+        view.animate().cancel();
+        if (show) {
+            if (view.getVisibility() != View.VISIBLE) {
+                view.setAlpha(0f);
+                view.setScaleX(0.92f);
+                view.setScaleY(0.92f);
+                view.setVisibility(View.VISIBLE);
+            }
+            view.animate()
+                    .alpha(1f)
+                    .scaleX(1f)
+                    .scaleY(1f)
+                    .setDuration(180L)
+                    .setInterpolator(STUDIO_EASE_OUT)
+                    .start();
+        } else {
+            view.animate()
+                    .alpha(0f)
+                    .scaleX(0.92f)
+                    .scaleY(0.92f)
+                    .setDuration(180L)
+                    .setInterpolator(STUDIO_EASE_OUT)
+                    .withEndAction(() -> {
+                        if (Boolean.FALSE.equals(view.getTag())) {
+                            view.setVisibility(View.GONE);
+                            view.setAlpha(1f);
+                            view.setScaleX(1f);
+                            view.setScaleY(1f);
+                        }
+                    })
+                    .start();
+        }
+    }
+
+    /** Updates the Studio top-left sidebar toggle visibility in two-pane mode. */
+    public void syncSidebarToggle(boolean twoPane, boolean libraryCollapsed) {
+        setBadgeVisibleAnimated(sidebarExpandBtn, twoPane && libraryCollapsed);
+    }
+
+    private void beginPanelTransition(ViewGroup container, long durationMs) {
+        beginPanelTransition(container, durationMs, null);
+    }
+
+    private void beginPanelTransition(ViewGroup container, long durationMs,
+                                      @Nullable Runnable onEnd) {
+        if (container == null) return;
+        // When system animators are disabled (e.g. Accessibility "Remove animations"
+        // or UI tests with animator_duration_scale=0), skip TransitionManager so
+        // ChangeBounds/Fade never leave stale bounds or visibility frames behind.
+        if (!PressAnim.areAnimatorsEnabled(getContext())) {
+            if (onEnd != null) {
+                container.post(onEnd);
+            }
+            return;
+        }
+        try {
+            android.transition.TransitionSet ts = new android.transition.TransitionSet();
+            ts.setOrdering(android.transition.TransitionSet.ORDERING_TOGETHER);
+            android.transition.ChangeBounds cb = new android.transition.ChangeBounds();
+            cb.excludeTarget(R.id.timerText, true);
+            ts.addTransition(cb);
+            ts.addTransition(new android.transition.Fade());
+            ts.setDuration(durationMs);
+            ts.setInterpolator(STUDIO_EASE_OUT);
+            if (onEnd != null) {
+                ts.addListener(new android.transition.Transition.TransitionListener() {
+                    @Override public void onTransitionStart(android.transition.Transition t) {}
+                    @Override public void onTransitionEnd(android.transition.Transition t) {
+                        onEnd.run();
+                    }
+                    @Override public void onTransitionCancel(android.transition.Transition t) {
+                        onEnd.run();
+                    }
+                    @Override public void onTransitionPause(android.transition.Transition t) {}
+                    @Override public void onTransitionResume(android.transition.Transition t) {}
+                });
+            }
+            android.transition.TransitionManager.beginDelayedTransition(container, ts);
+        } catch (Exception ignored) {
+            if (onEnd != null) {
+                container.post(onEnd);
+            }
+        }
+    }
+
+    private int panelSwapToken = 0;
+
+    /**
+     * Smoothly swaps between Teleprompter and Effects Rack. When {@code rootV}
+     * already owns a {@link android.transition.TransitionManager} transition on
+     * compact screens, skips competing view animators; otherwise runs a
+     * token-guarded sequential 110ms fade-out -> 200ms fade-in swap.
+     */
+    private void crossfadePanelSwap(View outPanel, View inPanel,
+                                    boolean showIn, boolean glideUp,
+                                    boolean parentTransitionActive) {
+        final int token = ++panelSwapToken;
+        if (outPanel != null) outPanel.animate().withEndAction(null).cancel();
+        if (inPanel != null) inPanel.animate().withEndAction(null).cancel();
+
+        boolean immediate = parentTransitionActive
+                || !PressAnim.areAnimatorsEnabled(getContext())
+                || (outPanel != null && !outPanel.isLaidOut()
+                        && inPanel != null && !inPanel.isLaidOut());
+        if (immediate) {
+            if (outPanel != null) {
+                outPanel.setAlpha(1f);
+                outPanel.setTranslationY(0f);
+                outPanel.setVisibility(View.GONE);
+            }
+            if (inPanel != null) {
+                inPanel.setAlpha(1f);
+                inPanel.setTranslationY(0f);
+                inPanel.setVisibility(showIn ? View.VISIBLE : View.GONE);
+            }
+            return;
+        }
+
+        float density = isAdded()
+                ? getResources().getDisplayMetrics().density : 2f;
+        float offsetPx = (glideUp ? 12f : -12f) * density;
+        Runnable showIncoming = () -> {
+            if (token != panelSwapToken) return;
+            if (inPanel != null) {
+                if (showIn) {
+                    inPanel.setVisibility(View.VISIBLE);
+                    inPanel.setAlpha(0f);
+                    inPanel.setTranslationY(offsetPx);
+                    inPanel.animate()
+                            .alpha(1f)
+                            .translationY(0f)
+                            .setDuration(200L)
+                            .setInterpolator(STUDIO_EASE_OUT)
+                            .start();
+                } else {
+                    inPanel.setAlpha(1f);
+                    inPanel.setTranslationY(0f);
+                    inPanel.setVisibility(View.GONE);
+                }
+            }
+        };
+
+        if (outPanel != null && outPanel.getVisibility() == View.VISIBLE) {
+            outPanel.animate()
+                    .alpha(0f)
+                    .translationY(-offsetPx * 0.5f)
+                    .setDuration(110L)
+                    .setInterpolator(PressAnim.FAST_OUT_SLOW_IN)
+                    .withEndAction(() -> {
+                        if (token != panelSwapToken) return;
+                        outPanel.setVisibility(View.GONE);
+                        outPanel.setAlpha(1f);
+                        outPanel.setTranslationY(0f);
+                        showIncoming.run();
+                    })
+                    .start();
+        } else {
+            if (outPanel != null) {
+                outPanel.setAlpha(1f);
+                outPanel.setTranslationY(0f);
+                outPanel.setVisibility(View.GONE);
+            }
+            showIncoming.run();
+        }
+    }
+
     private void setFxPanelVisible(boolean open) {
         if (fxPanel == null || telePanel == null) return;
         if (open && (waveform == null || !waveform.hasSelection())) {
@@ -3987,12 +5870,129 @@ public class StudioFragment extends Fragment {
                 }
             }
             setTelePaused(true);
-            telePanel.setVisibility(View.GONE);
-            if (compactScreen) {
+            boolean parentTransitionActive = false;
+            if (studioSideInspector != null) {
+                desktopInspectorUserHidden = false;
+                updateDesktopInspectorVisibility(true);
+            } else if (compactFxHeight || tightStackedFxHeight) {
+                View rootV = getView();
+                if (rootV instanceof ViewGroup) {
+                    beginPanelTransition((ViewGroup) rootV, 420L);
+                    parentTransitionActive = true;
+                }
                 View strip = requireView().findViewById(R.id.recStrip);
-                if (strip != null) strip.setVisibility(View.GONE);
+                View topBar = rootV != null ? rootV.findViewById(R.id.studioTopBar) : null;
+                if (strip != null) strip.setVisibility(View.VISIBLE);
+                if (!compactFxLayoutApplied) {
+                    if (waveform != null && waveform.getLayoutParams() != null) {
+                        savedCompactWaveformHeight = waveform.getLayoutParams().height;
+                    }
+                    if (dbMeter != null && dbMeter.getLayoutParams() != null) {
+                        savedCompactDbMeterHeight = dbMeter.getLayoutParams().height;
+                    }
+                    if (zoomValue != null && zoomValue.getLayoutParams() != null) {
+                        savedCompactZoomWidth = zoomValue.getLayoutParams().width;
+                        savedCompactZoomCompact = zoomValue.isCompact();
+                    }
+                    if (timerText != null) {
+                        savedCompactTimerVisibility = timerText.getVisibility();
+                        savedCompactTimerTextSizePx = timerText.getTextSize();
+                    }
+                    if (fxHint != null) {
+                        savedCompactFxHintVisibility = fxHint.getVisibility();
+                    }
+                    if (strip != null) {
+                        savedCompactRecPadTop = strip.getPaddingTop();
+                        savedCompactRecPadBottom = strip.getPaddingBottom();
+                    }
+                    if (fxPanel != null) {
+                        savedCompactFxPadTop = fxPanel.getPaddingTop();
+                        savedCompactFxPadBottom = fxPanel.getPaddingBottom();
+                        if (fxPanel.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+                            savedCompactFxMarginTop = ((ViewGroup.MarginLayoutParams) fxPanel.getLayoutParams()).topMargin;
+                        }
+                    }
+                    if (topBar != null) {
+                        savedCompactTopBarPadTop = topBar.getPaddingTop();
+                        savedCompactTopBarPadBottom = topBar.getPaddingBottom();
+                    }
+                    if (fxListContainer != null) {
+                        savedCompactFxScrollPadTop = fxListContainer.getPaddingTop();
+                        savedCompactFxScrollPadBottom = fxListContainer.getPaddingBottom();
+                    }
+                    if (strip != null && strip.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+                        savedCompactRecMarginTop = ((ViewGroup.MarginLayoutParams) strip.getLayoutParams()).topMargin;
+                    }
+                    if (editorStrip != null && editorStrip.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+                        savedCompactEditorMarginTop = ((ViewGroup.MarginLayoutParams) editorStrip.getLayoutParams()).topMargin;
+                    }
+                    if (timerText != null && timerText.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+                        savedCompactTimerMarginTop = ((ViewGroup.MarginLayoutParams) timerText.getLayoutParams()).topMargin;
+                    }
+                    float d = getResources().getDisplayMetrics().density;
+                    if (fxHint != null) fxHint.setVisibility(View.GONE);
+                    if (zoomValue != null) {
+                        zoomValue.setVisibility(View.VISIBLE);
+                        zoomValue.setStacked(false);
+                        zoomValue.setCompact(true);
+                        ViewGroup.LayoutParams zlp = zoomValue.getLayoutParams();
+                        if (zlp != null) {
+                            zlp.width = Math.round(144 * d);
+                            zoomValue.setLayoutParams(zlp);
+                        }
+                    }
+                    if (timerText != null) {
+                        timerText.setVisibility(View.VISIBLE);
+                        timerText.setIncludeFontPadding(false);
+                        applyTimerFixedSizeSp(compactFxHeight ? 13.5f : 20f);
+                        if (timerText.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+                            ViewGroup.MarginLayoutParams tlp = (ViewGroup.MarginLayoutParams) timerText.getLayoutParams();
+                            tlp.topMargin = Math.round(2 * d);
+                            timerText.setLayoutParams(tlp);
+                        }
+                    }
+                    if (editorStrip != null && editorStrip.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+                        ViewGroup.MarginLayoutParams elp = (ViewGroup.MarginLayoutParams) editorStrip.getLayoutParams();
+                        elp.topMargin = Math.round((compactFxHeight ? 3 : 4) * d);
+                        editorStrip.setLayoutParams(elp);
+                    }
+                    setHeight(waveform, Math.round(48 * d));
+                    setHeight(dbMeter, Math.round((compactFxHeight ? 34 : 90) * d));
+                    if (strip != null) {
+                        int padV = Math.round((compactFxHeight ? 2 : 6) * d);
+                        strip.setPadding(strip.getPaddingLeft(), padV,
+                                strip.getPaddingRight(), padV);
+                        if (strip.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+                            ViewGroup.MarginLayoutParams slp = (ViewGroup.MarginLayoutParams) strip.getLayoutParams();
+                            slp.topMargin = Math.round((compactFxHeight ? 2 : 6) * d);
+                            strip.setLayoutParams(slp);
+                        }
+                    }
+                    if (fxPanel != null) {
+                        int fxPadV = Math.round((compactFxHeight ? 4 : 8) * d);
+                        fxPanel.setPadding(fxPanel.getPaddingLeft(), fxPadV,
+                                fxPanel.getPaddingRight(), fxPadV);
+                        if (!compactFxHeight && fxPanel.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+                            ViewGroup.MarginLayoutParams flp = (ViewGroup.MarginLayoutParams) fxPanel.getLayoutParams();
+                            flp.topMargin = Math.round(6 * d);
+                            fxPanel.setLayoutParams(flp);
+                        }
+                    }
+                    if (fxListContainer != null) {
+                        fxListContainer.setPadding(fxListContainer.getPaddingLeft(),
+                                Math.round((compactFxHeight ? 3 : 4) * d),
+                                fxListContainer.getPaddingRight(),
+                                Math.round((compactFxHeight ? 10 : 12) * d));
+                    }
+                    if (topBar != null && compactFxHeight) {
+                        int tbPadV = Math.round(2 * d);
+                        topBar.setPadding(topBar.getPaddingLeft(), tbPadV,
+                                topBar.getPaddingRight(), tbPadV);
+                    }
+                    compactFxLayoutApplied = true;
+                }
             }
-            fxPanel.setVisibility(View.VISIBLE);
+            crossfadePanelSwap(telePanel, fxPanel, true, true, parentTransitionActive);
             rebuildFxRackList();
             paintFxPanelControls();
             refreshFxPreviewPeaks();
@@ -4003,14 +6003,89 @@ public class StudioFragment extends Fragment {
             stopStudioPreview();
             discardRenderedFxPreview();
             cancelActiveFxPreview();
-            fxPanel.setVisibility(View.GONE);
-            if (compactScreen) {
-                View strip = requireView().findViewById(R.id.recStrip);
-                if (strip != null) strip.setVisibility(View.VISIBLE);
+            boolean parentTransitionActive = false;
+            if ((compactFxHeight || tightStackedFxHeight) && studioSideInspector == null && compactFxLayoutApplied) {
+                View rootV = getView();
+                if (rootV instanceof ViewGroup) {
+                    beginPanelTransition((ViewGroup) rootV, 420L);
+                    parentTransitionActive = true;
+                }
+                View strip = rootV != null ? rootV.findViewById(R.id.recStrip) : null;
+                View topBar = rootV != null ? rootV.findViewById(R.id.studioTopBar) : null;
+                if (savedCompactWaveformHeight != -1) {
+                    setHeight(waveform, savedCompactWaveformHeight);
+                }
+                if (savedCompactDbMeterHeight != -1) {
+                    setHeight(dbMeter, savedCompactDbMeterHeight);
+                }
+                if (zoomValue != null) {
+                    zoomValue.setStacked(true);
+                    zoomValue.setCompact(savedCompactZoomCompact);
+                    ViewGroup.LayoutParams zlp = zoomValue.getLayoutParams();
+                    if (zlp != null && savedCompactZoomWidth != -1) {
+                        zlp.width = savedCompactZoomWidth;
+                        zoomValue.setLayoutParams(zlp);
+                    }
+                }
+                if (timerText != null) {
+                    timerText.setVisibility(savedCompactTimerVisibility);
+                    timerText.setIncludeFontPadding(true);
+                    if (savedCompactTimerTextSizePx > 0f) {
+                        timerText.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX,
+                                savedCompactTimerTextSizePx);
+                    }
+                    restoreTimerAutoSize();
+                }
+                if (fxHint != null) {
+                    fxHint.setVisibility(savedCompactFxHintVisibility);
+                }
+                if (strip != null && savedCompactRecPadTop >= 0) {
+                    strip.setPadding(strip.getPaddingLeft(), savedCompactRecPadTop,
+                            strip.getPaddingRight(), savedCompactRecPadBottom);
+                }
+                if (fxPanel != null && savedCompactFxPadTop >= 0) {
+                    fxPanel.setPadding(fxPanel.getPaddingLeft(), savedCompactFxPadTop,
+                            fxPanel.getPaddingRight(), savedCompactFxPadBottom);
+                }
+                if (fxPanel != null && savedCompactFxMarginTop >= 0
+                        && fxPanel.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+                    ViewGroup.MarginLayoutParams flp = (ViewGroup.MarginLayoutParams) fxPanel.getLayoutParams();
+                    flp.topMargin = savedCompactFxMarginTop;
+                    fxPanel.setLayoutParams(flp);
+                }
+                if (fxListContainer != null && savedCompactFxScrollPadTop >= 0) {
+                    fxListContainer.setPadding(fxListContainer.getPaddingLeft(), savedCompactFxScrollPadTop,
+                            fxListContainer.getPaddingRight(), savedCompactFxScrollPadBottom);
+                }
+                if (strip != null && savedCompactRecMarginTop >= 0
+                        && strip.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+                    ViewGroup.MarginLayoutParams slp = (ViewGroup.MarginLayoutParams) strip.getLayoutParams();
+                    slp.topMargin = savedCompactRecMarginTop;
+                    strip.setLayoutParams(slp);
+                }
+                if (editorStrip != null && savedCompactEditorMarginTop >= 0
+                        && editorStrip.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+                    ViewGroup.MarginLayoutParams elp = (ViewGroup.MarginLayoutParams) editorStrip.getLayoutParams();
+                    elp.topMargin = savedCompactEditorMarginTop;
+                    editorStrip.setLayoutParams(elp);
+                }
+                if (timerText != null && savedCompactTimerMarginTop >= 0
+                        && timerText.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+                    ViewGroup.MarginLayoutParams tlp = (ViewGroup.MarginLayoutParams) timerText.getLayoutParams();
+                    tlp.topMargin = savedCompactTimerMarginTop;
+                    timerText.setLayoutParams(tlp);
+                }
+                if (topBar != null && savedCompactTopBarPadTop >= 0) {
+                    topBar.setPadding(topBar.getPaddingLeft(), savedCompactTopBarPadTop,
+                            topBar.getPaddingRight(), savedCompactTopBarPadBottom);
+                }
+                compactFxLayoutApplied = false;
             }
-            telePanel.setVisibility(teleWasVisibleBeforeFx
-                    ? View.VISIBLE : View.GONE);
+            crossfadePanelSwap(fxPanel, telePanel, teleWasVisibleBeforeFx, false, parentTransitionActive);
             setTeleActive(teleWasVisibleBeforeFx);
+            if (studioSideInspector != null) {
+                updateDesktopInspectorVisibility(true);
+            }
             if (waveform != null) waveform.clearFxRegion();
         }
         paintEditorStrip();
@@ -4036,8 +6111,12 @@ public class StudioFragment extends Fragment {
         final long end = Math.max(start,
                 Math.min(total, Math.round(fxApplyTargetEnd * total)));
         if (end <= start) return;
-        new Thread(() -> {
+        final String rawPath = raw.getAbsolutePath();
+        final int engineChannels = Math.max(1, engine.channels);
+        executeFxPreview(() -> {
+            if (!viewAlive.get() || gen != fxSelectionPeakScanGeneration) return;
             final float[] peak = {0f};
+            ConversionJobs.beginRawRead(rawPath);
             try {
                 long span = end - start;
                 if (span > 1_440_000L) {
@@ -4051,7 +6130,7 @@ public class StudioFragment extends Fragment {
                         java.nio.FloatBuffer fb = java.nio.ByteBuffer.wrap(rawBuf)
                                 .order(java.nio.ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
                         for (int i = 0; i < probes; i++) {
-                            if (gen != fxSelectionPeakScanGeneration) return;
+                            if (!viewAlive.get() || gen != fxSelectionPeakScanGeneration) return;
                             long pos = start + (long) i * span / probes;
                             int want = (int) Math.min(win, end - pos);
                             if (want <= 0) continue;
@@ -4066,9 +6145,9 @@ public class StudioFragment extends Fragment {
                     }
                 } else {
                     EditEngine.forEachFloatChunk(raw, start, end,
-                            MemoryBudget.chunkFrames(32768, Math.max(1, engine.channels)),
+                            MemoryBudget.chunkFrames(32768, engineChannels),
                             (chunk, frames, ch, frameOffset) -> {
-                                if (gen != fxSelectionPeakScanGeneration) {
+                                if (!viewAlive.get() || gen != fxSelectionPeakScanGeneration) {
                                     throw new InterruptedException("cancelled");
                                 }
                                 float p = HardwareApiManager.get()
@@ -4078,17 +6157,20 @@ public class StudioFragment extends Fragment {
                 }
             } catch (Exception ignored) {
                 return;
+            } finally {
+                ConversionJobs.endRawRead(rawPath);
             }
+            if (!viewAlive.get() || gen != fxSelectionPeakScanGeneration) return;
             final float db = peak[0] > 1e-7f
                     ? Dsp.linToDb(peak[0]) : -120f;
             handler.post(() -> {
-                if (!isAdded() || !fxPanelOpen
+                if (!viewAlive.get() || !isAdded() || !fxPanelOpen
                         || gen != fxSelectionPeakScanGeneration) {
                     return;
                 }
                 fxSelectionPeakDb = db;
             });
-        }, "fx-selection-peak").start();
+        });
     }
 
     /**
@@ -4161,7 +6243,7 @@ public class StudioFragment extends Fragment {
         }
         final File cacheDir = requireContext().getCacheDir();
         final boolean hasOffline = !chain.offlineProcessors().isEmpty();
-        fxPreviewExecutor.execute(() -> {
+        executeFxPreview(() -> {
             if (cancelToken.get()) return;
             File tempOut = null;
             if (hasOffline) {
@@ -4186,15 +6268,19 @@ public class StudioFragment extends Fragment {
                 if (!isAdded() || waveform == null || !fxPanelOpen
                         || gen != fxPreviewGeneration || cancelToken.get()) {
                     if (createdTemp != null) {
-                        // noinspection ResultOfMethodCallIgnored
-                        createdTemp.delete();
+                        executeStudioIo(() -> {
+                            // noinspection ResultOfMethodCallIgnored
+                            createdTemp.delete();
+                        });
                     }
                     return;
                 }
                 if (res == null || res.peaks == null) {
                     if (createdTemp != null) {
-                        // noinspection ResultOfMethodCallIgnored
-                        createdTemp.delete();
+                        executeStudioIo(() -> {
+                            // noinspection ResultOfMethodCallIgnored
+                            createdTemp.delete();
+                        });
                     }
                     discardRenderedFxPreview();
                     waveform.clearFxRegionPeaks();
@@ -4203,8 +6289,11 @@ public class StudioFragment extends Fragment {
                 if (res.lengthChanged) {
                     if (fxRenderedPreviewFile != null
                             && fxRenderedPreviewFile != res.renderedWav) {
-                        // noinspection ResultOfMethodCallIgnored
-                        fxRenderedPreviewFile.delete();
+                        final File stalePreview = fxRenderedPreviewFile;
+                        executeStudioIo(() -> {
+                            // noinspection ResultOfMethodCallIgnored
+                            stalePreview.delete();
+                        });
                     }
                     fxRenderedPreviewFile = res.renderedWav;
                     fxRenderedPreviewTotalFrames = res.newTotalFrames;
@@ -4231,8 +6320,10 @@ public class StudioFragment extends Fragment {
                     paintFxPanelControls();
                 } else {
                     if (createdTemp != null) {
-                        // noinspection ResultOfMethodCallIgnored
-                        createdTemp.delete();
+                        executeStudioIo(() -> {
+                            // noinspection ResultOfMethodCallIgnored
+                            createdTemp.delete();
+                        });
                     }
                     if (fxRenderedPreviewWaveLoaded
                             || fxRenderedPreviewFile != null) {
@@ -4248,19 +6339,51 @@ public class StudioFragment extends Fragment {
 
     private void paintFxPanelControls() {
         if (fxPanel == null || !isAdded()) return;
+        int activeCount = 0;
+        if (dspConfig != null) {
+            for (DspChain.EffectSlot slot : dspConfig.slots) {
+                if (slot.enabled) activeCount++;
+            }
+        }
         if (fxTitle != null) {
-            int active = 0;
-            if (dspConfig != null) {
-                for (DspChain.EffectSlot slot : dspConfig.slots) {
-                    if (slot.enabled) active++;
+            boolean narrowHeader = isCompactFxHeaderWidth();
+            String label = getString(narrowHeader ? R.string.fx_title_short : R.string.fx_title_rack);
+            fxTitle.setText(activeCount > 0
+                    ? (narrowHeader
+                            ? getString(R.string.fx_title_short_count, activeCount)
+                            : getString(R.string.fx_title_rack_count, label, activeCount))
+                    : label);
+            fxTitle.setTextColor(activeCount > 0 ? 0xFFF4F6FA : 0xFF98A2B3);
+        }
+        if (fxPresetDropdown != null) {
+            String presetTitle = getString(R.string.fx_preset_custom);
+            for (DspChain.Preset p : DspChain.Preset.values()) {
+                if (p.id.equals(dspConfig.activePresetId)) {
+                    presetTitle = p.title;
+                    break;
                 }
             }
-            fxTitle.setText(active > 0
-                    ? "Effects Rack · " + active + " on"
-                    : "Effects Rack");
-            fxTitle.setTextColor(active > 0 ? 0xFFFF3B30 : 0xFF8A93A0);
+            if (isCompactFxHeaderWidth()) {
+                float dens = Math.max(0.5f, getResources().getDisplayMetrics().density);
+                float panelDp = resolveEffectiveFxPanelWidthPx() / dens;
+                if (panelDp < 440f || getResources().getConfiguration().screenWidthDp < 600) {
+                    presetTitle = presetTitle
+                            .replace(" (Default Pro)", "")
+                            .replace(" (Default)", "")
+                            .trim();
+                }
+            }
+            fxPresetDropdown.setText(getString(R.string.fx_preset_dropdown_fmt, presetTitle));
         }
-        updateFxPresetLabel();
+        if (fxApplyBtn != null) {
+            boolean canApply = activeCount > 0 && !replaceModeArmed && isSessionEditable();
+            fxApplyBtn.animate().cancel();
+            fxApplyBtn.animate()
+                    .alpha(canApply ? 1f : 0.45f)
+                    .setDuration(180L)
+                    .setInterpolator(STUDIO_EASE_OUT)
+                    .start();
+        }
         // The panel no longer carries its own Preview/Apply buttons: in
         // effects mode the transport does both (Play auditions the
         // effect-applied audio, Stop commits it to the selection). The hint
@@ -4276,24 +6399,19 @@ public class StudioFragment extends Fragment {
                     + " – " + formatTimer(
                     Math.round(fxApplyTargetEnd * durMs));
             if (blocked) {
-                fxHint.setText("Disable Replace mode to use the FX rack");
+                fxHint.setText(R.string.fx_hint_disable_replace);
             } else if (fxPreviewPreparing) {
-                fxHint.setText("Rendering duration preview…");
+                fxHint.setText(R.string.fx_hint_rendering_preview);
             } else if (previewingFx) {
-                fxHint.setText(previewPlaysRenderedFx
-                        ? "Playing the rendered preview · Apply commits to "
-                        + target
-                        : "Playing the effect-applied audio · Apply commits to "
-                        + target);
+                fxHint.setText(getString(previewPlaysRenderedFx
+                        ? R.string.fx_hint_playing_rendered
+                        : R.string.fx_hint_playing_effect, target));
             } else if (anyEnabled) {
-                String tail = rackHasOfflineEffects()
-                        ? "\nPlay previews the new length · Apply commits"
-                        : "";
-                fxHint.setText("Play auditions the effect-applied audio · "
-                        + "Apply commits to " + target + tail);
+                fxHint.setText(getString(rackHasOfflineEffects()
+                        ? R.string.fx_hint_audition_offline
+                        : R.string.fx_hint_audition, target));
             } else {
-                fxHint.setText("Add an effect below — the waveform and "
-                        + "playback update live");
+                fxHint.setText(R.string.fx_hint_add_effect);
             }
         }
         refreshFxLearnChips();
@@ -4325,18 +6443,23 @@ public class StudioFragment extends Fragment {
         chip.setTypeface(android.graphics.Typeface.create(
                 "sans-serif-medium", android.graphics.Typeface.NORMAL));
         chip.setGravity(android.view.Gravity.CENTER);
-        chip.setTextColor(0xFFF2F4F7);
-        chip.setBackgroundResource(R.drawable.bg_btn_ghost);
+        chip.setTextColor(0xFFE6EBF2);
+        chip.setBackgroundResource(R.drawable.bg_fx_chip);
         int padH = Math.round(12 * density);
         int padV = Math.round(7 * density);
         chip.setPadding(padH, padV, padH, padV);
+        int minTouchPx = Math.round(48 * density);
+        chip.setMinHeight(minTouchPx);
+        chip.setMinWidth(minTouchPx);
+        chip.setMinimumWidth(minTouchPx);
         android.widget.LinearLayout.LayoutParams lp =
                 new android.widget.LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.rightMargin = Math.round(6 * density);
         chip.setLayoutParams(lp);
-        PressAnim.applySoft(chip, 0.95f);
+        OptionsSheet.applyButtonRole(chip);
+        PressAnim.applySoftWithRipple(chip, 0.95f, R.drawable.ripple_rounded_10);
         return chip;
     }
 
@@ -4371,50 +6494,84 @@ public class StudioFragment extends Fragment {
         }
     }
 
-    /** Cohesive studio accent shared by every FX card and enable dot. */
+    /** Harmonious hardware-console category accent per FX module family. */
     static int fxAccentColor(DspChain.EffectType type) {
-        return 0xFFFF3B30;
+        if (type == null) return 0xFF94A3B8;
+        return fxCategoryAccent(DspChain.categoryOf(type));
     }
 
-    /** Neutral cool-slate accent for whole-category badges. */
+    /** Studio-module palette: teal Restoration, amber Dynamics, sky EQ, violet Spatial/Creative. */
     static int fxCategoryAccent(FxCategory category) {
-        return 0xFF9AA4B2;
+        if (category == null) return 0xFF94A3B8;
+        switch (category) {
+            case RESTORATION: return 0xFF2DD4BF;
+            case DYNAMICS:    return 0xFFF59E0B;
+            case EQUALIZER:   return 0xFF38BDF8;
+            case SPATIAL:     return 0xFFA78BFA;
+            case TIME:        return 0xFF60A5FA;
+            case CREATIVE:    return 0xFFC084FC;
+            case ANALYZER:    return 0xFF34D399;
+            case TOOLS:
+            default:          return 0xFF94A3B8;
+        }
     }
 
     private static int withAlpha(int color, int alpha) {
         return (color & 0x00FFFFFF) | ((alpha & 0xFF) << 24);
     }
 
-    /** Rounded, accent-bordered rack card; keeps the system ripple. */
+    /** Sleek dark slate rack module with subtle cool-graphite border (no harsh red outlines). */
     private static android.graphics.drawable.Drawable fxCardBackground(
             boolean enabled, int accent, float density) {
+        return fxCardBackground(enabled, accent, density, true);
+    }
+
+    private static android.graphics.drawable.Drawable fxCardBackground(
+            boolean enabled, int accent, float density, boolean clickable) {
         android.graphics.drawable.GradientDrawable shape =
-                new android.graphics.drawable.GradientDrawable();
+                new android.graphics.drawable.GradientDrawable(
+                        android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
+                        enabled ? new int[]{0xFF181D28, 0xFF151922}
+                                : new int[]{0xFF11151C, 0xFF101319});
         shape.setCornerRadius(14f * density);
-        shape.setColor(enabled ? 0xFF171B21 : 0xFF12161B);
         shape.setStroke(Math.max(1, Math.round(density)),
-                enabled ? 0x55FF3B30 : 0x1FFFFFFF);
+                enabled ? 0xFF2A3140 : 0xFF1D222D);
+        if (!clickable) {
+            return shape;
+        }
         return new android.graphics.drawable.RippleDrawable(
-                android.content.res.ColorStateList.valueOf(0x18FFFFFF),
+                android.content.res.ColorStateList.valueOf(0x14FFFFFF),
                 shape, null);
     }
 
-    /** Solid accent dot when enabled, hollow ring when bypassed. */
+    /** Crisp 3dp rounded category accent rail on the left edge of each FX module. */
+    private static android.graphics.drawable.Drawable fxAccentRailDrawable(
+            boolean enabled, int accent, float density) {
+        android.graphics.drawable.GradientDrawable rail =
+                new android.graphics.drawable.GradientDrawable();
+        rail.setShape(android.graphics.drawable.GradientDrawable.RECTANGLE);
+        rail.setCornerRadius(2f * density);
+        rail.setColor(withAlpha(accent, enabled ? 0xFF : 0x38));
+        return rail;
+    }
+
+    /** Luminous emerald power/enable ring when active, recessed matte circle when bypassed. */
     private static android.graphics.drawable.Drawable fxToggleBackground(
             boolean enabled, int accent, float density) {
         android.graphics.drawable.GradientDrawable g =
                 new android.graphics.drawable.GradientDrawable();
         g.setShape(android.graphics.drawable.GradientDrawable.OVAL);
         if (enabled) {
-            g.setColor(0x26FF3B30);
+            g.setColor(0x2434D399);
             g.setStroke(Math.max(1, Math.round(1.5f * density)),
-                    0xFFFF3B30);
+                    0xFF34D399);
         } else {
-            g.setColor(0xFF262C36);
-            g.setStroke(Math.max(1, Math.round(1.4f * density)),
-                    0x1FFFFFFF);
+            g.setColor(0xFF161B24);
+            g.setStroke(Math.max(1, Math.round(1.5f * density)),
+                    0xFF7D8798);
         }
-        return g;
+        int insetPx = Math.round(11 * density);
+        return new android.graphics.drawable.InsetDrawable(g, insetPx);
     }
 
     /**
@@ -4443,26 +6600,36 @@ public class StudioFragment extends Fragment {
 
     static String formatSlotSubtitle(DspChain.EffectSlot slot,
                                      DspChain.Config cfg) {
+        return formatSlotSubtitle(null, slot, cfg);
+    }
+
+    static String formatSlotSubtitle(Context ctx,
+                                     DspChain.EffectSlot slot,
+                                     DspChain.Config cfg) {
         if (slot == null || slot.type == null) return "";
         StringBuilder sb = new StringBuilder();
-        sb.append(slot.enabled ? "Enabled • " : "Bypassed • ");
+        String enabledLabel = ctx != null ? ctx.getString(R.string.fx_slot_enabled) : "Enabled";
+        String bypassedLabel = ctx != null ? ctx.getString(R.string.fx_slot_bypassed) : "Bypassed";
+        sb.append(slot.enabled ? enabledLabel : bypassedLabel).append(" • ");
         AudioProcessor meta =
                 FxRackChain.getPrototypeProcessor(slot.type.id);
         FxParameter primary = meta != null
                 ? meta.getParam(DspChain.primaryParamId(slot.type)) : null;
         if (primary != null) {
             sb.append(primary.name).append(": ")
-                    .append(primary.formatRaw(slot.value));
+                    .append(primary.formatRaw(ctx, slot.value));
         } else {
             sb.append(slot.type.paramLabel).append(": ")
                     .append(slot.value).append(slot.type.unit);
         }
         if (supportsNoiseProfile(slot.type) && slot.noiseProfile != null) {
-            sb.append(" • Profile");
+            sb.append(" • ").append(ctx != null ? ctx.getString(R.string.fx_slot_profile) : "Profile");
         }
         int mixPct = Math.round(slot.wetDry * 100f);
         if (mixPct < 100) {
-            sb.append(" • Mix ").append(mixPct).append("%");
+            sb.append(" • ").append(ctx != null
+                    ? ctx.getString(R.string.fx_slot_mix_fmt, mixPct)
+                    : ("Mix " + mixPct + "%"));
         }
         boolean curveEditor = slot.type == DspChain.EffectType.PARAMETRIC_EQ6
                 || slot.type == DspChain.EffectType.GRAPHIC_EQ
@@ -4477,7 +6644,7 @@ public class StudioFragment extends Fragment {
                     Integer raw = slot.extraParams.get(param.id);
                     if (raw != null && raw != param.defaultRaw) {
                         sb.append(" • ").append(param.name).append(": ")
-                                .append(param.formatRaw(raw));
+                                .append(param.formatRaw(ctx, raw));
                     }
                 }
             }
@@ -4517,7 +6684,7 @@ public class StudioFragment extends Fragment {
             paintEditorStrip();
             paintFxPanelControls();
             Toast.makeText(requireContext(),
-                    "Select enabled — drag the red [ ] handles over a noise-only region, then tap Learn again",
+                    R.string.fx_noise_select_enabled,
                     Toast.LENGTH_LONG).show();
             return;
         }
@@ -4539,14 +6706,13 @@ public class StudioFragment extends Fragment {
             paintEditorStrip();
             paintFxPanelControls();
             Toast.makeText(requireContext(),
-                    "Select narrowed — drag the red [ ] handles over a noise-only part of the "
-                            + "waveform, then tap Learn again",
+                    R.string.fx_noise_select_narrowed,
                     Toast.LENGTH_LONG).show();
             return;
         }
         File rawFile = engine.rawFile;
         if (rawFile == null || !rawFile.exists()) {
-            Toast.makeText(requireContext(), "No editable audio yet",
+            Toast.makeText(requireContext(), getString(R.string.err_no_editable_audio),
                     Toast.LENGTH_SHORT).show();
             return;
         }
@@ -4562,7 +6728,7 @@ public class StudioFragment extends Fragment {
                     waveform.selectionEndFraction() * totalFrames);
             if (end <= start) {
                 Toast.makeText(requireContext(),
-                        "Select a valid noise-only region first",
+                        R.string.fx_noise_select_valid,
                         Toast.LENGTH_SHORT).show();
                 return;
             }
@@ -4579,7 +6745,7 @@ public class StudioFragment extends Fragment {
                     : NoiseSuppressionProcessor.BINS;
             if (end - start < fftSize) {
                 Toast.makeText(requireContext(),
-                        "Select at least 0.1 s of steady noise",
+                        R.string.fx_noise_select_min_duration,
                         Toast.LENGTH_SHORT).show();
                 return;
             }
@@ -4643,7 +6809,7 @@ public class StudioFragment extends Fragment {
             }
             if (profile == null) {
                 Toast.makeText(requireContext(),
-                        "Select at least 0.1 s of steady noise",
+                        R.string.fx_noise_select_min_duration,
                         Toast.LENGTH_SHORT).show();
                 return;
             }
@@ -4656,14 +6822,13 @@ public class StudioFragment extends Fragment {
             long endMs = Math.round(end * 1000.0 / Math.max(1, info.sampleRate));
             double seconds = (end - start)
                     / (double) Math.max(1, info.sampleRate);
-            Toast.makeText(requireContext(), String.format(Locale.US,
-                    "Noise profile learned from %s to %s (%.1f s) — waveform and "
-                            + "playback updated",
+            Toast.makeText(requireContext(), getString(
+                    R.string.fx_noise_profile_learned_toast,
                     formatTimer(startMs), formatTimer(endMs), seconds),
                     Toast.LENGTH_SHORT).show();
         } catch (Exception e) {
             Toast.makeText(requireContext(),
-                    "Could not analyze the selection",
+                    R.string.err_analyze_selection,
                     Toast.LENGTH_SHORT).show();
         }
     }
@@ -4746,10 +6911,21 @@ public class StudioFragment extends Fragment {
         header.setOrientation(android.widget.LinearLayout.HORIZONTAL);
         header.setGravity(android.view.Gravity.CENTER_VERTICAL);
 
+        final int detailAccent = fxAccentColor(slot.type);
+        View detailRail = new View(ctx);
+        detailRail.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        detailRail.setBackground(fxAccentRailDrawable(slot.enabled, detailAccent, density));
+        android.widget.LinearLayout.LayoutParams detailRailLp =
+                new android.widget.LinearLayout.LayoutParams(
+                        Math.max(2, Math.round(3 * density)),
+                        Math.round(20 * density));
+        detailRailLp.rightMargin = Math.round(9 * density);
+        header.addView(detailRail, detailRailLp);
+
         TextView title = new TextView(ctx);
         title.setText(slot.type.title);
         title.setTextSize(17f);
-        title.setTextColor(0xFFF2F4F7);
+        title.setTextColor(0xFFF4F6FA);
         title.setTypeface(android.graphics.Typeface.create(
                 "sans-serif-medium", android.graphics.Typeface.NORMAL));
         title.setPadding(0, 0, Math.round(8 * density), 0);
@@ -4757,7 +6933,7 @@ public class StudioFragment extends Fragment {
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         TextView enableChip = makeFxChip(ctx, "", density);
-        TextView closeChip = makeFxChip(ctx, "Close", density);
+        TextView closeChip = makeFxChip(ctx, getString(R.string.close), density);
         header.addView(enableChip);
         header.addView(closeChip);
         root.addView(header);
@@ -4775,18 +6951,24 @@ public class StudioFragment extends Fragment {
         root.addView(desc, descLp);
 
         android.widget.ScrollView scroll = new android.widget.ScrollView(ctx);
+        scroll.setVerticalScrollBarEnabled(false);
+        scroll.setClipToPadding(false);
         android.widget.LinearLayout body =
                 new android.widget.LinearLayout(ctx);
         body.setOrientation(android.widget.LinearLayout.VERTICAL);
+        body.setPadding(0, Math.round(6 * density), 0, Math.round(12 * density));
         scroll.addView(body, new android.widget.FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
+        android.widget.FrameLayout scrollWrap =
+                wrapScrollWithModalFades(ctx, scroll, density);
         android.widget.LinearLayout.LayoutParams scrollLp =
                 new android.widget.LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT);
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        1f);
         scrollLp.topMargin = Math.round(4 * density);
-        root.addView(scroll, scrollLp);
+        root.addView(scrollWrap, scrollLp);
 
         final java.util.List<Runnable> refreshers = new java.util.ArrayList<>();
         final Runnable onChanged = () -> {
@@ -4902,7 +7084,7 @@ public class StudioFragment extends Fragment {
         primary.setOnValueChanged(applyPrimary::accept);
 
         TeleValue modalMixCtl = new TeleValue(ctx);
-        modalMixCtl.setCaption("Wet-Dry Mix");
+        modalMixCtl.setCaption(getString(R.string.fx_wet_dry_mix));
         modalMixCtl.setCompact(false);
         modalMixCtl.configure(0, 100, 5,
                 Math.round(slot.wetDry * 100f), "%");
@@ -4944,9 +7126,9 @@ public class StudioFragment extends Fragment {
             Runnable refreshProfile = () -> {
                 boolean learned = slot.noiseProfile != null;
                 profileTv.setText(learned
-                        ? "Noise profile: learned ("
-                                + slot.noiseProfile.length + " bins)"
-                        : "Noise profile: adaptive — select noise, then Learn");
+                        ? ctx.getString(R.string.fx_noise_profile_learned,
+                                slot.noiseProfile.length)
+                        : ctx.getString(R.string.fx_noise_profile_adaptive));
                 profileTv.setTextColor(learned
                         ? 0xFF34C759 : 0xFF8A93A0);
             };
@@ -4957,7 +7139,7 @@ public class StudioFragment extends Fragment {
                     new android.widget.LinearLayout(ctx);
             profileOps.setOrientation(
                     android.widget.LinearLayout.HORIZONTAL);
-            TextView learn = makeFxChip(ctx, "Learn from selection", density);
+            TextView learn = makeFxChip(ctx, getString(R.string.fx_learn_from_selection), density);
             learn.setTag(FX_LEARN_TAG);
             styleFxLearnChip(learn);
             learn.setOnClickListener(v ->
@@ -4967,13 +7149,15 @@ public class StudioFragment extends Fragment {
                 // The apply target is frozen, so the user is free to pick a
                 // different range for the profile without moving the target.
                 TextView learnHint = makeFxChip(ctx,
-                        "Drag a noise range, then Learn", density);
-                learnHint.setEnabled(false);
+                        getString(R.string.fx_drag_noise_range_hint), density);
+                androidx.core.view.ViewCompat.setAccessibilityDelegate(learnHint, null);
+                learnHint.setClickable(false);
+                learnHint.setFocusable(false);
                 learnHint.setAlpha(0.55f);
                 profileOps.addView(learnHint);
             }
             if (slot.noiseProfile != null) {
-                TextView clear = makeFxChip(ctx, "Clear profile", density);
+                TextView clear = makeFxChip(ctx, getString(R.string.fx_clear_profile), density);
                 clear.setOnClickListener(v -> {
                     slot.noiseProfile = null;
                     onChanged.run();
@@ -4989,7 +7173,7 @@ public class StudioFragment extends Fragment {
         }
 
         TextView extrasTitle = new TextView(ctx);
-        extrasTitle.setText("All parameters");
+        extrasTitle.setText(getString(R.string.fx_all_parameters));
         extrasTitle.setTextSize(11f);
         extrasTitle.setTextColor(0xFF8A93A0);
         extrasTitle.setTypeface(android.graphics.Typeface.create(
@@ -5018,6 +7202,22 @@ public class StudioFragment extends Fragment {
 
                 if (param.type == FxParameter.Type.BOOLEAN) {
                     TextView chip = makeFxChip(ctx, "", density);
+                    androidx.core.view.ViewCompat.setAccessibilityDelegate(chip,
+                            new androidx.core.view.AccessibilityDelegateCompat() {
+                                @Override
+                                public void onInitializeAccessibilityNodeInfo(
+                                        @NonNull View host,
+                                        @NonNull androidx.core.view.accessibility.AccessibilityNodeInfoCompat info) {
+                                    super.onInitializeAccessibilityNodeInfo(host, info);
+                                    int rawVal = slot.extraParams.containsKey(param.id)
+                                            ? slot.extraParams.get(param.id)
+                                            : param.defaultRaw;
+                                    boolean on = rawVal != 0;
+                                    info.setClassName(android.widget.Switch.class.getName());
+                                    info.setCheckable(true);
+                                    info.setChecked(on);
+                                }
+                            });
                     android.widget.LinearLayout.LayoutParams chipLp =
                             new android.widget.LinearLayout.LayoutParams(
                                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -5030,8 +7230,9 @@ public class StudioFragment extends Fragment {
                                 : param.defaultRaw;
                         boolean app = meta.isParamApplicable(param.id,
                                 slot.extraParams);
-                        chip.setText(param.name + ": "
-                                + (raw != 0 ? "On" : "Off"));
+                        chip.setText(ctx.getString(
+                                raw != 0 ? R.string.fx_param_bool_on : R.string.fx_param_bool_off,
+                                param.name));
                         chip.setEnabled(app);
                         chip.setClickable(app);
                         chip.setAlpha(app ? (raw != 0 ? 1f : 0.72f) : 0.35f);
@@ -5082,8 +7283,8 @@ public class StudioFragment extends Fragment {
                                 slot.extraParams.containsKey(param.id)
                                         ? slot.extraParams.get(param.id)
                                         : param.defaultRaw);
-                        chip.setText(param.name + ": "
-                                + param.getEnumLabel(cur));
+                        chip.setText(getString(R.string.fx_param_value_fmt,
+                                param.name, param.getEnumLabel(cur)));
                         boolean app = meta.isParamApplicable(param.id,
                                 slot.extraParams);
                         chip.setEnabled(app);
@@ -5189,17 +7390,39 @@ public class StudioFragment extends Fragment {
             }
         }
 
+        androidx.core.view.ViewCompat.setAccessibilityDelegate(
+                enableChip, CHECKABLE_BUTTON_DELEGATE);
         Runnable refreshHeader = () -> {
-            enableChip.setText(slot.enabled ? "Bypass" : "Enable");
-            enableChip.setAlpha(slot.enabled ? 1f : 0.75f);
-            title.setTextColor(slot.enabled ? 0xFFF2F4F7
-                    : 0xFF9AA3AF);
+            Object prevEnabled = enableChip.getTag(R.id.tag_fx_enabled);
+            boolean changed = prevEnabled instanceof Boolean
+                    && ((Boolean) prevEnabled) != slot.enabled;
+            enableChip.setTag(R.id.tag_fx_enabled, slot.enabled);
+            enableChip.setSelected(slot.enabled);
+            enableChip.setText(slot.enabled ? R.string.fx_state_active : R.string.fx_state_bypassed);
+            int chipColor = slot.enabled ? 0xFF34D399 : 0xFF98A2B3;
+            int titleColor = slot.enabled ? 0xFFF4F6FA : 0xFF98A2B3;
+            enableChip.animate().cancel();
+            enableChip.setAlpha(1.0f);
+            android.graphics.drawable.Drawable targetRail =
+                    fxAccentRailDrawable(slot.enabled, detailAccent, density);
+            if (changed && enableChip.isLaidOut() && PressAnim.areAnimatorsEnabled(ctx)) {
+                PressAnim.animateTextColor(enableChip, chipColor, 180L);
+                PressAnim.animateTextColor(title, titleColor, 180L);
+                PressAnim.crossfadeBackground(detailRail, detailRail.getBackground(), targetRail, 180);
+            } else {
+                enableChip.setTextColor(chipColor);
+                detailRail.setBackground(targetRail);
+                title.setTextColor(titleColor);
+            }
         };
         refreshHeader.run();
         refreshers.add(refreshHeader);
         enableChip.setOnClickListener(v -> {
             slot.enabled = !slot.enabled;
             onChanged.run();
+            if (PressAnim.areAnimatorsEnabled(ctx)) {
+                PressAnim.nudge(enableChip, 1.06f);
+            }
         });
         closeChip.setOnClickListener(v -> dialog.dismiss());
 
@@ -5207,8 +7430,11 @@ public class StudioFragment extends Fragment {
                 new android.widget.LinearLayout(ctx);
         footer.setOrientation(android.widget.LinearLayout.HORIZONTAL);
         footer.setGravity(android.view.Gravity.END);
-        TextView reset = makeFxChip(ctx, "Reset effect", density);
-        TextView done = makeFxChip(ctx, "Done", density);
+        TextView reset = makeFxChip(ctx, getString(R.string.fx_reset_effect), density);
+        TextView done = makeFxChip(ctx, getString(R.string.fx_done), density);
+        done.setBackgroundResource(R.drawable.bg_fx_add_btn);
+        done.setTextColor(0xFFF4F6FA);
+        PressAnim.attachRipple(done, R.drawable.ripple_rounded_14);
         reset.setOnClickListener(v -> {
             slot.value = slot.type.defaultVal;
             slot.wetDry = 1f;
@@ -5223,7 +7449,7 @@ public class StudioFragment extends Fragment {
                 new android.widget.LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT);
-        footerLp.topMargin = Math.round(8 * density);
+        footerLp.topMargin = Math.round(10 * density);
         root.addView(footer, footerLp);
 
         dialog.setOnDismissListener(d -> {
@@ -5231,24 +7457,15 @@ public class StudioFragment extends Fragment {
             if (isAdded()) rebuildFxRackList();
         });
         dialog.setContentView(root);
-        dialog.show();
         android.view.Window window = dialog.getWindow();
         if (window != null) {
             window.setBackgroundDrawable(
                     new android.graphics.drawable.ColorDrawable(0x00000000));
-            window.setDimAmount(0.62f);
-            android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
-            int dialogWidth = Math.min(Math.round(dm.widthPixels * 0.86f),
-                    Math.round(350 * density));
-            int maxHeight = Math.round(dm.heightPixels * 0.82f);
-            root.measure(View.MeasureSpec.makeMeasureSpec(
-                            dialogWidth, View.MeasureSpec.EXACTLY),
-                    View.MeasureSpec.makeMeasureSpec(
-                            maxHeight, View.MeasureSpec.AT_MOST));
-            int dialogHeight = Math.min(maxHeight, root.getMeasuredHeight());
-            window.setGravity(android.view.Gravity.CENTER);
-            window.setLayout(dialogWidth, dialogHeight);
+            window.setWindowAnimations(R.style.ModalAnim);
+            window.setDimAmount(PaneModalHelper.MODAL_DIM_AMOUNT);
         }
+        PaneModalHelper.centerOverPane(dialog, requireActivity(), R.id.studioContainer, true);
+        dialog.show();
     }
 
     /**
@@ -5257,75 +7474,219 @@ public class StudioFragment extends Fragment {
      * settings without any progress bar, and a delete button) followed by the
      * "+ Add Effect" button at the bottom of the list.
      */
-    private int computeFxColumns(int containerWidthPx) {
-        if (containerWidthPx <= 0) return 1;
-        float density = getResources().getDisplayMetrics().density;
-        int minCardPx = Math.round(280 * density);
-        return Math.max(1, containerWidthPx / minCardPx);
+    private int resolveEffectiveFxPanelWidthPx() {
+        if (fxPanel != null && fxPanel.getWidth() > 0) return fxPanel.getWidth();
+        if (studioSideInspector != null && studioSideInspector.getWidth() > 0) {
+            return studioSideInspector.getWidth();
+        }
+        if (telePanel != null && telePanel.getWidth() > 0) return telePanel.getWidth();
+        View root = getView();
+        if (root != null && root.getWidth() > 0) {
+            float d = getResources().getDisplayMetrics().density;
+            return Math.max(1, root.getWidth() - Math.round(56 * d));
+        }
+        return getResources().getDisplayMetrics().widthPixels;
     }
 
-    private void updateFxPresetLabel() {
-        if (fxPresetDropdown == null) return;
-        String presetTitle = "Custom";
-        if (dspConfig != null) {
-            for (DspChain.Preset p : DspChain.Preset.values()) {
-                if (p.id.equals(dspConfig.activePresetId)) {
-                    presetTitle = p.title;
-                    break;
+    private boolean isCompactFxHeaderWidth() {
+        if (studioSideInspector != null) return true;
+        if (!isAdded()) return false;
+        float dens = Math.max(0.5f, getResources().getDisplayMetrics().density);
+        float panelDp = resolveEffectiveFxPanelWidthPx() / dens;
+        return panelDp < 540f || getResources().getConfiguration().screenWidthDp < 600;
+    }
+
+    private void adaptFxHeaderForWidth(int panelWidthPx) {
+        if (fxPanel == null || !isAdded() || panelWidthPx <= 0) return;
+        float dens = Math.max(0.5f, getResources().getDisplayMetrics().density);
+        float panelDp = panelWidthPx / dens;
+        boolean compact = studioSideInspector != null || panelDp < 540f;
+        if (lastCompactFxHeader != null && lastCompactFxHeader == compact) return;
+        lastCompactFxHeader = compact;
+
+        boolean ultraNarrow = panelDp < 340f;
+        int btnPadH = Math.round((ultraNarrow ? 6f : (compact ? 8f : 12f)) * dens);
+        int applyPadH = Math.round((ultraNarrow ? 6f : (compact ? 9f : 14f)) * dens);
+        int btnMinW = Math.round((compact || ultraNarrow ? 48f : 60f) * dens);
+        int gapPx = Math.round((compact ? 4f : 6f) * dens);
+        float btnSp = ultraNarrow ? 10f : (compact ? 11f : 11.5f);
+
+        View[] actionBtns = {fxToolsBtn, fxApplyBtn, fxCloseBtn};
+        for (int i = 0; i < actionBtns.length; i++) {
+            View b = actionBtns[i];
+            if (!(b instanceof TextView)) continue;
+            TextView tv = (TextView) b;
+            int padH = (b == fxApplyBtn) ? applyPadH : btnPadH;
+            tv.setMinWidth(btnMinW);
+            tv.setPadding(padH, tv.getPaddingTop(), padH, tv.getPaddingBottom());
+            tv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, btnSp);
+            if (tv.getLayoutParams() instanceof ViewGroup.MarginLayoutParams && i < actionBtns.length - 1) {
+                ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) tv.getLayoutParams();
+                if (mlp.getMarginEnd() != gapPx) {
+                    mlp.setMarginEnd(gapPx);
+                    tv.setLayoutParams(mlp);
                 }
             }
-        }
-        fxPresetDropdown.setText(narrowFxPreset
-                ? presetTitle + " ▾"
-                : "Preset: " + presetTitle + " ▾");
-    }
-
-    private void adaptStudioForPaneWidth(View root, int widthPx) {
-        if (!isAdded() || root == null) return;
-        float density = getResources().getDisplayMetrics().density;
-        float widthDp = widthPx / density;
-        boolean narrowTop = widthDp < 360f;
-        boolean narrowFxHeader = widthDp < 480f;
-        narrowFxPreset = widthDp < 440f;
-        View cluster = root.findViewById(R.id.studioCenterCluster);
-        if (cluster != null) {
-            cluster.setVisibility(narrowTop ? View.GONE : View.VISIBLE);
-        }
-        if (fxTitle != null) {
-            fxTitle.setVisibility((compactScreen || narrowFxHeader) ? View.GONE : View.VISIBLE);
         }
         if (fxPresetDropdown != null) {
-            int pPadH = Math.round((narrowFxPreset ? 6 : 10) * density);
+            int pPadH = Math.round((compact ? 8f : 12f) * dens);
             fxPresetDropdown.setPadding(pPadH, fxPresetDropdown.getPaddingTop(),
                     pPadH, fxPresetDropdown.getPaddingBottom());
-            if (fxPresetDropdown.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
-                ViewGroup.MarginLayoutParams lp =
-                        (ViewGroup.MarginLayoutParams) fxPresetDropdown.getLayoutParams();
-                int wantStart = (compactScreen || narrowFxHeader) ? 0 : Math.round(8 * density);
-                int wantEnd = Math.round((narrowFxPreset ? 4 : 6) * density);
-                if (lp.getMarginStart() != wantStart || lp.getMarginEnd() != wantEnd) {
-                    lp.setMarginStart(wantStart);
-                    lp.setMarginEnd(wantEnd);
-                    fxPresetDropdown.setLayoutParams(lp);
+            fxPresetDropdown.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, compact ? 11f : 11.5f);
+        }
+        if (fxTitle != null) {
+            fxTitle.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, compact ? 11.5f : 12.5f);
+        }
+        paintFxPanelControls();
+    }
+
+    private boolean isWideFxCardWidth(int panelWidthPx) {
+        if (panelWidthPx <= 0 || !isAdded()) return false;
+        float dens = Math.max(0.5f, getResources().getDisplayMetrics().density);
+        int padH = fxPanel != null ? (fxPanel.getPaddingLeft() + fxPanel.getPaddingRight()) : 0;
+        int innerPx = Math.max(1, panelWidthPx - padH);
+        float availDp = innerPx / dens;
+        if (studioSideInspector == null) {
+            availDp = Math.min(640f, availDp);
+        }
+        return availDp >= 440f;
+    }
+
+    private void attachScrollFades(android.widget.ScrollView scroll, View topFade, View bottomFade) {
+        if (scroll == null) return;
+        scroll.setVerticalFadingEdgeEnabled(true);
+        scroll.setOnScrollChangeListener((v, scrollX, scrollY, oldScrollX, oldScrollY) ->
+                syncScrollFades(scroll, topFade, bottomFade));
+        scroll.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) ->
+                syncScrollFades(scroll, topFade, bottomFade));
+        scroll.post(() -> syncScrollFades(scroll, topFade, bottomFade));
+    }
+
+    private void syncScrollFades(android.widget.ScrollView scroll, View topFade, View bottomFade) {
+        if (scroll == null) return;
+        setScrollFadeVisible(topFade, scroll.canScrollVertically(-1));
+        setScrollFadeVisible(bottomFade, scroll.canScrollVertically(1));
+    }
+
+    private void setScrollFadeVisible(@Nullable View fade, boolean show) {
+        if (fade == null) return;
+        Object prev = fade.getTag(R.id.tag_fade_visible);
+        if (prev instanceof Boolean && ((Boolean) prev) == show) {
+            return;
+        }
+        fade.setTag(R.id.tag_fade_visible, show);
+        fade.animate().withEndAction(null).cancel();
+        if (prev == null || !fade.isLaidOut()
+                || !PressAnim.areAnimatorsEnabled(fade.getContext())) {
+            fade.setAlpha(show ? 1f : 0f);
+            fade.setVisibility(show ? View.VISIBLE : View.INVISIBLE);
+            return;
+        }
+        fade.setVisibility(View.VISIBLE);
+        fade.animate()
+                .alpha(show ? 1f : 0f)
+                .setDuration(140L)
+                .setInterpolator(PressAnim.SMOOTH_OUT)
+                .withEndAction(() -> {
+                    if (!show && Boolean.FALSE.equals(fade.getTag(R.id.tag_fade_visible))) {
+                        fade.setVisibility(View.INVISIBLE);
+                    }
+                })
+                .start();
+    }
+
+    private android.widget.FrameLayout wrapScrollWithModalFades(
+            Context ctx, android.widget.ScrollView scroll, float density) {
+        android.widget.FrameLayout wrap = new android.widget.FrameLayout(ctx);
+        wrap.addView(scroll, new android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        int fadeH = Math.round(22 * density);
+
+        View topFade = new View(ctx);
+        topFade.setBackgroundResource(R.drawable.bg_modal_fade_top);
+        topFade.setClickable(false);
+        topFade.setFocusable(false);
+        topFade.setAlpha(0f);
+        topFade.setVisibility(View.INVISIBLE);
+        wrap.addView(topFade, new android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, fadeH,
+                android.view.Gravity.TOP));
+
+        View bottomFade = new View(ctx);
+        bottomFade.setBackgroundResource(R.drawable.bg_modal_fade_bottom);
+        bottomFade.setClickable(false);
+        bottomFade.setFocusable(false);
+        bottomFade.setAlpha(0f);
+        bottomFade.setVisibility(View.INVISIBLE);
+        wrap.addView(bottomFade, new android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, fadeH,
+                android.view.Gravity.BOTTOM));
+
+        wrap.setTag(new View[]{topFade, bottomFade});
+        attachScrollFades(scroll, topFade, bottomFade);
+        return wrap;
+    }
+
+    private void applyWideFxRackConstraints(int panelWidthPx) {
+        if (fxPanel == null || !isAdded() || panelWidthPx <= 0) return;
+        adaptFxHeaderForWidth(panelWidthPx);
+        if (studioSideInspector != null) {
+            View headerBar = fxPanel.findViewById(R.id.fxHeaderBar);
+            if (headerBar != null) {
+                ViewGroup.LayoutParams hlp = headerBar.getLayoutParams();
+                if (hlp != null && hlp.width != ViewGroup.LayoutParams.MATCH_PARENT) {
+                    hlp.width = ViewGroup.LayoutParams.MATCH_PARENT;
+                    headerBar.setLayoutParams(hlp);
                 }
             }
-            updateFxPresetLabel();
+            if (fxListContainer != null) {
+                ViewGroup.LayoutParams llp = fxListContainer.getLayoutParams();
+                if (llp != null && llp.width != ViewGroup.LayoutParams.MATCH_PARENT) {
+                    llp.width = ViewGroup.LayoutParams.MATCH_PARENT;
+                    fxListContainer.setLayoutParams(llp);
+                }
+            }
+            if (fxFooter != null) {
+                ViewGroup.LayoutParams flp = fxFooter.getLayoutParams();
+                if (flp != null && flp.width != ViewGroup.LayoutParams.MATCH_PARENT) {
+                    flp.width = ViewGroup.LayoutParams.MATCH_PARENT;
+                    fxFooter.setLayoutParams(flp);
+                }
+            }
+            return;
         }
-        int btnMinW = Math.round((narrowFxPreset ? 42 : (narrowFxHeader ? 46 : 64)) * density);
-        int btnPadH = Math.round((narrowFxPreset ? 6 : (narrowFxHeader ? 7 : 10)) * density);
-        int btnMarginEnd = Math.round((narrowFxPreset ? 4 : 6) * density);
-        for (View b : new View[]{fxToolsBtn, fxApplyBtn, fxCloseBtn}) {
-            if (b instanceof TextView) {
-                TextView tv = (TextView) b;
-                tv.setMinWidth(btnMinW);
-                tv.setPadding(btnPadH, tv.getPaddingTop(), btnPadH, tv.getPaddingBottom());
-                if (b != fxCloseBtn && b.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
-                    ViewGroup.MarginLayoutParams lp =
-                            (ViewGroup.MarginLayoutParams) b.getLayoutParams();
-                    if (lp.getMarginEnd() != btnMarginEnd) {
-                        lp.setMarginEnd(btnMarginEnd);
-                        b.setLayoutParams(lp);
-                    }
+        float dens = getResources().getDisplayMetrics().density;
+        int innerAvail = Math.max(1, panelWidthPx - fxPanel.getPaddingLeft() - fxPanel.getPaddingRight());
+        int maxRackW = Math.min(innerAvail, Math.round(640 * dens));
+        View headerBar = fxPanel.findViewById(R.id.fxHeaderBar);
+        if (headerBar != null) {
+            ViewGroup.LayoutParams hlp = headerBar.getLayoutParams();
+            if (hlp != null && hlp.width != maxRackW) {
+                hlp.width = maxRackW;
+                headerBar.setLayoutParams(hlp);
+            }
+        }
+        if (fxListContainer != null) {
+            ViewGroup.LayoutParams llp = fxListContainer.getLayoutParams();
+            if (llp instanceof android.widget.FrameLayout.LayoutParams) {
+                android.widget.FrameLayout.LayoutParams flp = (android.widget.FrameLayout.LayoutParams) llp;
+                if (flp.width != maxRackW || flp.gravity != android.view.Gravity.CENTER_HORIZONTAL) {
+                    flp.width = maxRackW;
+                    flp.gravity = android.view.Gravity.CENTER_HORIZONTAL;
+                    fxListContainer.setLayoutParams(flp);
+                }
+            }
+        }
+        if (fxFooter != null) {
+            int maxFooterW = Math.min(maxRackW, Math.round(420 * dens));
+            ViewGroup.LayoutParams flp = fxFooter.getLayoutParams();
+            if (flp instanceof android.widget.LinearLayout.LayoutParams) {
+                android.widget.LinearLayout.LayoutParams llp = (android.widget.LinearLayout.LayoutParams) flp;
+                if (llp.width != maxFooterW || llp.gravity != android.view.Gravity.CENTER_HORIZONTAL) {
+                    llp.width = maxFooterW;
+                    llp.gravity = android.view.Gravity.CENTER_HORIZONTAL;
+                    fxFooter.setLayoutParams(llp);
                 }
             }
         }
@@ -5339,148 +7700,137 @@ public class StudioFragment extends Fragment {
         float density = getResources().getDisplayMetrics().density;
         int pad = Math.round(8 * density);
         int gap = Math.round(5 * density);
-
-        int containerWidth = fxListContainer.getWidth();
-        if (containerWidth <= 0 && fxPanel != null && fxPanel.getWidth() > 0) {
-            containerWidth = fxPanel.getWidth() - Math.round(20 * density);
-        }
-        if (containerWidth <= 0) {
-            android.app.Activity host = getActivity();
-            if (host instanceof MainActivity && ((MainActivity) host).isTwoPane()) {
-                View stuPane = host.findViewById(R.id.studioContainer);
-                if (stuPane != null && stuPane.getWidth() > 0) {
-                    containerWidth = stuPane.getWidth() - Math.round(48 * density);
-                } else {
-                    containerWidth = (getResources().getDisplayMetrics().widthPixels / 2)
-                            - Math.round(48 * density);
-                }
-            } else if (getView() != null && getView().getWidth() > 0) {
-                containerWidth = getView().getWidth() - Math.round(48 * density);
-            } else {
-                containerWidth = getResources().getDisplayMetrics().widthPixels
-                        - Math.round(48 * density);
-            }
-        }
-        int fxColumns = computeFxColumns(containerWidth);
-        lastFxColumns = fxColumns;
-        android.widget.LinearLayout[] columns = null;
-        int[] colHeights = null;
-        if (fxColumns > 1) {
-            android.widget.LinearLayout columnsHost = new android.widget.LinearLayout(ctx);
-            columnsHost.setOrientation(android.widget.LinearLayout.HORIZONTAL);
-            columnsHost.setBaselineAligned(false);
-            columns = new android.widget.LinearLayout[fxColumns];
-            colHeights = new int[fxColumns];
-            int colGap = Math.round(8 * density);
-            for (int c = 0; c < fxColumns; c++) {
-                android.widget.LinearLayout col = new android.widget.LinearLayout(ctx);
-                col.setOrientation(android.widget.LinearLayout.VERTICAL);
-                android.widget.LinearLayout.LayoutParams colLp =
-                        new android.widget.LinearLayout.LayoutParams(
-                                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-                if (c > 0) colLp.leftMargin = colGap;
-                columnsHost.addView(col, colLp);
-                columns[c] = col;
-            }
-            fxListContainer.addView(columnsHost, new android.widget.LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT));
-        }
+        int panelW = resolveEffectiveFxPanelWidthPx();
+        if (panelW > 0) applyWideFxRackConstraints(panelW);
+        final boolean wideCard = isWideFxCardWidth(panelW);
+        lastBuiltWideFxCard = wideCard;
 
         for (int i = 0; i < dspConfig.slots.size(); i++) {
             final DspChain.EffectSlot slot = dspConfig.slots.get(i);
             final int accent = fxAccentColor(slot.type);
+            final int subEnabledColor = ContextCompat.getColor(ctx, R.color.fx_text_summary);
             android.widget.LinearLayout pill = new android.widget.LinearLayout(ctx);
             pill.setOrientation(android.widget.LinearLayout.VERTICAL);
-            pill.setBackground(fxCardBackground(slot.enabled, accent, density));
-            pill.setPadding(pad, Math.round(7 * density), pad,
-                    Math.round(7 * density));
+            pill.setBackground(fxCardBackground(slot.enabled, accent, density, false));
+            pill.setTag(R.id.tag_fx_enabled, slot.enabled);
+            pill.setAlpha(1f);
+            pill.setPadding(Math.round(10 * density), Math.round(9 * density),
+                    Math.round(10 * density), Math.round(9 * density));
 
             android.widget.LinearLayout.LayoutParams pillLp =
                     new android.widget.LinearLayout.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT,
                             ViewGroup.LayoutParams.WRAP_CONTENT);
-            if (fxColumns == 1 && i > 0) pillLp.topMargin = gap;
 
-            // Header Row: [Checkmark Toggle] | [Title + Value Summary (Tap to Expand)] | [Delete]
+            // Header Row: [Category Rail] [Power/Enable Ring] | [Title + Silver Summary] | [Expand] [Delete]
             android.widget.LinearLayout header = new android.widget.LinearLayout(ctx);
             header.setOrientation(android.widget.LinearLayout.HORIZONTAL);
             header.setGravity(android.view.Gravity.CENTER_VERTICAL);
 
-            // 0) Category accent rail: makes effect families recognizable at
-            // a glance while keeping the card quiet when it is bypassed.
+            // 0) Crisp 3dp rounded category accent bar
             android.view.View accentBar = new android.view.View(ctx);
-            accentBar.setBackgroundColor(withAlpha(accent,
-                    slot.enabled ? 0xFF : 0x40));
+            accentBar.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            accentBar.setBackground(fxAccentRailDrawable(slot.enabled, accent, density));
             int railW = Math.max(2, Math.round(3 * density));
-            int railH = Math.round(22 * density);
+            int railH = Math.round(24 * density);
             android.widget.LinearLayout.LayoutParams railLp =
                     new android.widget.LinearLayout.LayoutParams(railW, railH);
-            railLp.rightMargin = Math.round(9 * density);
+            railLp.rightMargin = 0;
             header.addView(accentBar, railLp);
 
-            // 1) Checkmark Enable/Disable Toggle
+            // 1) Clean circular Power / Enable Toggle
             TextView checkBtn = new TextView(ctx);
             checkBtn.setText(slot.enabled ? "✓" : "");
-            checkBtn.setTextSize(13f);
+            checkBtn.setTextSize(12.5f);
             checkBtn.setGravity(android.view.Gravity.CENTER);
-            checkBtn.setTextColor(slot.enabled ? 0xFFFF3B30 : 0x00000000);
+            checkBtn.setTextColor(slot.enabled ? 0xFF34D399 : 0x00000000);
             checkBtn.setBackground(fxToggleBackground(slot.enabled, accent,
                     density));
-            int chkSz = Math.round(24 * density);
+            checkBtn.setContentDescription(slot.enabled
+                    ? getString(R.string.a11y_fx_enabled, slot.type.title)
+                    : getString(R.string.a11y_fx_bypassed, slot.type.title));
+            checkBtn.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+                @Override
+                public void onInitializeAccessibilityNodeInfo(View host,
+                        android.view.accessibility.AccessibilityNodeInfo info) {
+                    super.onInitializeAccessibilityNodeInfo(host, info);
+                    info.setClassName(android.widget.CheckBox.class.getName());
+                    info.setCheckable(true);
+                    info.setChecked(slot.enabled);
+                }
+            });
+            int chkSz = Math.round(48 * density);
             android.widget.LinearLayout.LayoutParams chkLp =
                     new android.widget.LinearLayout.LayoutParams(chkSz, chkSz);
-            chkLp.rightMargin = Math.round(10 * density);
+            chkLp.rightMargin = 0;
+            PressAnim.applySoftWithRipple(checkBtn, 0.90f, R.drawable.ripple_circle);
             header.addView(checkBtn, chkLp);
 
-            // 2) Title + Collapsible Chevron Summary
+            // 2) Crisp White Title + Muted Silver Parameter Summary
             android.widget.LinearLayout titleCol = new android.widget.LinearLayout(ctx);
             titleCol.setOrientation(android.widget.LinearLayout.VERTICAL);
             TextView titleTv = new TextView(ctx);
             titleTv.setText(slot.type.title);
-            titleTv.setTextSize(13f);
-            titleTv.setMaxLines(1);
-            titleTv.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            titleTv.setTextColor(slot.enabled ? 0xFFF2F4F7 : 0xFF9AA3AF);
+            titleTv.setTextSize(13.5f);
+            titleTv.setTextColor(slot.enabled ? 0xFFF4F6FA : 0xFF98A2B3);
             titleTv.setTypeface(android.graphics.Typeface.create(
                     "sans-serif-medium", android.graphics.Typeface.NORMAL));
 
             TextView subTv = new TextView(ctx);
-            subTv.setText(formatSlotSubtitle(slot, dspConfig));
+            subTv.setText(formatSlotSubtitle(ctx, slot, dspConfig));
             subTv.setTextSize(10.5f);
-            subTv.setMaxLines(1);
+            subTv.setSingleLine(true);
             subTv.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            subTv.setTextColor(slot.enabled ? accent : withAlpha(accent, 0x66));
+            subTv.setTextColor(slot.enabled ? subEnabledColor : 0xFF949EB3);
+            subTv.setBackgroundResource(R.drawable.bg_fx_lcd_pill);
+            subTv.setPadding(Math.round(7 * density), Math.round(2 * density),
+                    Math.round(7 * density), Math.round(2 * density));
+            android.widget.LinearLayout.LayoutParams subLp =
+                    new android.widget.LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT);
+            subLp.topMargin = Math.round(4 * density);
             titleCol.addView(titleTv);
-            titleCol.addView(subTv);
+            titleCol.addView(subTv, subLp);
             header.addView(titleCol, new android.widget.LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-            // 3) Expand Button (opens this effect in its own full inspector)
+            // 3) Subtle Rounded Expand Button (opens full inspector)
             android.widget.ImageView expandBtn =
                     new android.widget.ImageView(ctx);
             expandBtn.setImageResource(R.drawable.ic_expand);
-            expandBtn.setColorFilter(0xFF9AA3AF);
-            expandBtn.setContentDescription("Expand effect");
-            int expandSz = Math.round(28 * density);
-            int expandPad = Math.round(6 * density);
+            expandBtn.setColorFilter(0xFF98A2B3);
+            expandBtn.setContentDescription(
+                    ctx.getString(R.string.fx_open_inspector, slot.type.title));
+            OptionsSheet.applyButtonRole(expandBtn);
+            int expandSz = Math.round(48 * density);
+            int expandPad = Math.round(15 * density);
+            expandBtn.setMinimumWidth(expandSz);
+            expandBtn.setMinimumHeight(expandSz);
             expandBtn.setPadding(expandPad, expandPad,
                     expandPad, expandPad);
-            expandBtn.setBackgroundResource(R.drawable.bg_round_btn);
+            expandBtn.setBackgroundResource(R.drawable.bg_fx_icon_btn);
+            PressAnim.applySoftWithRipple(expandBtn, 0.92f, R.drawable.ripple_rounded_8);
             android.widget.LinearLayout.LayoutParams expandLp =
                     new android.widget.LinearLayout.LayoutParams(
                             expandSz, expandSz);
-            expandLp.rightMargin = Math.round(2 * density);
+            expandLp.rightMargin = Math.round(5 * density);
             header.addView(expandBtn, expandLp);
 
-            // 4) Delete Button (removes effect from menu)
+            // 4) Subtle Rounded Delete Button (removes effect from rack)
             android.widget.ImageView delBtn = new android.widget.ImageView(ctx);
             delBtn.setImageResource(R.drawable.ic_trash);
-            delBtn.setColorFilter(0xFF9AA3AF);
-            int delSz = Math.round(28 * density);
-            int delPad = Math.round(5 * density);
+            delBtn.setColorFilter(0xFF98A2B3);
+            delBtn.setContentDescription(
+                    ctx.getString(R.string.fx_remove_effect, slot.type.title));
+            OptionsSheet.applyButtonRole(delBtn);
+            int delSz = Math.round(48 * density);
+            int delPad = Math.round(15 * density);
+            delBtn.setMinimumWidth(delSz);
+            delBtn.setMinimumHeight(delSz);
             delBtn.setPadding(delPad, delPad, delPad, delPad);
-            delBtn.setBackgroundResource(R.drawable.bg_round_btn);
+            delBtn.setBackgroundResource(R.drawable.bg_fx_icon_btn);
+            PressAnim.applySoftWithRipple(delBtn, 0.92f, R.drawable.ripple_rounded_8);
             header.addView(delBtn, new android.widget.LinearLayout.LayoutParams(delSz, delSz));
 
             pill.addView(header);
@@ -5501,7 +7851,9 @@ public class StudioFragment extends Fragment {
             descTv.setTextColor(0xFF8A93A0);
             descTv.setMaxLines(2);
             descTv.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            body.addView(descTv);
+            if (!compactFxCard) {
+                body.addView(descTv);
+            }
 
             TeleValue ctl = new TeleValue(ctx);
             ctl.setCaption(slot.type.paramLabel);
@@ -5522,12 +7874,6 @@ public class StudioFragment extends Fragment {
                     || dialMeta.isParamApplicable(dialId, slot.extraParams);
             ctl.setEnabled(primaryApplicable);
             ctl.setAlpha(primaryApplicable ? 1f : 0.35f);
-            android.widget.LinearLayout.LayoutParams ctlLp =
-                    new android.widget.LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.WRAP_CONTENT);
-            ctlLp.topMargin = Math.round(4 * density);
-            body.addView(ctl, ctlLp);
             pill.addView(body, bodyLp);
 
             final EqCurveView[] eqViewHolder = new EqCurveView[1];
@@ -5576,29 +7922,145 @@ public class StudioFragment extends Fragment {
                 if (dynViewHolder[0] != null) {
                     dynViewHolder[0].invalidate();
                 }
+                boolean stateChanged = !Boolean.valueOf(slot.enabled)
+                        .equals(pill.getTag(R.id.tag_fx_enabled));
+                pill.setTag(R.id.tag_fx_enabled, slot.enabled);
                 checkBtn.setText(slot.enabled ? "✓" : "");
-                checkBtn.setTextColor(slot.enabled
-                        ? 0xFFFF3B30 : 0x00000000);
-                checkBtn.setBackground(fxToggleBackground(slot.enabled,
-                        accent, density));
-                pill.setBackground(fxCardBackground(slot.enabled, accent,
-                        density));
-                accentBar.setBackgroundColor(withAlpha(accent,
-                        slot.enabled ? 0xFF : 0x40));
-                titleTv.setTextColor(slot.enabled ? 0xFFF2F4F7 : 0xFF9AA3AF);
-                subTv.setTextColor(slot.enabled ? accent
-                        : withAlpha(accent, 0x66));
-                subTv.setText(formatSlotSubtitle(slot, dspConfig));
+                checkBtn.setContentDescription(slot.enabled
+                        ? getString(R.string.a11y_fx_enabled, slot.type.title)
+                        : getString(R.string.a11y_fx_bypassed, slot.type.title));
+                int targetCheckCol = slot.enabled ? 0xFF34D399 : 0x00000000;
+                int targetTitleCol = slot.enabled ? 0xFFF4F6FA : 0xFF98A2B3;
+                int targetSubCol = slot.enabled ? subEnabledColor : 0xFF949EB3;
+                float targetPillAlpha = 1f;
+                if (stateChanged) {
+                    android.graphics.drawable.Drawable targetPillBg =
+                            fxCardBackground(slot.enabled, accent, density, false);
+                    android.graphics.drawable.Drawable targetChkBg =
+                            fxToggleBackground(slot.enabled, accent, density);
+                    android.graphics.drawable.Drawable targetRailBg =
+                            fxAccentRailDrawable(slot.enabled, accent, density);
+                    PressAnim.crossfadeBackground(pill, pill.getBackground(), targetPillBg, 180);
+                    PressAnim.crossfadeBackground(checkBtn, checkBtn.getBackground(), targetChkBg, 180);
+                    PressAnim.crossfadeBackground(accentBar, accentBar.getBackground(), targetRailBg, 180);
+                    PressAnim.animateTextColor(checkBtn, targetCheckCol, 180L);
+                    PressAnim.animateTextColor(titleTv, targetTitleCol, 180L);
+                    PressAnim.animateTextColor(subTv, targetSubCol, 180L);
+                    pill.animate().cancel();
+                    if (pill.isLaidOut() && PressAnim.areAnimatorsEnabled(ctx)) {
+                        pill.animate()
+                                .alpha(targetPillAlpha)
+                                .setDuration(180L)
+                                .setInterpolator(STUDIO_EASE_OUT)
+                                .start();
+                    } else {
+                        pill.setAlpha(targetPillAlpha);
+                    }
+                } else {
+                    subTv.setTextColor(targetSubCol);
+                }
+                subTv.setText(formatSlotSubtitle(ctx, slot, dspConfig));
                 paintEditorStrip();
                 paintFxPanelControls();
             };
 
+            // Interactive curve editors for the Stage 3 EQ family at the top
+            // of body (below descTv when shown) with compact heights.
+            boolean hasEqView = slot.type == DspChain.EffectType.PARAMETRIC_EQ6
+                    || slot.type == DspChain.EffectType.GRAPHIC_EQ
+                    || slot.type == DspChain.EffectType.FILTER_CURVE_EQ;
+            if (hasEqView) {
+                EqCurveView eqView;
+                if (slot.type == DspChain.EffectType.PARAMETRIC_EQ6) {
+                    eqView = new ParametricEqView(ctx, slot, onSlotMutated);
+                } else if (slot.type == DspChain.EffectType.GRAPHIC_EQ) {
+                    eqView = new GraphicEqView(ctx, slot, onSlotMutated);
+                } else {
+                    eqView = new FilterCurveEqView(ctx, slot, onSlotMutated);
+                }
+                eqViewHolder[0] = eqView;
+                int eqH = Math.round((wideCard ? 110 : (compactFxCard ? 66 : (phoneFxCompactMode ? 104 : 132))) * density);
+                android.widget.LinearLayout.LayoutParams eqLp =
+                        new android.widget.LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT, eqH);
+                eqLp.topMargin = Math.round(((compactFxCard || phoneFxCompactMode) ? 4 : 8) * density);
+                body.addView(eqView, eqLp);
+            }
+
+            // Dynamics card: interactive transfer curve and live gain
+            // reduction meter at the top of body with compact heights.
+            if (slot.type == DspChain.EffectType.COMPRESSOR
+                    || slot.type == DspChain.EffectType.DYNAMIC_COMPRESSOR
+                    || slot.type == DspChain.EffectType.MULTIBAND_COMPRESSOR) {
+                DynamicsGraphView dynView = new DynamicsGraphView(
+                        ctx, slot, onSlotMutated);
+                dynViewHolder[0] = dynView;
+                int dynH = Math.round((wideCard ? 110 : (compactFxCard ? 70 : (phoneFxCompactMode ? 108 : 140))) * density);
+                android.widget.LinearLayout.LayoutParams dynLp =
+                        new android.widget.LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT, dynH);
+                dynLp.topMargin = Math.round(((compactFxCard || phoneFxCompactMode) ? 4 : 8) * density);
+                body.addView(dynView, dynLp);
+            }
+
+            TeleValue mixCtl = new TeleValue(ctx);
+            mixCtl.setCaption(ctx.getString(R.string.fx_wet_dry_mix));
+            mixCtl.setCompact(true);
+            mixCtl.configure(0, 100, 5,
+                    Math.round(slot.wetDry * 100f), "%");
+            mixCtlHolder[0] = mixCtl;
+            mixCtl.setOnScrubListener(new TeleValue.OnScrubListener() {
+                @Override
+                public void onScrubValueChanged(int value) {
+                    slot.wetDry = value / 100f;
+                    onSlotMutated.run();
+                }
+
+                @Override
+                public void onScrubFinished(int value) {
+                    slot.wetDry = value / 100f;
+                    onSlotMutated.run();
+                }
+            });
+            mixCtl.setOnValueChanged(val -> {
+                slot.wetDry = val / 100f;
+                onSlotMutated.run();
+            });
+
+            if (wideCard && !compactFxCard) {
+                android.widget.LinearLayout primaryRow = new android.widget.LinearLayout(ctx);
+                primaryRow.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+                primaryRow.setBaselineAligned(false);
+                android.widget.LinearLayout.LayoutParams ctlLp =
+                        new android.widget.LinearLayout.LayoutParams(
+                                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                android.widget.LinearLayout.LayoutParams mixLp =
+                        new android.widget.LinearLayout.LayoutParams(
+                                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                mixLp.leftMargin = Math.round(10 * density);
+                primaryRow.addView(ctl, ctlLp);
+                primaryRow.addView(mixCtl, mixLp);
+                android.widget.LinearLayout.LayoutParams pRowLp =
+                        new android.widget.LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT);
+                pRowLp.topMargin = Math.round(6 * density);
+                body.addView(primaryRow, pRowLp);
+            } else {
+                android.widget.LinearLayout.LayoutParams ctlLp =
+                        new android.widget.LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT);
+                ctlLp.topMargin = Math.round(4 * density);
+                body.addView(ctl, ctlLp);
+            }
+
             if (supportsNoiseProfile(slot.type)) {
                 TextView profileTv = new TextView(ctx);
                 profileTv.setText(slot.noiseProfile != null
-                        ? "Noise profile: learned ("
-                                + slot.noiseProfile.length + " bins)"
-                        : "Noise profile: adaptive — select noise, then Learn");
+                        ? getString(R.string.fx_noise_profile_learned,
+                                slot.noiseProfile.length)
+                        : getString(R.string.fx_noise_profile_adaptive));
                 profileTv.setTextSize(10.5f);
                 profileTv.setTextColor(slot.noiseProfile != null
                         ? 0xFF34C759 : 0xFF8A93A0);
@@ -5614,7 +8076,7 @@ public class StudioFragment extends Fragment {
                 profileOps.setOrientation(
                         android.widget.LinearLayout.HORIZONTAL);
                 TextView learnBtn = makeFxChip(ctx,
-                        "Learn from selection", density);
+                        getString(R.string.fx_learn_from_selection), density);
                 learnBtn.setTag(FX_LEARN_TAG);
                 styleFxLearnChip(learnBtn);
                 learnBtn.setOnClickListener(v ->
@@ -5622,7 +8084,7 @@ public class StudioFragment extends Fragment {
                 profileOps.addView(learnBtn);
                 if (slot.noiseProfile != null) {
                     TextView clearProfileBtn = makeFxChip(ctx,
-                            "Clear profile", density);
+                            getString(R.string.fx_clear_profile), density);
                     clearProfileBtn.setOnClickListener(v -> {
                         slot.noiseProfile = null;
                         onSlotMutated.run();
@@ -5638,57 +8100,64 @@ public class StudioFragment extends Fragment {
                 body.addView(profileOps, profileOpsLp);
             }
 
-            // Interactive curve editors for the Stage 3 EQ family: drag the
-            // response directly on the canvas (bands, sliders or curve nodes).
-            boolean hasEqView = slot.type == DspChain.EffectType.PARAMETRIC_EQ6
-                    || slot.type == DspChain.EffectType.GRAPHIC_EQ
-                    || slot.type == DspChain.EffectType.FILTER_CURVE_EQ;
-            if (hasEqView) {
-                EqCurveView eqView;
-                if (slot.type == DspChain.EffectType.PARAMETRIC_EQ6) {
-                    eqView = new ParametricEqView(ctx, slot, onSlotMutated);
-                } else if (slot.type == DspChain.EffectType.GRAPHIC_EQ) {
-                    eqView = new GraphicEqView(ctx, slot, onSlotMutated);
-                } else {
-                    eqView = new FilterCurveEqView(ctx, slot, onSlotMutated);
-                }
-                eqViewHolder[0] = eqView;
-                android.widget.LinearLayout.LayoutParams eqLp =
-                        new android.widget.LinearLayout.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                Math.round(132 * density));
-                eqLp.topMargin = Math.round(8 * density);
-                body.addView(eqView, eqLp);
-            }
-
-            // Dynamics card: interactive transfer curve and live gain
-            // reduction meter for Compressor Pro, Compressor and Multiband.
-            if (slot.type == DspChain.EffectType.COMPRESSOR
-                    || slot.type == DspChain.EffectType.DYNAMIC_COMPRESSOR
-                    || slot.type == DspChain.EffectType.MULTIBAND_COMPRESSOR) {
-                DynamicsGraphView dynView = new DynamicsGraphView(
-                        ctx, slot, onSlotMutated);
-                dynViewHolder[0] = dynView;
-                android.widget.LinearLayout.LayoutParams dynLp =
-                        new android.widget.LinearLayout.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                Math.round(140 * density));
-                dynLp.topMargin = Math.round(8 * density);
-                body.addView(dynView, dynLp);
-            }
-
             checkBtn.setOnClickListener(v -> {
                 slot.enabled = !slot.enabled;
                 onSlotMutated.run();
-                rebuildFxRackList();
+                PressAnim.nudge(checkBtn, 1.12f);
             });
 
-            titleCol.setOnClickListener(v -> {
+            androidx.core.view.ViewCompat.setAccessibilityDelegate(header,
+                    new androidx.core.view.AccessibilityDelegateCompat() {
+                        @Override
+                        public void onInitializeAccessibilityNodeInfo(
+                                @NonNull View host,
+                                @NonNull androidx.core.view.accessibility.AccessibilityNodeInfoCompat info) {
+                            super.onInitializeAccessibilityNodeInfo(host, info);
+                            info.setClassName(android.widget.Button.class.getName());
+                            info.setStateDescription(expandedStateDescription(ctx, slot.expanded));
+                            info.addAction(
+                                    new androidx.core.view.accessibility.AccessibilityNodeInfoCompat.AccessibilityActionCompat(
+                                            androidx.core.view.accessibility.AccessibilityNodeInfoCompat.ACTION_CLICK,
+                                            ctx.getString(slot.expanded
+                                                    ? R.string.fx_collapse_effect
+                                                    : R.string.fx_expand_effect,
+                                                    slot.type.title)));
+                            if (slot.expanded) {
+                                info.addAction(androidx.core.view.accessibility.AccessibilityNodeInfoCompat
+                                        .AccessibilityActionCompat.ACTION_COLLAPSE);
+                            } else {
+                                info.addAction(androidx.core.view.accessibility.AccessibilityNodeInfoCompat
+                                        .AccessibilityActionCompat.ACTION_EXPAND);
+                            }
+                        }
+
+                        @Override
+                        public boolean performAccessibilityAction(
+                                @NonNull View host, int action, @Nullable Bundle args) {
+                            if (action == androidx.core.view.accessibility.AccessibilityNodeInfoCompat.ACTION_EXPAND
+                                    || action == androidx.core.view.accessibility.AccessibilityNodeInfoCompat.ACTION_COLLAPSE) {
+                                return host.performClick();
+                            }
+                            return super.performAccessibilityAction(host, action, args);
+                        }
+                    });
+            androidx.core.view.ViewCompat.setStateDescription(
+                    header, expandedStateDescription(ctx, slot.expanded));
+            header.setOnClickListener(v -> {
+                beginPanelTransition(fxListContainer, 280L);
                 slot.expanded = !slot.expanded;
+                body.animate().cancel();
+                body.setAlpha(1f);
                 body.setVisibility(slot.expanded ? View.VISIBLE : View.GONE);
+                androidx.core.view.ViewCompat.setStateDescription(
+                        header, expandedStateDescription(ctx, slot.expanded));
                 dspConfig.save(ctx);
-                subTv.setText(formatSlotSubtitle(slot, dspConfig));
+                subTv.setText(formatSlotSubtitle(ctx, slot, dspConfig));
+                if (fxScroll != null) {
+                    fxScroll.post(() -> syncScrollFades(fxScroll, fxFadeTop, fxFadeBottom));
+                }
             });
+            PressAnim.applySoftWithRipple(header, 0.985f, R.drawable.ripple_rounded_10);
 
             expandBtn.setOnClickListener(v -> showEffectDetailModal(slot));
 
@@ -5697,12 +8166,14 @@ public class StudioFragment extends Fragment {
                 dspBakedToRaw = false;
                 dspSubRangeBaked = false;
                 fxAdvancedOpen.remove(slot);
+                fxCompactOptionsOpen.remove(slot);
                 dspConfig.removeSlot(slot);
                 dspConfig.save(ctx);
                 if (livePreviewDsp != null) {
                     livePreviewDsp.updateConfig(dspConfig);
                 }
                 refreshFxPreviewPeaks();
+                beginPanelTransition(fxListContainer, 380L);
                 rebuildFxRackList();
                 paintEditorStrip();
                 paintFxPanelControls();
@@ -5742,7 +8213,10 @@ public class StudioFragment extends Fragment {
                             ? (value > 0) : (value != slot.type.defaultVal);
                     if (!slot.enabled && engages) slot.enabled = true;
                     onSlotMutated.run();
-                    rebuildFxRackList();
+                    if (slot.type == DspChain.EffectType.CHANGE_TEMPO
+                            || slot.type == DspChain.EffectType.CHANGE_SPEED_AND_PITCH) {
+                        rebuildFxRackList();
+                    }
                 }
             };
             ctl.setOnScrubListener(scrub);
@@ -5753,7 +8227,10 @@ public class StudioFragment extends Fragment {
                         ? (val > 0) : (val != slot.type.defaultVal);
                 if (!slot.enabled && engages) slot.enabled = true;
                 onSlotMutated.run();
-                rebuildFxRackList();
+                if (slot.type == DspChain.EffectType.CHANGE_TEMPO
+                        || slot.type == DspChain.EffectType.CHANGE_SPEED_AND_PITCH) {
+                    rebuildFxRackList();
+                }
             });
 
             // ---- Inspector extras: ordering, blend, reset, extra params ----
@@ -5768,13 +8245,25 @@ public class StudioFragment extends Fragment {
                             ViewGroup.LayoutParams.WRAP_CONTENT);
             opsLp.topMargin = Math.round(8 * density);
 
-            TextView upBtn = makeFxChip(ctx, "↑ Move Up", density);
-            TextView downBtn = makeFxChip(ctx, "↓ Move Down", density);
-            TextView resetBtn = makeFxChip(ctx, "Reset", density);
+            TextView upBtn = makeFxChip(ctx, getString(R.string.fx_move_up), density);
+            upBtn.setContentDescription(getString(R.string.fx_move_up_a11y));
+            TextView downBtn = makeFxChip(ctx, getString(R.string.fx_move_down), density);
+            downBtn.setContentDescription(getString(R.string.fx_move_down_a11y));
+            TextView resetBtn = makeFxChip(ctx, getString(R.string.fx_reset), density);
             ops.addView(upBtn);
             ops.addView(downBtn);
             ops.addView(resetBtn);
-            body.addView(ops, opsLp);
+            if (!compactFxCard) {
+                body.addView(ops, opsLp);
+                if (!wideCard) {
+                    android.widget.LinearLayout.LayoutParams mixLp =
+                            new android.widget.LinearLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.WRAP_CONTENT);
+                    mixLp.topMargin = Math.round(6 * density);
+                    body.addView(mixCtl, mixLp);
+                }
+            }
 
             boolean canUp = slotIdx > 0;
             boolean canDown = slotIdx < dspConfig.slots.size() - 1;
@@ -5788,6 +8277,7 @@ public class StudioFragment extends Fragment {
                         dspConfig.slots.remove(slotIdx);
                 dspConfig.slots.add(slotIdx - 1, moved);
                 onSlotMutated.run();
+                beginPanelTransition(fxListContainer, 380L);
                 rebuildFxRackList();
             });
             downBtn.setOnClickListener(v -> {
@@ -5796,6 +8286,7 @@ public class StudioFragment extends Fragment {
                         dspConfig.slots.remove(slotIdx);
                 dspConfig.slots.add(slotIdx + 1, moved);
                 onSlotMutated.run();
+                beginPanelTransition(fxListContainer, 380L);
                 rebuildFxRackList();
             });
             resetBtn.setOnClickListener(v -> {
@@ -5804,45 +8295,9 @@ public class StudioFragment extends Fragment {
                 slot.extraParams.clear();
                 slot.noiseProfile = null;
                 onSlotMutated.run();
+                beginPanelTransition(fxListContainer, 380L);
                 rebuildFxRackList();
             });
-
-            {
-                TextView mixCaption = new TextView(ctx);
-                mixCaption.setText("Wet-Dry Mix");
-                mixCaption.setTextSize(10.5f);
-                mixCaption.setTextColor(0xFF8A93A0);
-                body.addView(mixCaption);
-
-                TeleValue mixCtl = new TeleValue(ctx);
-                mixCtl.setCompact(true);
-                mixCtl.configure(0, 100, 5,
-                        Math.round(slot.wetDry * 100f), "%");
-                mixCtlHolder[0] = mixCtl;
-                android.widget.LinearLayout.LayoutParams mixLp =
-                        new android.widget.LinearLayout.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                ViewGroup.LayoutParams.WRAP_CONTENT);
-                mixLp.topMargin = Math.round(4 * density);
-                body.addView(mixCtl, mixLp);
-                mixCtl.setOnScrubListener(new TeleValue.OnScrubListener() {
-                    @Override
-                    public void onScrubValueChanged(int value) {
-                        slot.wetDry = value / 100f;
-                        onSlotMutated.run();
-                    }
-
-                    @Override
-                    public void onScrubFinished(int value) {
-                        slot.wetDry = value / 100f;
-                        onSlotMutated.run();
-                    }
-                });
-                mixCtl.setOnValueChanged(val -> {
-                    slot.wetDry = val / 100f;
-                    onSlotMutated.run();
-                });
-            }
 
             // Secondary processor parameters, laid out two per row so the
             // dense Pro cards stay readable on narrow phones. The legacy
@@ -5874,8 +8329,22 @@ public class StudioFragment extends Fragment {
                                 ? slot.extraParams.get(param.id)
                                 : param.defaultRaw;
                         final boolean on = rawBool != 0;
-                        b.setText(param.name + ": "
-                                + (on ? "On" : "Off"));
+                        b.setText(getString(
+                                on ? R.string.fx_param_bool_on
+                                        : R.string.fx_param_bool_off,
+                                param.name));
+                        androidx.core.view.ViewCompat.setAccessibilityDelegate(b,
+                                new androidx.core.view.AccessibilityDelegateCompat() {
+                                    @Override
+                                    public void onInitializeAccessibilityNodeInfo(
+                                            @NonNull View host,
+                                            @NonNull androidx.core.view.accessibility.AccessibilityNodeInfoCompat info) {
+                                        super.onInitializeAccessibilityNodeInfo(host, info);
+                                        info.setClassName(android.widget.Switch.class.getName());
+                                        info.setCheckable(true);
+                                        info.setChecked(on);
+                                    }
+                                });
                         boolean boolApplicable = meta.isParamApplicable(
                                 param.id, slot.extraParams);
                         b.setEnabled(boolApplicable);
@@ -5917,8 +8386,8 @@ public class StudioFragment extends Fragment {
                                 slot.extraParams.containsKey(param.id)
                                         ? slot.extraParams.get(param.id)
                                         : param.defaultRaw);
-                        eChip.setText(param.name + ": "
-                                + param.getEnumLabel(curIdx));
+                        eChip.setText(ctx.getString(R.string.fx_param_value_fmt,
+                                param.name, param.getEnumLabel(curIdx)));
                         boolean enumApplicable = meta.isParamApplicable(
                                 param.id, slot.extraParams);
                         eChip.setEnabled(enumApplicable);
@@ -6014,7 +8483,91 @@ public class StudioFragment extends Fragment {
                     secondaryViews.add(pc);
                 }
             }
-            if (hasEqView && !secondaryViews.isEmpty()) {
+            if (compactFxCard) {
+                final android.widget.LinearLayout compactOptionsBox =
+                        new android.widget.LinearLayout(ctx);
+                compactOptionsBox.setOrientation(android.widget.LinearLayout.VERTICAL);
+                final boolean optionsOpen = fxCompactOptionsOpen.contains(slot);
+                compactOptionsBox.setVisibility(optionsOpen ? View.VISIBLE : View.GONE);
+
+                android.widget.LinearLayout.LayoutParams cDescLp =
+                        new android.widget.LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT);
+                cDescLp.topMargin = Math.round(6 * density);
+                compactOptionsBox.addView(descTv, cDescLp);
+                compactOptionsBox.addView(ops, opsLp);
+                android.widget.LinearLayout.LayoutParams cMixLp =
+                        new android.widget.LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT);
+                cMixLp.topMargin = Math.round(6 * density);
+                compactOptionsBox.addView(mixCtl, cMixLp);
+                addFxExtraGrid(compactOptionsBox, secondaryViews, density, false);
+
+                final TextView optionsToggle = makeFxChip(ctx,
+                        getString(optionsOpen ? R.string.fx_options_collapse : R.string.fx_options_expand),
+                        density);
+                optionsToggle.setContentDescription(ctx.getString(R.string.fx_options_toggle));
+                android.widget.LinearLayout.LayoutParams optLp =
+                        new android.widget.LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT);
+                optLp.topMargin = Math.round(6 * density);
+                body.addView(optionsToggle, optLp);
+                body.addView(compactOptionsBox);
+                androidx.core.view.ViewCompat.setAccessibilityDelegate(optionsToggle,
+                        new androidx.core.view.AccessibilityDelegateCompat() {
+                            @Override
+                            public void onInitializeAccessibilityNodeInfo(
+                                    @NonNull View host,
+                                    @NonNull androidx.core.view.accessibility.AccessibilityNodeInfoCompat info) {
+                                super.onInitializeAccessibilityNodeInfo(host, info);
+                                info.setClassName(android.widget.Button.class.getName());
+                                boolean exp = fxCompactOptionsOpen.contains(slot);
+                                info.setStateDescription(expandedStateDescription(ctx, exp));
+                                if (exp) {
+                                    info.addAction(androidx.core.view.accessibility.AccessibilityNodeInfoCompat
+                                            .AccessibilityActionCompat.ACTION_COLLAPSE);
+                                } else {
+                                    info.addAction(androidx.core.view.accessibility.AccessibilityNodeInfoCompat
+                                            .AccessibilityActionCompat.ACTION_EXPAND);
+                                }
+                            }
+
+                            @Override
+                            public boolean performAccessibilityAction(
+                                    @NonNull View host, int action, @Nullable Bundle args) {
+                                if (action == androidx.core.view.accessibility.AccessibilityNodeInfoCompat.ACTION_EXPAND
+                                        || action == androidx.core.view.accessibility.AccessibilityNodeInfoCompat.ACTION_COLLAPSE) {
+                                    return host.performClick();
+                                }
+                                return super.performAccessibilityAction(host, action, args);
+                            }
+                        });
+                androidx.core.view.ViewCompat.setStateDescription(
+                        optionsToggle, expandedStateDescription(ctx, optionsOpen));
+                optionsToggle.setOnClickListener(v -> {
+                    beginPanelTransition(fxListContainer, 260L);
+                    boolean show = compactOptionsBox.getVisibility() != View.VISIBLE;
+                    compactOptionsBox.animate().cancel();
+                    compactOptionsBox.setAlpha(1f);
+                    compactOptionsBox.setVisibility(show ? View.VISIBLE : View.GONE);
+                    if (show) {
+                        fxCompactOptionsOpen.add(slot);
+                    } else {
+                        fxCompactOptionsOpen.remove(slot);
+                    }
+                    optionsToggle.setText(getString(show ? R.string.fx_options_collapse : R.string.fx_options_expand));
+                    optionsToggle.setContentDescription(ctx.getString(R.string.fx_options_toggle));
+                    androidx.core.view.ViewCompat.setStateDescription(
+                            optionsToggle, expandedStateDescription(ctx, show));
+                    syncScrollFades(fxScroll, fxFadeTop, fxFadeBottom);
+                    if (fxScroll != null) {
+                        fxScroll.post(() -> syncScrollFades(fxScroll, fxFadeTop, fxFadeBottom));
+                    }
+                });
+            } else if (hasEqView && !secondaryViews.isEmpty()) {
                 // The curve canvas is the primary EQ editor; its numeric
                 // frequency/gain/Q parameters stay one tap away instead of
                 // forming a wall of steppers under the graph.
@@ -6024,12 +8577,12 @@ public class StudioFragment extends Fragment {
                 final boolean advancedOpen = fxAdvancedOpen.contains(slot);
                 advancedBox.setVisibility(advancedOpen
                         ? View.VISIBLE : View.GONE);
-                addFxExtraGrid(advancedBox, secondaryViews, density);
+                addFxExtraGrid(advancedBox, secondaryViews, density, wideCard);
 
                 final TextView advancedToggle = makeFxChip(ctx,
-                        advancedOpen ? "Hide advanced controls"
-                                : "Show advanced controls ("
-                                        + secondaryViews.size() + ")",
+                        advancedOpen ? getString(R.string.fx_hide_advanced_controls)
+                                : getString(R.string.fx_show_advanced_controls,
+                                        secondaryViews.size()),
                         density);
                 android.widget.LinearLayout.LayoutParams advLp =
                         new android.widget.LinearLayout.LayoutParams(
@@ -6038,8 +8591,13 @@ public class StudioFragment extends Fragment {
                 advLp.topMargin = Math.round(6 * density);
                 body.addView(advancedToggle, advLp);
                 body.addView(advancedBox);
+                applyExpandableToggleA11y(advancedToggle,
+                        () -> fxAdvancedOpen.contains(slot));
                 advancedToggle.setOnClickListener(v -> {
+                    beginPanelTransition(fxListContainer, 260L);
                     boolean show = advancedBox.getVisibility() != View.VISIBLE;
+                    advancedBox.animate().cancel();
+                    advancedBox.setAlpha(1f);
                     advancedBox.setVisibility(show ? View.VISIBLE : View.GONE);
                     if (show) {
                         fxAdvancedOpen.add(slot);
@@ -6047,36 +8605,22 @@ public class StudioFragment extends Fragment {
                         fxAdvancedOpen.remove(slot);
                     }
                     advancedToggle.setText(show
-                            ? "Hide advanced controls"
-                            : "Show advanced controls (" + secondaryViews.size() + ")");
+                            ? getString(R.string.fx_hide_advanced_controls)
+                            : getString(R.string.fx_show_advanced_controls,
+                                    secondaryViews.size()));
+                    androidx.core.view.ViewCompat.setStateDescription(advancedToggle,
+                            show ? getString(R.string.a11y_expanded)
+                                    : getString(R.string.a11y_collapsed));
+                    if (fxScroll != null) {
+                        fxScroll.post(() -> syncScrollFades(fxScroll, fxFadeTop, fxFadeBottom));
+                    }
                 });
             } else {
-                addFxExtraGrid(body, secondaryViews, density);
+                addFxExtraGrid(body, secondaryViews, density, wideCard);
             }
 
-            if (columns != null) {
-                int bestCol = 0;
-                for (int c = 1; c < fxColumns; c++) {
-                    if (colHeights[c] < colHeights[bestCol]) {
-                        bestCol = c;
-                    }
-                }
-                if (columns[bestCol].getChildCount() > 0) {
-                    pillLp.topMargin = gap;
-                }
-                columns[bestCol].addView(pill, pillLp);
-                int est = 1;
-                if (slot.expanded) {
-                    boolean hasGraph = hasEqView
-                            || slot.type == DspChain.EffectType.COMPRESSOR
-                            || slot.type == DspChain.EffectType.DYNAMIC_COMPRESSOR
-                            || slot.type == DspChain.EffectType.MULTIBAND_COMPRESSOR;
-                    est = hasGraph ? 6 : 2 + ((secondaryViews.size() + 1) / 2);
-                }
-                colHeights[bestCol] += est;
-            } else {
-                fxListContainer.addView(pill, pillLp);
-            }
+            pillLp.topMargin = fxListContainer.getChildCount() > 0 ? Math.round(8 * density) : 0;
+            fxListContainer.addView(pill, pillLp);
         }
 
         // Bottom action row: split horizontally into "+ Add Effect" and "Delete All"
@@ -6088,54 +8632,58 @@ public class StudioFragment extends Fragment {
                 new android.widget.LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT);
-        actionRowLp.topMargin = Math.round(8 * density);
+        boolean compactFooter = compactFxLayoutApplied
+                || (studioSideInspector == null && getResources().getConfiguration().screenHeightDp < 600);
+        actionRowLp.topMargin = Math.round((compactFooter ? 4 : 8) * density);
 
-        int addPad = Math.round(9 * density);
+        int addPadH = Math.round(12 * density);
+        int addPadV = Math.round((compactFooter ? 6 : 10) * density);
         TextView addBtn = new TextView(ctx);
-        addBtn.setText("+ Add Effect");
+        addBtn.setText(getString(R.string.fx_add_effect_btn));
+        addBtn.setContentDescription(getString(R.string.fx_add_effect));
         addBtn.setTextSize(12.5f);
-        addBtn.setSingleLine(true);
-        addBtn.setEllipsize(android.text.TextUtils.TruncateAt.END);
         addBtn.setTypeface(android.graphics.Typeface.create(
                 "sans-serif-medium", android.graphics.Typeface.NORMAL));
         addBtn.setGravity(android.view.Gravity.CENTER);
-        addBtn.setTextColor(0xFFF2F4F7);
-        addBtn.setBackgroundResource(R.drawable.bg_btn_ghost);
-        addBtn.setPadding(addPad, addPad, addPad, addPad);
+        addBtn.setTextColor(0xFFF4F6FA);
+        addBtn.setBackgroundResource(R.drawable.bg_fx_add_btn);
+        addBtn.setPadding(addPadH, addPadV, addPadH, addPadV);
+        addBtn.setMinHeight(Math.round(48 * density));
+        OptionsSheet.applyButtonRole(addBtn);
         android.widget.LinearLayout.LayoutParams addLp =
                 new android.widget.LinearLayout.LayoutParams(
-                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f);
-        addLp.rightMargin = Math.round(4 * density);
-        PressAnim.applySoft(addBtn, 0.96f);
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.45f);
+        addLp.rightMargin = Math.round(6 * density);
+        PressAnim.applySoftWithRipple(addBtn, 0.96f, R.drawable.ripple_rounded_14);
         addBtn.setOnClickListener(v -> showAddEffectSearchDialog());
         bottomActionRow.addView(addBtn, addLp);
 
         TextView deleteAllBtn = new TextView(ctx);
-        deleteAllBtn.setText("Delete All");
-        deleteAllBtn.setTextSize(12.5f);
-        deleteAllBtn.setSingleLine(true);
-        deleteAllBtn.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        deleteAllBtn.setText(getString(R.string.fx_delete_all));
+        deleteAllBtn.setTextSize(12f);
         deleteAllBtn.setTypeface(android.graphics.Typeface.create(
                 "sans-serif-medium", android.graphics.Typeface.NORMAL));
         deleteAllBtn.setGravity(android.view.Gravity.CENTER);
         boolean hasAnySlots = !dspConfig.slots.isEmpty();
-        deleteAllBtn.setTextColor(hasAnySlots ? 0xFFFF453A : 0xFF5D6672);
+        deleteAllBtn.setTextColor(hasAnySlots ? 0xFFE56B6F : 0xFF5D6672);
         deleteAllBtn.setBackgroundColor(0x00000000);
-        deleteAllBtn.setPadding(addPad, addPad, addPad, addPad);
+        deleteAllBtn.setPadding(addPadV, addPadV, addPadV, addPadV);
+        deleteAllBtn.setMinHeight(Math.round(48 * density));
+        OptionsSheet.applyButtonRole(deleteAllBtn);
         deleteAllBtn.setEnabled(hasAnySlots);
-        deleteAllBtn.setClickable(hasAnySlots);
-        deleteAllBtn.setAlpha(hasAnySlots ? 1f : 0.4f);
+        deleteAllBtn.setAlpha(hasAnySlots ? 0.92f : 0.38f);
         android.widget.LinearLayout.LayoutParams delAllLp =
                 new android.widget.LinearLayout.LayoutParams(
-                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.85f);
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.55f);
         delAllLp.leftMargin = Math.round(4 * density);
-        PressAnim.applySoft(deleteAllBtn, 0.96f);
+        PressAnim.applySoftWithRipple(deleteAllBtn, 0.96f, R.drawable.ripple_rounded_14);
         deleteAllBtn.setOnClickListener(v -> {
             if (dspConfig == null || dspConfig.slots.isEmpty()) return;
+            OptionsSheet.setAnchorView(getView());
             OptionsSheet.showConfirm(requireContext(),
-                    "Delete all effects?",
-                    "Remove all currently added effects from the rack?",
-                    "Delete All",
+                    getString(R.string.fx_delete_all_title),
+                    getString(R.string.fx_delete_all_msg),
+                    getString(R.string.fx_delete_all),
                     R.drawable.ic_trash,
                     true,
                     () -> {
@@ -6144,20 +8692,26 @@ public class StudioFragment extends Fragment {
                         dspBakedToRaw = false;
                         dspSubRangeBaked = false;
                         fxAdvancedOpen.clear();
+                        fxCompactOptionsOpen.clear();
                         dspConfig.clearRack();
                         dspConfig.save(requireContext());
                         if (livePreviewDsp != null) {
                             livePreviewDsp.updateConfig(dspConfig);
                         }
                         refreshFxPreviewPeaks();
+                        beginPanelTransition(fxListContainer, 380L);
                         rebuildFxRackList();
                         paintEditorStrip();
                         paintFxPanelControls();
                     });
         });
+        deleteAllBtn.setClickable(hasAnySlots);
         bottomActionRow.addView(deleteAllBtn, delAllLp);
         if (fxFooter != null) fxFooter.addView(bottomActionRow, actionRowLp);
         else fxListContainer.addView(bottomActionRow, actionRowLp);
+        if (fxScroll != null) {
+            fxScroll.post(() -> syncScrollFades(fxScroll, fxFadeTop, fxFadeBottom));
+        }
     }
 
     /**
@@ -6166,13 +8720,26 @@ public class StudioFragment extends Fragment {
      * control (or an odd tail) still gets the full width.
      */
     private void addFxExtraGrid(android.widget.LinearLayout body,
-                                java.util.List<View> views, float density) {
+                                java.util.List<View> views, float density,
+                                boolean wideCard) {
         if (body == null || views == null || views.isEmpty()) return;
         Context ctx = requireContext();
-        int gap = Math.round(5 * density);
+        if (compactFxCard) {
+            for (int i = 0; i < views.size(); i++) {
+                android.widget.LinearLayout.LayoutParams lp =
+                        new android.widget.LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT);
+                lp.topMargin = Math.round(4 * density);
+                body.addView(views.get(i), lp);
+            }
+            return;
+        }
+        int gap = Math.round((wideCard ? 10 : 5) * density);
         for (int i = 0; i < views.size(); i += 2) {
             android.widget.LinearLayout row = new android.widget.LinearLayout(ctx);
             row.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+            row.setBaselineAligned(false);
             boolean pair = i + 1 < views.size();
             android.widget.LinearLayout.LayoutParams lp =
                     new android.widget.LinearLayout.LayoutParams(
@@ -6184,6 +8751,13 @@ public class StudioFragment extends Fragment {
                                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
                 rp.leftMargin = gap;
                 row.addView(views.get(i + 1), rp);
+            } else if (wideCard) {
+                android.widget.Space spacer = new android.widget.Space(ctx);
+                android.widget.LinearLayout.LayoutParams sp =
+                        new android.widget.LinearLayout.LayoutParams(
+                                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                sp.leftMargin = gap;
+                row.addView(spacer, sp);
             }
             android.widget.LinearLayout.LayoutParams rowLp =
                     new android.widget.LinearLayout.LayoutParams(
@@ -6197,11 +8771,12 @@ public class StudioFragment extends Fragment {
     /** Dropdown menu of premade presets (templates of effects and their settings). */
     private int fxPresetIcon(DspChain.Preset p) {
         switch (p) {
-            case VOICE_POLISH: return R.drawable.ic_mic;
-            case PODCAST_BROADCAST: return R.drawable.ic_sliders;
-            case WARM_VOCAL: return R.drawable.ic_heart;
-            case CRISP_CLARITY: return R.drawable.ic_star;
-            case CLEAR_ALL: return R.drawable.ic_close;
+            case VOICE_POLISH: return R.drawable.ic_preset_voice_polish;
+            case PODCAST_BROADCAST: return R.drawable.ic_preset_podcast;
+            case NOISY_ROOM: return R.drawable.ic_preset_noisy_room;
+            case WARM_VOCAL: return R.drawable.ic_preset_warm_vocal;
+            case CRISP_CLARITY: return R.drawable.ic_preset_crisp;
+            case CLEAR_ALL: return R.drawable.ic_preset_flat;
             default: return R.drawable.ic_edit_fx;
         }
     }
@@ -6209,70 +8784,84 @@ public class StudioFragment extends Fragment {
     private void showAnalysisToolsMenu() {
         if (!isAdded()) return;
         List<OptionsSheet.Item> items = new ArrayList<>();
-        items.add(OptionsSheet.Item.detail(R.drawable.ic_wave,
-                "Plot Spectrum", "Peak frequency, note and FFT size", false,
+        items.add(OptionsSheet.Item.detail(R.drawable.ic_analyzer_spectrum,
+                getString(R.string.analyzer_plot_spectrum),
+                getString(R.string.analyzer_plot_spectrum_sub), false,
                 () -> analyzeRegion(true)));
-        items.add(OptionsSheet.Item.detail(R.drawable.ic_sliders,
-                "Audio Diagnostics", "Peak, RMS, LUFS, DC and clipping", false,
+        items.add(OptionsSheet.Item.detail(R.drawable.ic_analyzer_diagnostics,
+                getString(R.string.analyzer_diagnostics),
+                getString(R.string.analyzer_diagnostics_sub), false,
                 () -> analyzeRegion(false)));
-        OptionsSheet.showOptions(requireContext(), "Audio Analyzers",
-                "Uses the selection, or 65,536 frames around the playhead",
+        OptionsSheet.setAnchorView(getView());
+        OptionsSheet.showOptions(requireContext(),
+                getString(R.string.analyzer_sheet_title),
+                getString(R.string.analyzer_sheet_sub),
                 items);
     }
 
     private void analyzeRegion(boolean spectrum) {
-        if (!isAdded() || engine == null) return;
+        if (!isAdded() || engine == null || isStudioRawBusy()) return;
         final File raw = engine.rawFile;
-        if (raw == null || !raw.exists()) {
-            Toast.makeText(requireContext(), "No audio loaded",
+        if (raw == null) {
+            Toast.makeText(requireContext(), getString(R.string.err_no_audio_loaded),
                     Toast.LENGTH_SHORT).show();
             return;
         }
-        final long startFrame;
-        final long endFrame;
-        final int sampleRate;
-        final int channels;
-        try {
-            FormatConverter.WavInfo info = FormatConverter.readFloatWav(raw);
-            channels = Math.max(1, info.channels);
-            sampleRate = info.sampleRate > 0
-                    ? info.sampleRate : RecordingEngine.SAMPLE_RATE;
-            long totalFrames = info.dataBytes / 4L / channels;
-            long start;
-            long end;
-            if (waveform != null && waveform.hasSelection()) {
-                start = Math.round(waveform.selectionStartFraction()
-                        * totalFrames);
-                end = Math.round(waveform.selectionEndFraction() * totalFrames);
-            } else {
-                long cursor = Math.max(0L,
-                        Math.min(totalFrames, engine.cursorFrames()));
-                start = Math.max(0L, cursor - 32768L);
-                end = Math.min(totalFrames, start + 65536L);
-            }
-            start = Math.max(0L, Math.min(totalFrames, start));
-            end = Math.max(start, Math.min(totalFrames, end));
-            long maxFrames = 65536L;
-            if (end - start > maxFrames) {
-                long mid = start + (end - start) / 2L;
-                start = Math.max(start, mid - maxFrames / 2L);
-                end = Math.min(end, start + maxFrames);
-            }
-            if (end <= start) {
-                Toast.makeText(requireContext(),
-                        "Select some audio or move the playhead",
-                        Toast.LENGTH_SHORT).show();
+        final Context appCtx = requireContext().getApplicationContext();
+        final boolean hasSelection = waveform != null && waveform.hasSelection();
+        final float selStartFrac = hasSelection ? waveform.selectionStartFraction() : 0f;
+        final float selEndFrac = hasSelection ? waveform.selectionEndFraction() : 0f;
+        final long cursorFrames = engine.cursorFrames();
+        final String rawPath = raw.getAbsolutePath();
+
+        studioIoBusy = true;
+        boolean submitted = executeStudioIo(() -> {
+            ConversionJobs.beginRawRead(rawPath);
+            try {
+                if (!raw.exists()) {
+                    postAnalysisError("No audio loaded");
+                    return;
+                }
+            final long startFrame;
+            final long endFrame;
+            final int sampleRate;
+            final int channels;
+            try {
+                FormatConverter.WavInfo info = FormatConverter.readFloatWav(raw);
+                channels = Math.max(1, info.channels);
+                sampleRate = info.sampleRate > 0
+                        ? info.sampleRate : RecordingEngine.SAMPLE_RATE;
+                long totalFrames = info.dataBytes / 4L / channels;
+                long start;
+                long end;
+                if (hasSelection) {
+                    start = Math.round(selStartFrac * totalFrames);
+                    end = Math.round(selEndFrac * totalFrames);
+                } else {
+                    long cursor = Math.max(0L,
+                            Math.min(totalFrames, cursorFrames));
+                    start = Math.max(0L, cursor - 32768L);
+                    end = Math.min(totalFrames, start + 65536L);
+                }
+                start = Math.max(0L, Math.min(totalFrames, start));
+                end = Math.max(start, Math.min(totalFrames, end));
+                long maxFrames = 65536L;
+                if (end - start > maxFrames) {
+                    long mid = start + (end - start) / 2L;
+                    start = Math.max(start, mid - maxFrames / 2L);
+                    end = Math.min(end, start + maxFrames);
+                }
+                if (end <= start) {
+                    postAnalysisError("Select some audio or move the playhead");
+                    return;
+                }
+                startFrame = start;
+                endFrame = end;
+            } catch (Exception e) {
+                postAnalysisError("Could not read the take");
                 return;
             }
-            startFrame = start;
-            endFrame = end;
-        } catch (Exception e) {
-            Toast.makeText(requireContext(), "Could not read the take",
-                    Toast.LENGTH_SHORT).show();
-            return;
-        }
 
-        new Thread(() -> {
             try {
                 float[] buf = EditEngine.readFloatSelection(
                         raw, startFrame, endFrame);
@@ -6290,31 +8879,45 @@ public class StudioFragment extends Fragment {
                     PlotSpectrumDialog.Result result =
                             PlotSpectrumDialog.analyze(buf, frames, channels,
                                     sampleRate, fft);
-                    title = "Peak Frequency";
-                    message = PlotSpectrumDialog.summarize(result);
+                    title = appCtx.getString(R.string.spectrum_peak_frequency);
+                    message = PlotSpectrumDialog.summarize(appCtx, result);
                 } else {
                     AudioDiagnosticsTool.Report report =
                             AudioDiagnosticsTool.analyze(buf, frames, channels,
                                     sampleRate, 3);
-                    title = "Audio Diagnostics";
-                    message = report.summary();
+                    title = appCtx.getString(R.string.analyzer_diagnostics);
+                    message = report.summary(appCtx);
                 }
                 if (!isAdded()) return;
                 final android.app.Activity activity = getActivity();
-                if (activity == null) return;
-                activity.runOnUiThread(() -> showAnalysisSummary(title, message));
+                if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
+                    return;
+                }
+                activity.runOnUiThread(() -> {
+                    if (!isAdded() || activity.isFinishing() || activity.isDestroyed()) {
+                        return;
+                    }
+                    showAnalysisSummary(title, message);
+                });
             } catch (Exception e) {
                 postAnalysisError("Analysis failed");
             }
-        }, "takeone-analysis").start();
+            } finally {
+                ConversionJobs.endRawRead(rawPath);
+                handler.post(() -> studioIoBusy = false);
+            }
+        });
+        if (!submitted) {
+            studioIoBusy = false;
+        }
     }
 
     private void postAnalysisError(String message) {
         if (!isAdded()) return;
         final android.app.Activity activity = getActivity();
-        if (activity == null) return;
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
         activity.runOnUiThread(() -> {
-            if (isAdded()) {
+            if (isAdded() && !activity.isFinishing() && !activity.isDestroyed()) {
                 Toast.makeText(requireContext(), message,
                         Toast.LENGTH_SHORT).show();
             }
@@ -6349,25 +8952,25 @@ public class StudioFragment extends Fragment {
 
         android.widget.ScrollView scroll = new android.widget.ScrollView(ctx);
         TextView body = new TextView(ctx);
-        String shown = "Audio Diagnostics".equals(title)
+        String shown = ctx.getString(R.string.analyzer_diagnostics).equals(title)
                 ? message.replace(" • ", "  \n") : message;
         body.setText(shown);
         body.setTextSize(13f);
         body.setTextColor(0xFFC7CDD6);
         body.setLineSpacing(0f, 1.35f);
+        body.setMinHeight(Math.round(56 * density));
         body.setPadding(Math.round(4 * density),
                 Math.round(12 * density), Math.round(4 * density), 0);
         scroll.addView(body);
-        int maxScrollPx = Math.min(Math.round(360 * density),
-                Math.round(ctx.getResources().getDisplayMetrics().heightPixels * 0.55f));
         android.widget.LinearLayout.LayoutParams scrollLp =
                 new android.widget.LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
-                        maxScrollPx);
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        1f);
         scrollLp.topMargin = Math.round(10 * density);
         root.addView(scroll, scrollLp);
 
-        TextView close = makeFxChip(ctx, "Close", density);
+        TextView close = makeFxChip(ctx, getString(R.string.close), density);
         close.setOnClickListener(v -> dialog.dismiss());
         android.widget.LinearLayout.LayoutParams closeLp =
                 new android.widget.LinearLayout.LayoutParams(
@@ -6378,16 +8981,9 @@ public class StudioFragment extends Fragment {
         root.addView(close, closeLp);
 
         dialog.setContentView(root);
+        OptionsSheet.setAnchorView(getView());
         OptionsSheet.styleAsWideCentered(dialog);
         dialog.show();
-        root.post(() -> {
-            int contentH = body.getHeight()
-                    + Math.round(32 * density);
-            int minH = Math.round(88 * density);
-            int h = Math.max(minH, Math.min(maxScrollPx, contentH));
-            scroll.setLayoutParams(new android.widget.LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, h));
-        });
     }
 
     private void showFxPresetsMenu() {
@@ -6416,14 +9012,19 @@ public class StudioFragment extends Fragment {
                     livePreviewDsp.updateConfig(dspConfig);
                 }
                 refreshFxPreviewPeaks();
+                beginPanelTransition(fxListContainer, 380L);
                 rebuildFxRackList();
                 paintFxPanelControls();
                 paintEditorStrip();
+                if (fxPresetDropdown != null) {
+                    PressAnim.nudge(fxPresetDropdown, 1.04f);
+                }
             }));
         }
+        OptionsSheet.setAnchorView(getView());
         OptionsSheet.showOptions(requireContext(),
-                "FX Presets",
-                "Premade effect chains & settings",
+                getString(R.string.fx_presets_title),
+                getString(R.string.fx_presets_sub),
                 items);
     }
 
@@ -6444,7 +9045,7 @@ public class StudioFragment extends Fragment {
         root.setPadding(pad, pad, pad, pad);
 
         TextView title = new TextView(ctx);
-        title.setText("Add Effect");
+        title.setText(getString(R.string.fx_add_effect));
         title.setTextSize(17f);
         title.setTextColor(0xFFF2F4F7);
         title.setGravity(android.view.Gravity.CENTER);
@@ -6453,14 +9054,17 @@ public class StudioFragment extends Fragment {
         root.addView(title);
 
         android.widget.EditText searchBox = new android.widget.EditText(ctx);
-        searchBox.setHint("Search effects (e.g. noise, de-ess, warm)...");
-        searchBox.setHintTextColor(0xFF5D6672);
+        searchBox.setHint(getString(R.string.fx_search_effects_hint));
+        searchBox.setHintTextColor(0xFF949EB3);
         searchBox.setTextColor(0xFFF2F4F7);
         searchBox.setTextSize(13.5f);
         searchBox.setSingleLine(true);
         searchBox.setBackgroundResource(R.drawable.bg_search);
         int sPad = Math.round(10 * density);
         searchBox.setPadding(sPad, sPad, sPad, sPad);
+        int minSearchH = Math.round(48 * density);
+        searchBox.setMinHeight(minSearchH);
+        searchBox.setMinimumHeight(minSearchH);
         android.widget.LinearLayout.LayoutParams sLp =
                 new android.widget.LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
@@ -6469,16 +9073,21 @@ public class StudioFragment extends Fragment {
         root.addView(searchBox, sLp);
 
         android.widget.ScrollView listScroll = new android.widget.ScrollView(ctx);
+        listScroll.setVerticalScrollBarEnabled(false);
+        listScroll.setClipToPadding(false);
         android.widget.LinearLayout listCol = new android.widget.LinearLayout(ctx);
         listCol.setOrientation(android.widget.LinearLayout.VERTICAL);
+        listCol.setPadding(0, Math.round(6 * density), 0, Math.round(12 * density));
         listScroll.addView(listCol);
-        int maxListH = Math.min(Math.round(240 * density),
-                Math.round(dm.heightPixels * 0.34f));
+        android.widget.FrameLayout listWrap =
+                wrapScrollWithModalFades(ctx, listScroll, density);
+        int maxListH = Math.min(Math.round((compactH ? 260 : 400) * density),
+                Math.round(dm.heightPixels * (compactH ? 0.44f : 0.50f)));
         android.widget.LinearLayout.LayoutParams scLp =
                 new android.widget.LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, maxListH);
         scLp.topMargin = Math.round((compactH ? 6 : 10) * density);
-        root.addView(listScroll, scLp);
+        root.addView(listWrap, scLp);
 
         // Category filter chips: the catalog now spans eight families, so a
         // search box alone is not enough to find an effect quickly.
@@ -6487,12 +9096,21 @@ public class StudioFragment extends Fragment {
                 FxCategory.RESTORATION, FxCategory.SPATIAL, FxCategory.TIME,
                 FxCategory.CREATIVE, FxCategory.TOOLS, FxCategory.ANALYZER};
         final String[] categoryLabels = {
-                "All", "EQ & Filters", "Dynamics", "Restoration",
-                "Spatial", "Pitch & Time", "Creative", "Tools", "Analyzers"};
+                getString(R.string.fx_cat_all),
+                getString(R.string.fx_cat_eq_filters),
+                getString(R.string.fx_cat_dynamics),
+                getString(R.string.fx_cat_restoration),
+                getString(R.string.fx_cat_spatial),
+                getString(R.string.fx_cat_pitch_time),
+                getString(R.string.fx_cat_creative),
+                getString(R.string.fx_cat_tools),
+                getString(R.string.fx_cat_analyzers)};
         final FxCategory[] selected = {null};
         final android.widget.HorizontalScrollView chipScroll =
                 new android.widget.HorizontalScrollView(ctx);
         chipScroll.setHorizontalScrollBarEnabled(false);
+        chipScroll.setHorizontalFadingEdgeEnabled(true);
+        chipScroll.setFadingEdgeLength(Math.round(18 * density));
         android.widget.LinearLayout chipRow =
                 new android.widget.LinearLayout(ctx);
         chipRow.setOrientation(android.widget.LinearLayout.HORIZONTAL);
@@ -6534,29 +9152,47 @@ public class StudioFragment extends Fragment {
                     continue;
                 }
                 android.widget.LinearLayout row = new android.widget.LinearLayout(ctx);
-                row.setOrientation(android.widget.LinearLayout.VERTICAL);
-                row.setBackgroundResource(R.drawable.bg_pill_option);
-                row.setPadding(sPad, sPad, sPad, sPad);
+                row.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+                row.setGravity(android.view.Gravity.CENTER_VERTICAL);
+                int rowAccent = fxAccentColor(t);
+                row.setBackground(fxCardBackground(true, rowAccent, density));
+                row.setMinimumHeight(Math.round(48 * density));
+                row.setPadding(sPad, Math.round(9 * density), sPad, Math.round(9 * density));
+                OptionsSheet.applyButtonRole(row);
                 android.widget.LinearLayout.LayoutParams rLp =
                         new android.widget.LinearLayout.LayoutParams(
                                 ViewGroup.LayoutParams.MATCH_PARENT,
                                 ViewGroup.LayoutParams.WRAP_CONTENT);
                 rLp.topMargin = Math.round(6 * density);
 
+                View rowRail = new View(ctx);
+                rowRail.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+                rowRail.setBackground(fxAccentRailDrawable(true, rowAccent, density));
+                android.widget.LinearLayout.LayoutParams railLp =
+                        new android.widget.LinearLayout.LayoutParams(
+                                Math.max(2, Math.round(3 * density)),
+                                Math.round(24 * density));
+                railLp.rightMargin = Math.round(10 * density);
+                row.addView(rowRail, railLp);
+
+                android.widget.LinearLayout textCol = new android.widget.LinearLayout(ctx);
+                textCol.setOrientation(android.widget.LinearLayout.VERTICAL);
                 TextView rTitle = new TextView(ctx);
                 rTitle.setText(t.title);
                 rTitle.setTextSize(13.5f);
-                rTitle.setTextColor(0xFFF2F4F7);
+                rTitle.setTextColor(0xFFF4F6FA);
                 rTitle.setTypeface(android.graphics.Typeface.create(
                         "sans-serif-medium", android.graphics.Typeface.NORMAL));
 
                 TextView rSub = new TextView(ctx);
                 rSub.setText(t.description);
                 rSub.setTextSize(11f);
-                rSub.setTextColor(0xFF9AA3AF);
+                rSub.setTextColor(0xFF98A2B3);
 
-                row.addView(rTitle);
-                row.addView(rSub);
+                textCol.addView(rTitle);
+                textCol.addView(rSub);
+                row.addView(textCol, new android.widget.LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
                 PressAnim.applySoft(row, 0.97f);
                 row.setOnClickListener(v -> {
                     if (!isAdded() || dspConfig == null) return;
@@ -6569,6 +9205,7 @@ public class StudioFragment extends Fragment {
                         livePreviewDsp.updateConfig(dspConfig);
                     }
                     refreshFxPreviewPeaks();
+                    beginPanelTransition(fxListContainer, 380L);
                     rebuildFxRackList();
                     paintFxPanelControls();
                     paintEditorStrip();
@@ -6576,11 +9213,24 @@ public class StudioFragment extends Fragment {
                 });
                 listCol.addView(row, rLp);
             }
+            Object tag = listWrap.getTag();
+            if (tag instanceof View[]) {
+                View[] fades = (View[]) tag;
+                if (fades.length == 2) {
+                    listScroll.post(() -> syncScrollFades(listScroll, fades[0], fades[1]));
+                }
+            }
         };
 
+        final int[] activeCategoryIdx = {0};
         for (int i = 0; i < categories.length; i++) {
             final int index = i;
             TextView chip = makeFxChip(ctx, categoryLabels[i], density);
+            chip.setBackgroundResource(R.drawable.bg_pill_option);
+            androidx.core.view.ViewCompat.setAccessibilityDelegate(
+                    chip, CHECKABLE_BUTTON_DELEGATE);
+            chip.setSelected(i == 0);
+            PressAnim.attachRipple(chip, R.drawable.ripple_rounded_16);
             chipViews[i] = chip;
             android.widget.LinearLayout.LayoutParams clp =
                     new android.widget.LinearLayout.LayoutParams(
@@ -6589,18 +9239,28 @@ public class StudioFragment extends Fragment {
             clp.rightMargin = Math.round(5 * density);
             chipRow.addView(chip, clp);
             chip.setOnClickListener(v -> {
+                int prev = activeCategoryIdx[0];
+                if (prev == index) return;
+                activeCategoryIdx[0] = index;
                 selected[0] = categories[index];
-                for (int k = 0; k < chipViews.length; k++) {
-                    boolean on = k == index;
-                    chipViews[k].setTextColor(on ? 0xFFFFFFFF : 0xFF9AA3AF);
-                    chipViews[k].setBackgroundResource(on
-                            ? R.drawable.bg_pill_option_selected
-                            : R.drawable.bg_pill_option);
-                }
+                TextView oldChip = chipViews[prev];
+                TextView newChip = chipViews[index];
+                oldChip.setSelected(false);
+                newChip.setSelected(true);
+                PressAnim.crossfadeBackground(oldChip,
+                        ContextCompat.getDrawable(ctx, R.drawable.bg_pill_option_selected),
+                        ContextCompat.getDrawable(ctx, R.drawable.bg_pill_option), 180);
+                PressAnim.animateTextColor(oldChip, 0xFF9AA3AF, 180L);
+                PressAnim.crossfadeBackground(newChip,
+                        ContextCompat.getDrawable(ctx, R.drawable.bg_pill_option),
+                        ContextCompat.getDrawable(ctx, R.drawable.bg_pill_option_selected), 180);
+                PressAnim.animateTextColor(newChip, 0xFFFFFFFF, 180L);
+                beginPanelTransition(listCol, 180L);
                 populateList.run();
             });
         }
         // "All" starts selected.
+        chipViews[0].setSelected(true);
         chipViews[0].setTextColor(0xFFFFFFFF);
         chipViews[0].setBackgroundResource(R.drawable.bg_pill_option_selected);
         populateList.run();
@@ -6616,15 +9276,20 @@ public class StudioFragment extends Fragment {
         TextView cancelBtn = new TextView(ctx);
         cancelBtn.setText(R.string.cancel);
         cancelBtn.setGravity(android.view.Gravity.CENTER);
+        cancelBtn.setMinHeight(Math.round(48 * density));
+        cancelBtn.setMinimumHeight(Math.round(48 * density));
         cancelBtn.setTextColor(0xFF9AA3AF);
         cancelBtn.setTextSize(13.5f);
         cancelBtn.setBackgroundResource(R.drawable.bg_btn_ghost);
         cancelBtn.setPadding(sPad, sPad, sPad, sPad);
+        OptionsSheet.applyButtonRole(cancelBtn);
+        PressAnim.applyWithRipple(cancelBtn, R.drawable.ripple_rounded_16);
         cancelBtn.setOnClickListener(v -> d.dismiss());
         root.addView(cancelBtn, sLp);
 
         d.setContentView(root);
-        OptionsSheet.styleAsCentered(d);
+        OptionsSheet.setAnchorView(getView());
+        OptionsSheet.styleAsWideCentered(d);
         d.show();
     }
 
@@ -6636,11 +9301,11 @@ public class StudioFragment extends Fragment {
      * Select & Replace sub-editor recording.
      */
     private boolean commitDspFx(final boolean closePanelOnSuccess) {
-        if (applyingFx || editOpRunning) return false;
+        if (isStudioRawBusy()) return false;
         if (!ensurePausedForEditing()) return false;
         if (replaceModeArmed) {
             Toast.makeText(requireContext(),
-                    "Disable Replace mode before applying effects",
+                    R.string.fx_err_disable_replace_apply,
                     Toast.LENGTH_SHORT).show();
             return false;
         }
@@ -6649,7 +9314,7 @@ public class StudioFragment extends Fragment {
         dspConfig.syncLegacyFieldsFromSlots();
         if (!dspConfig.isActive()) {
             Toast.makeText(requireContext(),
-                    "Enable at least one effect (checkmark) first",
+                    R.string.fx_err_enable_one_effect,
                     Toast.LENGTH_SHORT).show();
             return false;
         }
@@ -6661,65 +9326,40 @@ public class StudioFragment extends Fragment {
         if (raw == null || !raw.exists()) return false;
         if (!hadSel && dspBakedToRaw && !dspSubRangeBaked) {
             Toast.makeText(requireContext(),
-                    "Effects already applied to entire take (tap Undo or adjust a parameter first)",
+                    R.string.fx_err_already_applied,
                     Toast.LENGTH_SHORT).show();
             return false;
         }
-        final FormatConverter.WavInfo preInfo;
-        try {
-            preInfo = FormatConverter.readFloatWav(raw);
-            DspChain probeChain = new DspChain(preInfo.channels, dspConfig);
-            if (!probeChain.isActive()) {
-                Toast.makeText(requireContext(),
-                        "Adjust an effect parameter away from 0 dB first",
-                        Toast.LENGTH_SHORT).show();
-                return false;
-            }
-        } catch (Exception e) {
-            return false;
-        }
-
         final EditEngine.UndoJournal uj = activeUndoJournal();
         final boolean needRollbackSubBake = !hadSel
                 && (dspSubRangeBaked || lastEditWasSubRangeBake)
                 && uj != null && uj.canUndo();
 
-        final long preTotalFrames = preInfo.dataBytes / 4 / Math.max(1, preInfo.channels);
-        if (preTotalFrames <= 0) return false;
         final float selStartFrac = hadSel
                 ? (fxPanelOpen ? fxApplyTargetStart : waveform.selectionStartFraction())
                 : 0f;
         final float selEndFrac = hadSel
                 ? (fxPanelOpen ? fxApplyTargetEnd : waveform.selectionEndFraction())
                 : 1f;
-        final long estStart = hadSel ? Math.round(selStartFrac * preTotalFrames) : 0L;
-        final long estEnd = hadSel ? Math.round(selEndFrac * preTotalFrames) : preTotalFrames;
-        if (hadSel && estEnd <= estStart) {
+        if (hadSel && selEndFrac <= selStartFrac) {
             Toast.makeText(requireContext(),
-                    "Select a valid audio region first",
+                    R.string.fx_err_select_valid_region,
                     Toast.LENGTH_SHORT).show();
             return false;
         }
 
-        final boolean runAsync = (estEnd - estStart) > ASYNC_FX_THRESHOLD_FRAMES
-                || (needRollbackSubBake && raw.length() > ASYNC_EDIT_THRESHOLD_BYTES);
-
-        if (!runAsync) {
-            return commitDspFxSync(raw, uj, hadSel, needRollbackSubBake,
-                    selStartFrac, selEndFrac, closePanelOnSuccess);
-        }
+        // Always route FX commits through the async worker path so WAV header
+        // read, DSP pass, undo snapshot, WAV write, and peak reload never block
+        // the main thread.
 
         applyingFx = true;
         cancelActiveFxPreview();
         waveform.clearFxRegionPeaks();
         waveform.recordUndoPeaks();
-        final DspChain chain = new DspChain(preInfo.channels, dspConfig);
-        final DspChain inPlaceChain = chain.hasInPlaceProcessors()
-                ? new DspChain(preInfo.channels, dspConfig) : null;
-        if (inPlaceChain != null) inPlaceChain.clearOfflineProcessors();
 
         final android.app.Dialog progress = showStudioProgress(
-                "Applying effects", "Processing audio… 0%", false);
+                getString(R.string.studio_applying_effects_title),
+                getString(R.string.studio_processing_audio_pct, 0), false);
         final android.widget.ProgressBar bar = progress != null ? progress.findViewById(R.id.progressBar) : null;
         final TextView msg = progress != null ? progress.findViewById(R.id.progressMessage) : null;
         final int[] lastPct = {-1};
@@ -6729,94 +9369,158 @@ public class StudioFragment extends Fragment {
             handler.post(() -> {
                 try {
                     if (bar != null) bar.setProgress(pct);
-                    if (msg != null) msg.setText("Processing audio… " + pct + "%");
+                    if (msg != null && isAdded()) {
+                        msg.setText(getString(R.string.studio_processing_audio_pct, pct));
+                    }
                 } catch (Exception ignored) {}
             });
         };
 
-        new Thread(() -> {
+        boolean submitted = executeStudioIo(() -> {
             boolean rolledBackSub = false;
             boolean ok = false;
             boolean snapshotRecorded = true;
+            boolean ujPushedByCommit = false;
+            boolean rawMutated = false;
             boolean usedOffline = false;
-            long finalRegionEnd = estEnd;
+            long finalRegionEnd = 0L;
             float[] fullOfflinePeaks = null;
             String errMsg = null;
             try {
-                if (needRollbackSubBake && uj.undo(raw)) {
-                    rolledBackSub = true;
-                }
-                FormatConverter.WavInfo info = FormatConverter.readFloatWav(raw);
-                long totalFrames = info.dataBytes / 4 / Math.max(1, info.channels);
-                long start = hadSel ? Math.round(selStartFrac * totalFrames) : 0L;
-                long end = hadSel ? Math.round(selEndFrac * totalFrames) : totalFrames;
-                java.util.List<AudioProcessor> offline = chain.offlineProcessors();
-                if (!offline.isEmpty()) {
-                    usedOffline = true;
-                    int inPlaceTail = inPlaceChain != null
-                            ? Math.max(0, inPlaceChain.getTailFrames()) : 0;
-                    if (uj != null) {
-                        long snapStart = Math.max(0L, start - Dsp.CROSSFADE_FRAMES);
-                        long snapEnd = Math.min(totalFrames,
-                                end + Dsp.CROSSFADE_FRAMES + inPlaceTail);
-                        boolean recorded = uj.recordRangeSnapshot(raw,
-                                info.dataStart + snapStart * info.channels * 4L,
-                                Math.max(0L, (snapEnd - snapStart) * info.channels * 4L));
-                        if (!recorded) {
-                            snapshotRecorded = false;
-                            errMsg = "Could not record undo for these effects";
-                        }
-                    }
-                    if (errMsg == null) {
-                        long regionEnd = end;
-                        int stepIdx = 0;
-                        int totalSteps = offline.size() + (inPlaceChain != null ? 1 : 0);
-                        for (AudioProcessor proc : offline) {
-                            FormatConverter.WavInfo curInfo = FormatConverter.readFloatWav(raw);
-                            long curTotalBefore = curInfo.dataBytes / 4 / Math.max(1, curInfo.channels);
-                            long newTotal = EditEngine.applyLengthChangingEffectToRange(
-                                    raw, start, regionEnd, proc, null);
-                            if (newTotal < 0) {
-                                if (uj != null && uj.canUndo()) {
-                                    uj.undo(raw);
-                                }
-                                snapshotRecorded = false;
-                                errMsg = "This effect could not be applied here";
-                                break;
-                            }
-                            regionEnd = start + (newTotal - (curTotalBefore - regionEnd));
-                            stepIdx++;
-                            progressCb.onProgress(Math.min(90, stepIdx * 85 / Math.max(1, totalSteps)));
-                        }
-                        if (errMsg == null) {
-                            if (inPlaceChain != null) {
-                                EditEngine.applyDspToRangeWithProgress(
-                                        raw, start, regionEnd, inPlaceChain,
-                                        p -> progressCb.onProgress(50 + p / 2));
-                            }
-                            finalRegionEnd = regionEnd;
-                            fullOfflinePeaks = WaveformView.computeFullPeaksForWav(raw);
-                            ok = true;
-                        }
-                    }
+                FormatConverter.WavInfo preInfo = FormatConverter.readFloatWav(raw);
+                long preTotalFrames = preInfo.dataBytes / 4 / Math.max(1, preInfo.channels);
+                DspChain chain = new DspChain(preInfo.channels, dspConfig);
+                if (!chain.isActive()) {
+                    errMsg = "Adjust an effect parameter away from 0 dB first";
+                } else if (preTotalFrames <= 0) {
+                    errMsg = "FX failed";
                 } else {
-                    if (uj != null) {
-                        long frameBytes = info.channels * 4L;
-                        int tailFrames = Math.max(0, chain.getTailFrames());
-                        long maxTouchedEndFrame = Math.min(totalFrames, end + tailFrames);
-                        snapshotRecorded = uj.recordRangeSnapshot(
-                                raw,
-                                info.dataStart + start * frameBytes,
-                                Math.max(0L, (maxTouchedEndFrame - start) * frameBytes));
+                    long estStart = hadSel ? Math.round(selStartFrac * preTotalFrames) : 0L;
+                    long estEnd = hadSel ? Math.round(selEndFrac * preTotalFrames) : preTotalFrames;
+                    finalRegionEnd = estEnd;
+                    if (hadSel && estEnd <= estStart) {
+                        errMsg = "Select a valid audio region first";
+                    } else {
+                        DspChain inPlaceChain = chain.hasInPlaceProcessors()
+                                ? new DspChain(preInfo.channels, dspConfig) : null;
+                        if (inPlaceChain != null) inPlaceChain.clearOfflineProcessors();
+
+                        if (needRollbackSubBake && uj.undo(raw)) {
+                            rolledBackSub = true;
+                        }
+                        FormatConverter.WavInfo info = FormatConverter.readFloatWav(raw);
+                        long totalFrames = info.dataBytes / 4 / Math.max(1, info.channels);
+                        long start = hadSel ? Math.round(selStartFrac * totalFrames) : 0L;
+                        long end = hadSel ? Math.round(selEndFrac * totalFrames) : totalFrames;
+                        finalRegionEnd = end;
+                        java.util.List<AudioProcessor> offline = chain.offlineProcessors();
+                        if (!offline.isEmpty()) {
+                            usedOffline = true;
+                            int inPlaceTail = inPlaceChain != null
+                                    ? Math.max(0, inPlaceChain.getTailFrames()) : 0;
+                            if (uj != null) {
+                                long snapStart = Math.max(0L, start - Dsp.CROSSFADE_FRAMES);
+                                long snapEnd = Math.min(totalFrames,
+                                        end + Dsp.CROSSFADE_FRAMES + inPlaceTail);
+                                boolean recorded = uj.recordRangeSnapshot(raw,
+                                        info.dataStart + snapStart * info.channels * 4L,
+                                        Math.max(0L, (snapEnd - snapStart) * info.channels * 4L));
+                                if (!recorded) {
+                                    snapshotRecorded = false;
+                                    errMsg = "Could not record undo for these effects";
+                                } else {
+                                    ujPushedByCommit = true;
+                                }
+                            }
+                            if (errMsg == null) {
+                                long regionEnd = end;
+                                int stepIdx = 0;
+                                int totalSteps = offline.size() + (inPlaceChain != null ? 1 : 0);
+                                for (AudioProcessor proc : offline) {
+                                    FormatConverter.WavInfo curInfo = FormatConverter.readFloatWav(raw);
+                                    long curTotalBefore = curInfo.dataBytes / 4 / Math.max(1, curInfo.channels);
+                                    long newTotal = EditEngine.applyLengthChangingEffectToRange(
+                                            raw, start, regionEnd, proc, null);
+                                    if (newTotal < 0) {
+                                        if (uj != null && ujPushedByCommit) {
+                                            if (rawMutated) {
+                                                uj.undo(raw);
+                                                uj.clearRedo();
+                                            } else {
+                                                uj.discardTopUndo();
+                                            }
+                                            ujPushedByCommit = false;
+                                        }
+                                        snapshotRecorded = false;
+                                        errMsg = "This effect could not be applied here";
+                                        break;
+                                    }
+                                    rawMutated = true;
+                                    regionEnd = Math.max(start, Math.min(newTotal, newTotal - (curTotalBefore - regionEnd)));
+                                    stepIdx++;
+                                    progressCb.onProgress(Math.min(90, stepIdx * 85 / Math.max(1, totalSteps)));
+                                }
+                                if (errMsg == null) {
+                                    if (inPlaceChain != null) {
+                                        EditEngine.applyDspToRangeWithProgress(
+                                                raw, start, regionEnd, inPlaceChain,
+                                                p -> progressCb.onProgress(50 + p / 2));
+                                        rawMutated = true;
+                                    }
+                                    finalRegionEnd = regionEnd;
+                                    fullOfflinePeaks = WaveformView.computeFullPeaksForWav(raw);
+                                    ok = true;
+                                }
+                            }
+                        } else {
+                            if (uj != null) {
+                                long frameBytes = info.channels * 4L;
+                                int tailFrames = Math.max(0, chain.getTailFrames());
+                                long maxTouchedEndFrame = Math.min(totalFrames, end + tailFrames);
+                                snapshotRecorded = uj.recordRangeSnapshot(
+                                        raw,
+                                        info.dataStart + start * frameBytes,
+                                        Math.max(0L, (maxTouchedEndFrame - start) * frameBytes));
+                                if (!snapshotRecorded) {
+                                    ujPushedByCommit = false;
+                                    errMsg = "Could not record undo for these effects";
+                                } else {
+                                    ujPushedByCommit = true;
+                                }
+                            }
+                            if (errMsg == null) {
+                                progressCb.onProgress(10);
+                                EditEngine.applyDspToRangeWithProgress(
+                                        raw, start, end, chain,
+                                        p -> progressCb.onProgress(10 + (p * 90) / 100));
+                                rawMutated = true;
+                                ok = true;
+                            }
+                        }
+                        if (ok) {
+                            engine.abortStreaming();
+                        }
                     }
-                    progressCb.onProgress(10);
-                    EditEngine.applyDspToRangeWithProgress(
-                            raw, start, end, chain,
-                            p -> progressCb.onProgress(10 + (p * 90) / 100));
-                    ok = true;
                 }
-            } catch (Exception e) {
+            } catch (Throwable t) {
                 errMsg = "FX failed";
+                ok = false;
+                if (uj != null && ujPushedByCommit) {
+                    try {
+                        if (rawMutated) {
+                            uj.undo(raw);
+                            uj.clearRedo();
+                        } else {
+                            uj.discardTopUndo();
+                        }
+                    } catch (Throwable ignored) {}
+                    snapshotRecorded = false;
+                }
+            }
+
+            long newPayloadBytes = -1L;
+            if (ok || rolledBackSub) {
+                newPayloadBytes = RecordingEngine.payloadBytesOf(raw);
             }
 
             final boolean fRolledBackSub = rolledBackSub;
@@ -6824,6 +9528,7 @@ public class StudioFragment extends Fragment {
             final boolean fSnapshotRecorded = snapshotRecorded;
             final boolean fUsedOffline = usedOffline;
             final long fRegionEnd = finalRegionEnd;
+            final long fNewPayloadBytes = newPayloadBytes;
             final float[] fFullOfflinePeaks = fullOfflinePeaks;
             final String fErrMsg = errMsg;
 
@@ -6834,12 +9539,26 @@ public class StudioFragment extends Fragment {
                 }
                 if (!isAdded()) return;
                 if (fRolledBackSub && waveform != null) {
-                    waveform.popUndoPeaks();
+                    // Discard the pre-apply snapshot of the rolled-back sub-range
+                    // state so the real pre-sub-bake peaks remain at the top.
+                    waveform.discardTopUndoPeaks();
                 }
                 if (!fOk) {
-                    if (waveform != null) waveform.discardTopUndoPeaks();
+                    if (fRolledBackSub) {
+                        lastEditWasSubRangeBake = false;
+                        dspSubRangeBaked = false;
+                        if (fNewPayloadBytes >= 0) {
+                            engine.dataBytes = fNewPayloadBytes;
+                        }
+                        if (waveform != null) {
+                            waveform.popUndoPeaks();
+                        }
+                        syncFxBakeRequired();
+                    } else if (waveform != null) {
+                        waveform.discardTopUndoPeaks();
+                    }
                     Toast.makeText(requireContext(),
-                            fErrMsg != null ? fErrMsg : "FX failed",
+                            fErrMsg != null ? fErrMsg : getString(R.string.err_fx_failed),
                             Toast.LENGTH_SHORT).show();
                     paint();
                     paintFxPanelControls();
@@ -6848,8 +9567,9 @@ public class StudioFragment extends Fragment {
                 if (!fSnapshotRecorded && waveform != null) {
                     waveform.discardTopUndoPeaks();
                 }
-                engine.abortStreaming();
-                engine.dataBytes = RecordingEngine.payloadBytesOf(raw);
+                if (fNewPayloadBytes >= 0) {
+                    engine.dataBytes = fNewPayloadBytes;
+                }
                 lastEditWasSubRangeBake = false;
                 if (fUsedOffline) {
                     long newTotalFrames = engine.totalFrames();
@@ -6885,156 +9605,23 @@ public class StudioFragment extends Fragment {
                 }
                 resetFxRackAfterApply(!closePanelOnSuccess);
                 syncFxBakeRequired();
-                OptionsSheet.showTopPopup(requireContext(), "Effects applied");
+                OptionsSheet.showTopPopup(requireContext(),
+                        getString(R.string.msg_effects_applied));
                 if (closePanelOnSuccess) {
                     setFxPanelVisible(false);
                 }
                 paint();
                 paintFxPanelControls();
             });
-        }, "takeone-fx-apply").start();
-        return true;
-    }
-
-    private boolean commitDspFxSync(File raw, EditEngine.UndoJournal uj,
-                                    boolean hadSel, boolean needRollbackSubBake,
-                                    float selStartFrac, float selEndFrac,
-                                    boolean closePanelOnSuccess) {
-        boolean peaksPushed = false;
-        try {
-            if (needRollbackSubBake && uj.undo(raw)) {
-                waveform.popUndoPeaks();
-                engine.dataBytes = RecordingEngine.payloadBytesOf(raw);
-                dspBakedToRaw = false;
-                dspSubRangeBaked = false;
-                lastEditWasSubRangeBake = false;
+        });
+        if (!submitted) {
+            applyingFx = false;
+            if (waveform != null) waveform.discardTopUndoPeaks();
+            if (progress != null) {
+                try { progress.dismiss(); } catch (Exception ignored) {}
             }
-            FormatConverter.WavInfo info = FormatConverter.readFloatWav(raw);
-            long totalFrames = info.dataBytes / 4 / Math.max(1, info.channels);
-            if (totalFrames <= 0) return false;
-            long start = hadSel ? Math.round(selStartFrac * totalFrames) : 0L;
-            long end = hadSel ? Math.round(selEndFrac * totalFrames) : totalFrames;
-            if (hadSel && end <= start) {
-                Toast.makeText(requireContext(),
-                        "Select a valid audio region first",
-                        Toast.LENGTH_SHORT).show();
-                return false;
-            }
-            cancelActiveFxPreview();
-            waveform.clearFxRegionPeaks();
-            waveform.recordUndoPeaks();
-            peaksPushed = true;
-            DspChain chain = new DspChain(info.channels, dspConfig);
-            java.util.List<AudioProcessor> offline = chain.offlineProcessors();
-            if (!offline.isEmpty()) {
-                DspChain inPlaceProbe = chain.hasInPlaceProcessors()
-                        ? new DspChain(info.channels, dspConfig) : null;
-                if (inPlaceProbe != null) inPlaceProbe.clearOfflineProcessors();
-                int inPlaceTail = inPlaceProbe != null
-                        ? Math.max(0, inPlaceProbe.getTailFrames()) : 0;
-                if (uj != null) {
-                    long snapStart = Math.max(0L, start - Dsp.CROSSFADE_FRAMES);
-                    long snapEnd = Math.min(totalFrames,
-                            end + Dsp.CROSSFADE_FRAMES + inPlaceTail);
-                    boolean recorded = uj.recordRangeSnapshot(raw,
-                            info.dataStart + snapStart * info.channels * 4L,
-                            Math.max(0L, (snapEnd - snapStart)
-                                    * info.channels * 4L));
-                    if (!recorded) {
-                        waveform.discardTopUndoPeaks();
-                        peaksPushed = false;
-                        Toast.makeText(requireContext(),
-                                "Could not record undo for these effects",
-                                Toast.LENGTH_SHORT).show();
-                        return false;
-                    }
-                }
-                long regionEnd = end;
-                for (AudioProcessor proc : offline) {
-                    FormatConverter.WavInfo curInfo = FormatConverter.readFloatWav(raw);
-                    long curTotalBefore = curInfo.dataBytes / 4 / Math.max(1, curInfo.channels);
-                    long newTotal = EditEngine.applyLengthChangingEffectToRange(
-                            raw, start, regionEnd, proc, null);
-                    if (newTotal < 0) {
-                        if (uj != null && uj.canUndo()) {
-                            uj.undo(raw);
-                        }
-                        waveform.discardTopUndoPeaks();
-                        peaksPushed = false;
-                        Toast.makeText(requireContext(),
-                                "This effect could not be applied here",
-                                Toast.LENGTH_SHORT).show();
-                        return false;
-                    }
-                    regionEnd = start + (newTotal - (curTotalBefore - regionEnd));
-                }
-                if (chain.hasInPlaceProcessors()) {
-                    DspChain inPlace = new DspChain(info.channels, dspConfig);
-                    inPlace.clearOfflineProcessors();
-                    EditEngine.applyDspToRange(raw, start, regionEnd, inPlace, null);
-                }
-                engine.abortStreaming();
-                engine.dataBytes = RecordingEngine.payloadBytesOf(raw);
-                long newTotalFrames = engine.totalFrames();
-                long nextCursor = Math.min(newTotalFrames, Math.max(0L, regionEnd));
-                engine.seekCursorFrame(nextCursor);
-                dspBakedToRaw = true;
-                dspSubRangeBaked = hadSel;
-                lastEditWasSubRangeBake = false;
-                waveform.reloadFullFromWavSync(raw);
-                waveform.syncFramesPerBar(newTotalFrames);
-                if (newTotalFrames > 0) {
-                    waveform.setPlayheadFraction(
-                            nextCursor / (float) newTotalFrames);
-                }
-                refreshZoomValue();
-                if (timerText != null) {
-                    timerText.setText(formatTimer(engine.cursorMs()));
-                }
-                resetFxRackAfterApply(!closePanelOnSuccess);
-                waveform.clearSelection();
-                syncFxBakeRequired();
-                OptionsSheet.showTopPopup(requireContext(), "Effects applied");
-                if (closePanelOnSuccess) {
-                    setFxPanelVisible(false);
-                }
-                paint();
-                paintFxPanelControls();
-                return true;
-            }
-            boolean snapshotRecorded =
-                    EditEngine.applyDspToRange(raw, start, end, chain, uj);
-            if (!snapshotRecorded) {
-                waveform.discardTopUndoPeaks();
-                peaksPushed = false;
-            }
-            lastEditWasSubRangeBake = false;
-            engine.abortStreaming();
-            engine.dataBytes = RecordingEngine.payloadBytesOf(raw);
-            if (!hadSel) {
-                dspBakedToRaw = true;
-                dspSubRangeBaked = false;
-                waveform.reloadSelectionPeaksFromWav(raw, 0f, 1f);
-            } else {
-                waveform.reloadSelectionPeaksFromWav(raw, selStartFrac, selEndFrac);
-                dspBakedToRaw = true;
-                dspSubRangeBaked = true;
-            }
-            resetFxRackAfterApply(!closePanelOnSuccess);
-            syncFxBakeRequired();
-            waveform.clearSelection();
-            OptionsSheet.showTopPopup(requireContext(), "Effects applied");
-            if (closePanelOnSuccess) {
-                setFxPanelVisible(false);
-            }
-        } catch (Exception e) {
-            if (peaksPushed && waveform != null) waveform.discardTopUndoPeaks();
-            Toast.makeText(requireContext(), "FX failed",
-                    Toast.LENGTH_SHORT).show();
             return false;
         }
-        paint();
-        paintFxPanelControls();
         return true;
     }
 
@@ -7085,7 +9672,10 @@ public class StudioFragment extends Fragment {
                 : rec ? getString(R.string.studio_recording)
                 : paused ? getString(R.string.studio_paused)
                 : getString(R.string.studio_ready));
-        statusText.setAlpha(name != null ? 1f : 0.7f);
+        statusText.setAlpha(1f);
+        statusText.setTextColor(name != null
+                ? ContextCompat.getColor(requireContext(), R.color.text_secondary)
+                : 0xFF8E98AD);
 
         if (!hasSession) {
             hintText.setText(name != null
@@ -7104,19 +9694,31 @@ public class StudioFragment extends Fragment {
         // Unfinalised indicator: the pending marker means raw 32-bit float
         // bytes are streamed but the take is not finalised yet.
         boolean unfin = hasSession && isUnfinalised();
-        draftBadge.setVisibility(unfin ? View.VISIBLE : View.GONE);
+        setBadgeVisibleAnimated(draftBadge, unfin);
 
-        formatBadge.setText(preset.shortLabel + " → "
-                + TakeSaver.labelFor(preset, saveFormat));
+        String settingsSubText = getString(R.string.preset_format_arrow_fmt,
+                preset.shortLabel, TakeSaver.labelFor(preset, saveFormat));
+        formatBadge.setText(settingsSubText);
         formatBadge.setEnabled(!saving);
         formatBadge.setClickable(!saving);
         formatBadge.setAlpha(saving ? 0.35f : 1f);
         settingsName.setText(preset.titleRes);
-        settingsSub.setText(preset.shortLabel + " → "
-                + TakeSaver.labelFor(preset, saveFormat));
+        settingsSub.setText(settingsSubText);
+        settingsRow.setContentDescription(getString(
+                R.string.a11y_settings_row_desc,
+                getString(preset.titleRes),
+                settingsSubText));
         settingsRow.setEnabled(!saving);
         settingsRow.setClickable(!saving);
-        settingsRow.setAlpha(saving ? 0.45f : 1f);
+        float targetSettingsAlpha = saving ? 0.45f : 1f;
+        if (Math.abs(settingsRow.getAlpha() - targetSettingsAlpha) > 0.01f) {
+            settingsRow.animate().cancel();
+            settingsRow.animate()
+                    .alpha(targetSettingsAlpha)
+                    .setDuration(180L)
+                    .setInterpolator(STUDIO_EASE_OUT)
+                    .start();
+        }
         setTeleActive(telePanel.getVisibility() == View.VISIBLE);
 
         statusDot.setBackgroundResource(rec ? R.drawable.dot_live : R.drawable.bg_round_btn);

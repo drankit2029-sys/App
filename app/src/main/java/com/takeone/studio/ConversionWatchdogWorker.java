@@ -1,27 +1,20 @@
 package com.takeone.studio;
 
-import android.app.Notification;
 import android.content.Context;
-import android.content.pm.ServiceInfo;
-import android.os.Build;
 
 import androidx.annotation.NonNull;
-import androidx.work.ForegroundInfo;
 import androidx.work.Worker;
 import androidx.work.WorkerParameters;
 
 import java.util.List;
-import java.util.concurrent.TimeUnit;
 
 /**
  * Recovery pass for conversions whose service was killed in the background.
- * Sweeps sidecars, re-kicks every unfinished job, then re-arms itself until
- * the queue is empty. Runs as a short foreground worker so Android 12+
- * permits it to restart the conversion service from the background.
+ * Sweeps sidecars and executes stalled jobs directly on WorkManager's
+ * background thread without starting a foreground service, then re-arms
+ * itself if any job remains pending.
  */
 public class ConversionWatchdogWorker extends Worker {
-
-    private static final int NOTIF_ID = 93;
 
     public ConversionWatchdogWorker(@NonNull Context context,
                                     @NonNull WorkerParameters params) {
@@ -37,45 +30,46 @@ public class ConversionWatchdogWorker extends Worker {
             pending = ConversionJobs.sweep(ctx);
         } catch (Throwable t) {
             CrashLog.breadcrumb(ctx, "conv watchdog sweep failed: " + t);
-            ConversionWatchdog.retry(ctx);
             return Result.retry();
         }
         if (pending.isEmpty()) {
             ConversionWatchdog.cancel(ctx);
             return Result.success();
         }
-        // The live service is already doing the work; promoting this worker
-        // to foreground would only consume a second dataSync budget.
-        if (ConversionService.isRunning()) return Result.success();
-        goForeground(ctx);
-        boolean kicked = false;
-        for (ConversionJob job : pending) {
-            if (job == null || job.cancelled) continue;
-            // kick(), not startJob(): arming here would REPLACE this running
-            // worker and could cancel it before it finishes.
-            if (ConversionService.kick(ctx, job.jobId)) kicked = true;
+        // The live service is already doing the work; check back later.
+        if (ConversionService.isRunning()) {
+            ConversionWatchdog.retry(ctx);
+            return Result.success();
         }
-        // Stay armed: if this pass could not start the service, or the service
-        // dies again, the next pass retries. The chain stops by itself when a
-        // sweep finds no unfinished sidecars. Always return success here so
-        // WorkManager's own backoff does not race this explicit schedule.
-        ConversionWatchdog.retry(ctx);
-        if (!kicked) {
-            CrashLog.breadcrumb(ctx,
-                    "conv watchdog could not kick " + pending.size()
-                            + " job(s)");
+        boolean drained = ConversionService.runPendingJobsInBackground(
+                ctx, this::isStopped);
+        if (isStopped() && !ConversionService.isRunning()) {
+            ConversionJobs.markRunningPausedForBudget();
+        }
+        boolean stillPending = !drained || isStopped();
+        if (!stillPending) {
+            try {
+                stillPending = !ConversionJobs.sweep(ctx).isEmpty();
+            } catch (Throwable ignored) {
+                stillPending = true;
+            }
+        }
+        if (stillPending) {
+            // Re-arm if the worker was stopped mid-pass or new/paused jobs
+            // remain pending. Return success so WorkManager's own backoff
+            // does not race this explicit schedule.
+            ConversionWatchdog.retry(ctx);
+        } else {
+            ConversionWatchdog.cancel(ctx);
         }
         return Result.success();
     }
 
-    private void goForeground(Context ctx) {
-        try {
-            Notification n = ConversionService.buildWatchdogNotif(ctx);
-            ForegroundInfo info = HardwareApiManager.get()
-                    .createForegroundInfo(NOTIF_ID, n, false);
-            setForegroundAsync(info).get(8, TimeUnit.SECONDS);
-        } catch (Throwable t) {
-            CrashLog.breadcrumb(ctx, "conv watchdog foreground failed: " + t);
+    @Override
+    public void onStopped() {
+        super.onStopped();
+        if (!ConversionService.isRunning()) {
+            ConversionJobs.markRunningPausedForBudget();
         }
     }
 }

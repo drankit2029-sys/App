@@ -110,42 +110,57 @@ public final class TakeSaver {
     public static Result convertRaw(Context ctx, File raw, String title,
                                     RecordPreset preset, SaveFormat save,
                                     Progress cb) throws Exception {
-        if (raw == null || !raw.exists()) throw new IllegalStateException("empty");
-        long dur = Math.max(durationOf(raw), 1000);
+        return convertRaw(ctx, raw, raw, title, preset, save, cb);
+    }
+
+    /**
+     * Converts {@code audioSource} while deriving the {@code .part}, final
+     * output name, and adoption record from {@code identityRaw}. Used when a
+     * deferred FX bake must convert from a temporary baked copy while an active
+     * reader still holds the original raw open.
+     */
+    static Result convertRaw(Context ctx, File audioSource, File identityRaw,
+                             String title, RecordPreset preset, SaveFormat save,
+                             Progress cb) throws Exception {
+        if (audioSource == null || !audioSource.exists()) {
+            throw new IllegalStateException("empty");
+        }
+        File idRaw = identityRaw != null ? identityRaw : audioSource;
+        long dur = Math.max(durationOf(audioSource), 1000);
         SaveFormat eff = save.effective(preset);
         CrashLog.breadcrumb(ctx, "convert start " + eff.id);
-        File part = ConversionJob.partFor(raw);
+        File part = ConversionJob.partFor(idRaw);
         // noinspection ResultOfMethodCallIgnored
         part.delete();
         File fin = null;
         try {
             switch (eff) {
                 case WAV16:
-                    FormatConverter.toWav16(raw, part, pct -> post(cb, pct));
+                    FormatConverter.toWav16(audioSource, part, pct -> post(cb, pct));
                     break;
                 case WAV24:
-                    FormatConverter.toWav24(raw, part, pct -> post(cb, pct));
+                    FormatConverter.toWav24(audioSource, part, pct -> post(cb, pct));
                     break;
                 case WAV32:
-                    FormatConverter.toWav32(raw, part, pct -> post(cb, pct));
+                    FormatConverter.toWav32(audioSource, part, pct -> post(cb, pct));
                     break;
                 case AMR_NB:
-                    FormatConverter.toAmr(raw, part, false, pct -> post(cb, pct));
+                    FormatConverter.toAmr(audioSource, part, false, pct -> post(cb, pct));
                     break;
                 case AMR_WB:
-                    FormatConverter.toAmr(raw, part, true, pct -> post(cb, pct));
+                    FormatConverter.toAmr(audioSource, part, true, pct -> post(cb, pct));
                     break;
                 case FLAC:
-                    FormatConverter.toFlac(raw, part, pct -> post(cb, pct));
+                    FormatConverter.toFlac(audioSource, part, pct -> post(cb, pct));
                     break;
                 case OPUS:
-                    FormatConverter.toOpus(raw, part, preset.aacBitrate,
+                    FormatConverter.toOpus(audioSource, part, preset.aacBitrate,
                             pct -> post(cb, pct));
                     break;
                 case M4A:
                 case AUTO:
                 default:
-                    FormatConverter.toM4a(raw, part, preset.aacBitrate,
+                    FormatConverter.toM4a(audioSource, part, preset.aacBitrate,
                             pct -> post(cb, pct));
                     break;
             }
@@ -154,11 +169,11 @@ public final class TakeSaver {
             // label. Some devices do that, so measure rather than trust: fall
             // back to 24-bit WAV, which is lossless by definition.
             if (eff == SaveFormat.FLAC && flacLooksIneffective(part.length(),
-                    raw.length())) {
+                    audioSource.length())) {
                 long bloated = part.length();
                 // noinspection ResultOfMethodCallIgnored
                 part.delete();
-                FormatConverter.toWav24(raw, part, null);
+                FormatConverter.toWav24(audioSource, part, null);
                 eff = SaveFormat.WAV24;
                 CrashLog.breadcrumb(ctx, "flac ineffective ("
                         + bloated + " bytes), fell back to wav24");
@@ -173,15 +188,15 @@ public final class TakeSaver {
             // point fin exists on disk — a cancel here must not leave a
             // converted file behind that reconcile() would later adopt.
             post(cb, 100);
-            fin = uniqueFinal(raw, eff.extension());
+            fin = uniqueFinal(idRaw, eff.extension());
             if (!part.renameTo(fin)) {
                 throw new IllegalStateException("adopt part failed");
             }
-            ConversionJobs.recordAdopted(raw, fin);
+            ConversionJobs.recordAdopted(idRaw, fin);
         } catch (Throwable t) {
             // Preserve the .part on an Android 15 FGS timeout for resumable
             // WAV formats so the restarted job can pick up where it stopped.
-            boolean keepWavPart = t.getClass().getSimpleName().contains("Timeout")
+            boolean keepWavPart = ConversionService.isTimeoutPause(t)
                     && (eff == SaveFormat.WAV16 || eff == SaveFormat.WAV24
                     || eff == SaveFormat.WAV32);
             if (!keepWavPart && part.exists()) {

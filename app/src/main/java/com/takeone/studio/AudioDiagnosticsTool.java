@@ -1,5 +1,7 @@
 package com.takeone.studio;
 
+import android.content.Context;
+
 import java.util.Locale;
 
 /**
@@ -26,9 +28,21 @@ final class AudioDiagnosticsTool {
         int clippedRuns;
         int clippedSamples;
 
-        /** One-line summary for the studio dialog. */
+        /** One-line summary for the studio dialog (localized). */
+        public String summary(Context ctx) {
+            if (ctx == null) return summary();
+            String wcagLabel = ctx.getString(wcagPass
+                    ? R.string.diag_wcag_pass
+                    : R.string.diag_wcag_below);
+            return ctx.getString(R.string.diag_summary_fmt,
+                    peakDbfs, truePeakDbfs, rmsDbfs, integratedLufs,
+                    dynamicRangeLu, dcOffsetPercent, contrastDb,
+                    wcagLabel, clippedRuns);
+        }
+
+        /** One-line summary for pure-Java callers and unit tests. */
         public String summary() {
-            return String.format(Locale.US,
+            return String.format(Locale.getDefault(),
                     "Peak %.1f dBFS • True peak %.1f dBFS • RMS %.1f dBFS"
                             + " • %.1f LUFS • DR %.1f LU • DC %.2f%%"
                             + " • Contrast %.1f dB %s • Clipped runs %d",

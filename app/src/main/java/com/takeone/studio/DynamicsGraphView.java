@@ -5,9 +5,14 @@ import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.os.Bundle;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
+import androidx.core.view.ViewCompat;
 import android.view.ViewParent;
+import android.view.accessibility.AccessibilityEvent;
+import android.view.accessibility.AccessibilityNodeInfo;
 
 /**
  * Fairlight-style interactive dynamics canvas: draws the input-vs-output
@@ -26,8 +31,10 @@ final class DynamicsGraphView extends View {
     private final Paint grBar = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint grTrack = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint focusRing = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path path = new Path();
     private boolean dragging = false;
+    private boolean keyboardEditMode = false;
 
     private static final float DB_MIN = -60f;
     private static final float DB_MAX = 0f;
@@ -55,6 +62,12 @@ final class DynamicsGraphView extends View {
         grBar.setColor(0xFFFF4D4F);
         text.setColor(0xFF8A93A0);
         text.setTextSize(9.5f * density);
+        focusRing.setStyle(Paint.Style.STROKE);
+        focusRing.setStrokeWidth(Math.max(2f, 2f * density));
+        focusRing.setColor(0xFF4EA1FF);
+        setFocusable(true);
+        setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
+        updateAccessibilityDescription();
     }
 
     @Override
@@ -206,8 +219,170 @@ final class DynamicsGraphView extends View {
             slot.extraParams.put("dyncomp_ratio", ratioRaw);
         }
         if (!slot.enabled) slot.enabled = true;
+        updateAccessibilityDescription();
         if (onMutated != null) onMutated.run();
         invalidate();
+    }
+
+    private void updateAccessibilityDescription() {
+        setContentDescription(getContext().getString(
+                R.string.a11y_dynamics_curve,
+                currentThresholdDb(), currentRatio(), currentKneeDb()));
+    }
+
+    private void adjustThresholdByStep(float deltaDb) {
+        if (slot.type == DspChain.EffectType.COMPRESSOR) {
+            float targetThresh = Math.max(-23f, Math.min(-2f, currentThresholdDb() + deltaDb));
+            float normThresh = (-2f - targetThresh) / 21f;
+            slot.value = Math.max(0, Math.min(100, Math.round(normThresh * 100f)));
+        } else if (slot.type == DspChain.EffectType.MULTIBAND_COMPRESSOR) {
+            int cur = extra("mb_midt", -1800);
+            int next = Math.max(-6000, Math.min(0, cur + Math.round(deltaDb * 100f)));
+            slot.extraParams.put("mb_midt", next);
+            slot.extraParams.put("mb_lowt", Math.max(-6000, next - 400));
+            slot.extraParams.put("mb_hight", Math.max(-6000, next - 200));
+        } else {
+            int next = Math.max(-6000, Math.min(-100, slot.value + Math.round(deltaDb * 100f)));
+            slot.value = next;
+        }
+        if (!slot.enabled) slot.enabled = true;
+        updateAccessibilityDescription();
+        if (onMutated != null) onMutated.run();
+        invalidate();
+    }
+
+    private void adjustRatioByStep(float deltaRatio) {
+        if (slot.type == DspChain.EffectType.COMPRESSOR) {
+            int cur = extra("comp_ratio", 600);
+            int next = Math.max(100, Math.min(1200, cur + Math.round(deltaRatio * 100f)));
+            slot.extraParams.put("comp_ratio", next);
+        } else if (slot.type == DspChain.EffectType.MULTIBAND_COMPRESSOR) {
+            int cur = extra("mb_midr", 300);
+            int next = Math.max(100, Math.min(1200, cur + Math.round(deltaRatio * 100f)));
+            slot.extraParams.put("mb_midr", next);
+        } else {
+            int cur = extra("dyncomp_ratio", 300);
+            int next = Math.max(110, Math.min(2000, cur + Math.round(deltaRatio * 100f)));
+            slot.extraParams.put("dyncomp_ratio", next);
+        }
+        if (!slot.enabled) slot.enabled = true;
+        updateAccessibilityDescription();
+        if (onMutated != null) onMutated.run();
+        invalidate();
+    }
+
+    @Override
+    public void onInitializeAccessibilityNodeInfo(AccessibilityNodeInfo info) {
+        super.onInitializeAccessibilityNodeInfo(info);
+        updateAccessibilityDescription();
+        info.setContentDescription(getContentDescription());
+        info.setClassName(android.widget.SeekBar.class.getName());
+        info.addAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD);
+        info.addAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD);
+        info.addAction(new AccessibilityNodeInfo.AccessibilityAction(
+                R.id.a11y_action_ratio_down,
+                getContext().getString(R.string.a11y_action_ratio_down)));
+        info.addAction(new AccessibilityNodeInfo.AccessibilityAction(
+                R.id.a11y_action_ratio_up,
+                getContext().getString(R.string.a11y_action_ratio_up)));
+    }
+
+    @Override
+    public boolean performAccessibilityAction(int action, Bundle arguments) {
+        if (action == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) {
+            adjustThresholdByStep(2f);
+            sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED);
+            return true;
+        }
+        if (action == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD) {
+            adjustThresholdByStep(-2f);
+            sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED);
+            return true;
+        }
+        if (action == R.id.a11y_action_ratio_down) {
+            adjustRatioByStep(-0.5f);
+            sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED);
+            announceForAccessibility(getContentDescription());
+            return true;
+        }
+        if (action == R.id.a11y_action_ratio_up) {
+            adjustRatioByStep(0.5f);
+            sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED);
+            announceForAccessibility(getContentDescription());
+            return true;
+        }
+        return super.performAccessibilityAction(action, arguments);
+    }
+
+    @Override
+    protected void onFocusChanged(boolean gainFocus, int direction,
+                                  android.graphics.Rect previouslyFocusedRect) {
+        super.onFocusChanged(gainFocus, direction, previouslyFocusedRect);
+        if (!gainFocus) {
+            keyboardEditMode = false;
+            ViewCompat.setStateDescription(this, getContext().getString(R.string.a11y_graph_mode_nav));
+        }
+        invalidate();
+    }
+
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_DPAD_CENTER:
+            case KeyEvent.KEYCODE_ENTER:
+            case KeyEvent.KEYCODE_NUMPAD_ENTER: {
+                keyboardEditMode = !keyboardEditMode;
+                String modeDesc = getContext().getString(keyboardEditMode
+                        ? R.string.a11y_graph_mode_edit : R.string.a11y_graph_mode_nav);
+                ViewCompat.setStateDescription(this, modeDesc);
+                announceForAccessibility(modeDesc);
+                sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED);
+                invalidate();
+                return true;
+            }
+            case KeyEvent.KEYCODE_ESCAPE:
+                if (keyboardEditMode) {
+                    keyboardEditMode = false;
+                    String navDesc = getContext().getString(R.string.a11y_graph_mode_nav);
+                    ViewCompat.setStateDescription(this, navDesc);
+                    announceForAccessibility(navDesc);
+                    invalidate();
+                    return true;
+                }
+                return false;
+            case KeyEvent.KEYCODE_DPAD_RIGHT:
+                if (!keyboardEditMode) return super.onKeyDown(keyCode, event);
+                adjustThresholdByStep(2f);
+                sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED);
+                return true;
+            case KeyEvent.KEYCODE_DPAD_LEFT:
+                if (!keyboardEditMode) return super.onKeyDown(keyCode, event);
+                adjustThresholdByStep(-2f);
+                sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED);
+                return true;
+            case KeyEvent.KEYCODE_DPAD_UP:
+                if (!keyboardEditMode) return super.onKeyDown(keyCode, event);
+                adjustRatioByStep(0.5f);
+                sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED);
+                return true;
+            case KeyEvent.KEYCODE_DPAD_DOWN:
+                if (!keyboardEditMode) return super.onKeyDown(keyCode, event);
+                adjustRatioByStep(-0.5f);
+                sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED);
+                return true;
+            case KeyEvent.KEYCODE_PLUS:
+            case KeyEvent.KEYCODE_NUMPAD_ADD:
+                adjustThresholdByStep(2f);
+                sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED);
+                return true;
+            case KeyEvent.KEYCODE_MINUS:
+            case KeyEvent.KEYCODE_NUMPAD_SUBTRACT:
+                adjustThresholdByStep(-2f);
+                sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED);
+                return true;
+            default:
+                return super.onKeyDown(keyCode, event);
+        }
     }
 
     @Override
@@ -268,14 +443,26 @@ final class DynamicsGraphView extends View {
         // Threshold handle.
         float tx = xForDb(threshold, w);
         float ty = yForDb(threshold, h);
-        knee.setColor(dragging ? 0xFF4EA1FF : 0xFFFFB020);
+        boolean keyFocused = isFocused();
+        if (dragging) {
+            knee.setColor(0xFF4EA1FF);
+        } else if (keyFocused) {
+            knee.setColor(keyboardEditMode ? 0xFFFFB347 : 0xFF4EA1FF);
+        } else {
+            knee.setColor(0xFFFFB020);
+        }
+        if (keyFocused) {
+            focusRing.setStrokeWidth(Math.max(2f, 2f * density));
+            focusRing.setColor(keyboardEditMode ? 0xFFFFB347 : 0xFF4EA1FF);
+            canvas.drawCircle(tx, ty, 9f * density, focusRing);
+        }
         canvas.drawCircle(tx, ty, 6f * density, knee);
         canvas.drawCircle(tx, ty, 2.5f * density, grid);
 
         // Readout on top-left.
         text.setTextAlign(Paint.Align.LEFT);
-        String summary = String.format(java.util.Locale.US,
-                "Thresh %.1f dB  •  Ratio %.1f:1", threshold, ratio);
+        String summary = getContext().getString(
+                R.string.fx_dynamics_hud, threshold, ratio);
         canvas.drawText(summary, 8 * density, 14 * density, text);
 
         // Gain reduction meter on the right edge.
@@ -293,8 +480,15 @@ final class DynamicsGraphView extends View {
         canvas.drawRect(meterX, h - 8 * density - barH, meterX + meterW,
                 h - 8 * density, grBar);
         text.setTextAlign(Paint.Align.RIGHT);
-        canvas.drawText(String.format(java.util.Locale.US, "-%.1f dB", grDb),
+        canvas.drawText(String.format(java.util.Locale.getDefault(), "-%.1f dB", grDb),
                 meterX - 4 * density, 14 * density, text);
+        if (isFocused()) {
+            float stroke = Math.max(2f, 2f * density);
+            focusRing.setStrokeWidth(stroke);
+            focusRing.setColor(keyboardEditMode ? 0xFFFFB347 : 0xFF4EA1FF);
+            float inset = stroke * 0.5f;
+            canvas.drawRect(inset, inset, w - inset, h - inset, focusRing);
+        }
         if (FxTelemetry.isEnabled()) {
             postInvalidateDelayed(50);
         }

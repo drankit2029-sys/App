@@ -1,24 +1,79 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Brand / surfaces -->
-    <color name="bg">#FF0E1013</color>
-    <color name="surface">#FF171B21</color>
-    <color name="surface_hi">#FF20262E</color>
-    <color name="divider">#FF262C35</color>
+    <!-- Studio Obsidian & Charcoal Surface Hierarchy -->
+    <color name="bg">#FF08090C</color>
+    <color name="surface_base">#FF11141A</color>
+    <color name="surface">#FF161A22</color>
+    <color name="surface_hi">#FF1E232E</color>
+    <color name="surface_elevated">#FF252B38</color>
+    <color name="divider">#FF262D3B</color>
+    <color name="border_specular">#1FFFFFFF</color>
+    <color name="border_subtle">#14FFFFFF</color>
+    <color name="border_accent">#66FF3B30</color>
 
-    <!-- Text -->
-    <color name="text_primary">#FFF2F4F7</color>
-    <color name="text_secondary">#FF9AA3AF</color>
-    <color name="text_hint">#FF8A93A0</color>
+    <!-- Typography -->
+    <color name="text_primary">#FFF4F6FA</color>
+    <color name="text_secondary">#FF98A2B3</color>
+    <color name="text_hint">#FF8E98AD</color>
 
-    <!-- Accent -->
+    <!-- Studio Accents & Meters -->
     <color name="record">#FFFF3B30</color>
-    <color name="record_halo">#2EFF3B30</color>
-    <color name="record_dark">#FFB3271E</color>
-    <color name="ok">#FF34C759</color>
-    <color name="star">#FFFF9F0A</color>
-    <color name="wave_idle">#FF3A414B</color>
+    <color name="record_bright">#FFFF5449</color>
+    <color name="record_halo">#38FF3B30</color>
+    <color name="record_dark">#FFC8231A</color>
+    <color name="record_tint">#26FF3B30</color>
+    <color name="ok">#FF32D74B</color>
+    <color name="ok_tint">#2432D74B</color>
+    <color name="star">#FFFFB020</color>
+    <color name="wave_idle">#FF323A47</color>
     <color name="wave_live">#FFFF3B30</color>
+
+    <!-- Permission Modal Semantic Tokens (WCAG AA >= 4.8:1) -->
+    <color name="perm_cta_bg">#FFD92B22</color>
+    <color name="perm_cta_bg_end">#FFB81E16</color>
+    <color name="perm_warning">#FFF59E0B</color>
+    <color name="perm_warning_tint">#24F59E0B</color>
+    <color name="perm_warning_stroke">#4DF59E0B</color>
+    <color name="perm_warning_card_bg">#1AF59E0B</color>
+    <color name="perm_info">#FF38BDF8</color>
+    <color name="perm_info_tint">#2438BDF8</color>
+    <color name="perm_info_stroke">#4D38BDF8</color>
+
+    <!-- Pro-Audio Effects Rack Console Surfaces & Module Accents -->
+    <color name="fx_rack_bg_top">#FF141821</color>
+    <color name="fx_rack_bg_bottom">#FF0D1017</color>
+    <color name="fx_rack_border">#FF262D3C</color>
+    <color name="fx_rack_divider">#FF202634</color>
+    <color name="fx_card_enabled">#FF151922</color>
+    <color name="fx_card_enabled_top">#FF191E2A</color>
+    <color name="fx_card_bypassed">#FF101319</color>
+    <color name="fx_card_border_enabled">#FF2A3140</color>
+    <color name="fx_card_border_bypassed">#FF1D222D</color>
+    <color name="fx_text_summary">#FFCBD5E1</color>
+    <color name="fx_power_on">#FF34D399</color>
+    <color name="fx_accent_restoration">#FF2DD4BF</color>
+    <color name="fx_accent_dynamics">#FFF59E0B</color>
+    <color name="fx_accent_eq">#FF38BDF8</color>
+    <color name="fx_accent_spatial">#FFA78BFA</color>
+    <color name="fx_accent_time">#FF60A5FA</color>
+    <color name="fx_accent_creative">#FFC084FC</color>
+    <color name="fx_accent_tools">#FF94A3B8</color>
+    <color name="fx_accent_analyzer">#FF34D399</color>
+
+    <!-- Split-Pane Divider -->
+    <color name="divider_hairline">#18FFFFFF</color>
+    <color name="divider_grip">#A6FFFFFF</color>
+    <color name="divider_grip_active">#FFFF3B30</color>
+
+    <!-- Responsive Studio Console, Stage & Inspector Surfaces -->
+    <color name="studio_dock_bg_top">#F21C222D</color>
+    <color name="studio_dock_bg_bottom">#EB12161F</color>
+    <color name="studio_dock_border">#24FFFFFF</color>
+    <color name="studio_stage_bg_top">#FF151922</color>
+    <color name="studio_stage_bg_bottom">#FF10131B</color>
+    <color name="studio_stage_border">#FF262D3C</color>
+    <color name="studio_inspector_bg">#FF11141B</color>
+    <color name="studio_inspector_border">#1CFFFFFF</color>
 
     <!-- Legacy -->
     <color name="purple_200">#FFBB86FC</color>

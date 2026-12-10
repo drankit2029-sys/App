@@ -1,8 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
-<set xmlns:android="http://schemas.android.com/apk/res/android">
-    <translate
-        android:fromYDelta="-30%" android:toYDelta="0%"
-        android:duration="260"
-        android:interpolator="@android:interpolator/decelerate_cubic" />
-    <alpha android:fromAlpha="0.0" android:toAlpha="1.0" android:duration="220" />
+<set xmlns:android="http://schemas.android.com/apk/res/android"
+    android:interpolator="@android:interpolator/decelerate_cubic"
+    android:shareInterpolator="true">
+    <translate android:fromYDelta="-18dp" android:toYDelta="0dp" android:duration="220" />
+    <scale
+        android:fromXScale="0.96" android:toXScale="1.0"
+        android:fromYScale="0.96" android:toYScale="1.0"
+        android:pivotX="50%" android:pivotY="0%"
+        android:duration="220" />
+    <alpha android:fromAlpha="0.0" android:toAlpha="1.0" android:duration="190" />
 </set>

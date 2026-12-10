@@ -7,8 +7,11 @@ import android.graphics.RectF;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.util.AttributeSet;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.accessibility.AccessibilityEvent;
+import android.view.accessibility.AccessibilityNodeInfo;
 
 import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
@@ -62,9 +65,6 @@ public class WaveformView extends View {
     private final Paint selBorderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint handlePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint handleGripPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint fxEdgePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint fxSelFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint fxSelBorderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF rect = new RectF();
 
     private float[] history = new float[COLS];
@@ -96,6 +96,9 @@ public class WaveformView extends View {
     private final Deque<float[]> redoPeakStack = new ArrayDeque<>();
     private final Deque<Float> redoFramesPerBar = new ArrayDeque<>();
     private float[] savedReplaceTailPeaks = null;
+    private float[] savedReplaceRollbackPeaks = null;
+    private float savedReplaceRollbackFpb = 2400f;
+    private float savedReplaceRollbackPlayhead = 0f;
     private float[] stashedParentPeaks = null;
     private int stashedParentSelStart = 0;
     private int stashedParentSelEnd = 0;
@@ -188,16 +191,10 @@ public class WaveformView extends View {
         handleGripPaint.setStrokeCap(Paint.Cap.ROUND);
         handleGripPaint.setColor(0xFFF2F4F7);
         handleGripPaint.setStrokeWidth(1.5f);
-        fxEdgePaint.setStyle(Paint.Style.STROKE);
-        fxEdgePaint.setColor(0xCCFF9F0A);
-        fxEdgePaint.setStrokeWidth(1.5f);
-        fxSelFillPaint.setStyle(Paint.Style.FILL);
-        fxSelFillPaint.setColor(0x2EFF9F0A);
-        fxSelBorderPaint.setStyle(Paint.Style.STROKE);
-        fxSelBorderPaint.setColor(0xFFFF9F0A);
-        fxSelBorderPaint.setStrokeWidth(2f);
         setClickable(true);
+        setFocusable(true);
         Arrays.fill(history, 0f);
+        updateAccessibilityDescription();
     }
 
     public void setOnZoomGesture(OnZoomGesture l) {
@@ -217,6 +214,7 @@ public class WaveformView extends View {
         float clamped = Math.max(0f, Math.min(1f, frac));
         playheadPos = clampPlayheadToFxLocked(clamped * count);
         playheadIndex = Math.round(playheadPos);
+        updateAccessibilityDescription();
         postInvalidateOnAnimation();
     }
 
@@ -993,6 +991,9 @@ public class WaveformView extends View {
 
     public synchronized void beginReplaceSelection() {
         if (!hasSelection()) return;
+        savedReplaceRollbackPeaks = copyPeaksBounded(history, count, null);
+        savedReplaceRollbackFpb = framesPerBar;
+        savedReplaceRollbackPlayhead = playheadPos;
         int s = Math.max(0, Math.min(count, selStartIdx));
         int e = Math.max(s, Math.min(count, selEndIdx));
         int tailLen = Math.max(0, count - e);
@@ -1003,12 +1004,14 @@ public class WaveformView extends View {
         playheadPos = s;
         playheadIndex = s;
         selectionActive = false;
+        updateAccessibilityDescription();
         postInvalidateOnAnimation();
     }
 
     public synchronized void finishReplaceSelection() {
         float[] tail = savedReplaceTailPeaks;
         savedReplaceTailPeaks = null;
+        savedReplaceRollbackPeaks = null;
         int replaceEnd = count;
         if (tail != null && tail.length > 0) {
             for (float v : tail) {
@@ -1018,6 +1021,28 @@ public class WaveformView extends View {
         playheadPos = replaceEnd;
         playheadIndex = replaceEnd;
         selectionActive = false;
+        updateAccessibilityDescription();
+        postInvalidateOnAnimation();
+    }
+
+    /** Rolls back an aborted Select &amp; Replace before capture starts. */
+    public synchronized void endReplaceSelection() {
+        savedReplaceTailPeaks = null;
+        if (savedReplaceRollbackPeaks != null) {
+            int n = Math.min(savedReplaceRollbackPeaks.length, MAX_HISTORY);
+            if (history.length < n) {
+                history = new float[Math.min(MAX_HISTORY, Math.max(COLS, n))];
+            }
+            Arrays.fill(history, 0f);
+            System.arraycopy(savedReplaceRollbackPeaks, 0, history, 0, n);
+            count = n;
+            framesPerBar = savedReplaceRollbackFpb;
+            playheadPos = Math.max(0f, Math.min(count, savedReplaceRollbackPlayhead));
+            playheadIndex = Math.round(playheadPos);
+            savedReplaceRollbackPeaks = null;
+        }
+        replacingInPlace = false;
+        updateAccessibilityDescription();
         postInvalidateOnAnimation();
     }
 
@@ -2664,6 +2689,121 @@ public class WaveformView extends View {
         if (!isLive && n > 0) {
             canvas.drawCircle(centerX, topY + 3f * density, 3.2f * density, playPaint);
         }
+    }
+
+    private static String formatA11ySeconds(float bucketPos, float fpb) {
+        long ms = Math.max(0L, Math.round(
+                bucketPos * Math.max(1f, fpb) * 1000.0 / RecordingEngine.SAMPLE_RATE));
+        long totalSec = ms / 1000L;
+        long mins = totalSec / 60L;
+        long secs = totalSec % 60L;
+        return String.format(java.util.Locale.US, "%d:%02d", mins, secs);
+    }
+
+    private synchronized String buildAccessibilityDescriptionLocked() {
+        Context ctx = getContext();
+        if (count <= 0) {
+            return ctx != null
+                    ? ctx.getString(R.string.a11y_waveform_empty)
+                    : "Audio waveform, empty";
+        }
+        String pos = formatA11ySeconds(playheadPos, framesPerBar);
+        String dur = formatA11ySeconds(count, framesPerBar);
+        if (hasSelection()) {
+            float lo = Math.min(selStartPos, selEndPos);
+            float hi = Math.max(selStartPos, selEndPos);
+            String sStr = formatA11ySeconds(lo, framesPerBar);
+            String eStr = formatA11ySeconds(hi, framesPerBar);
+            return ctx != null
+                    ? ctx.getString(R.string.a11y_waveform_desc_with_sel, pos, dur, sStr, eStr)
+                    : ("Audio waveform, playhead at " + pos + " of " + dur
+                            + ", selected " + sStr + " to " + eStr);
+        }
+        return ctx != null
+                ? ctx.getString(R.string.a11y_waveform_desc, pos, dur)
+                : ("Audio waveform, playhead at " + pos + " of " + dur);
+    }
+
+    private void updateAccessibilityDescription() {
+        setContentDescription(buildAccessibilityDescriptionLocked());
+    }
+
+    private boolean scrubByAccessibility(int direction) {
+        int idx;
+        float frac;
+        synchronized (this) {
+            if (live || count <= 0) return false;
+            float oneSecBuckets = RecordingEngine.SAMPLE_RATE / Math.max(1f, framesPerBar);
+            float fivePctBuckets = count * 0.05f;
+            float step = Math.max(1f, Math.max(fivePctBuckets, oneSecBuckets));
+            float next = clampPlayheadToFxLocked(playheadPos + direction * step);
+            if (Math.abs(next - playheadPos) < 1e-4f) return false;
+            playheadPos = next;
+            playheadIndex = Math.round(playheadPos);
+            idx = playheadIndex;
+            frac = Math.max(0f, Math.min(1f, playheadPos / (float) count));
+        }
+        updateAccessibilityDescription();
+        postInvalidateOnAnimation();
+        TimelineListener tl = timelineListener;
+        if (tl != null) {
+            tl.onScrollStarted();
+            tl.onPlayheadScrubbed(idx, frac);
+        }
+        return true;
+    }
+
+    @Override
+    public void onInitializeAccessibilityNodeInfo(AccessibilityNodeInfo info) {
+        super.onInitializeAccessibilityNodeInfo(info);
+        String desc = buildAccessibilityDescriptionLocked();
+        setContentDescription(desc);
+        info.setContentDescription(desc);
+        info.setClassName(android.widget.SeekBar.class.getName());
+        boolean canFwd;
+        boolean canBack;
+        synchronized (this) {
+            canFwd = !live && count > 0 && playheadPos < count;
+            canBack = !live && count > 0 && playheadPos > 0f;
+        }
+        if (canFwd) {
+            info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD);
+        }
+        if (canBack) {
+            info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD);
+        }
+    }
+
+    @Override
+    public boolean performAccessibilityAction(int action, Bundle arguments) {
+        if (super.performAccessibilityAction(action, arguments)) {
+            return true;
+        }
+        if (action == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) {
+            if (scrubByAccessibility(1)) {
+                sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED);
+                return true;
+            }
+            return false;
+        }
+        if (action == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD) {
+            if (scrubByAccessibility(-1)) {
+                sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED);
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
+            if (scrubByAccessibility(1)) return true;
+        } else if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT) {
+            if (scrubByAccessibility(-1)) return true;
+        }
+        return super.onKeyDown(keyCode, event);
     }
 }
 

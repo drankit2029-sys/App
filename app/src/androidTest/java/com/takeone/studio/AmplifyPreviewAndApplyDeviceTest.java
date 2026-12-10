@@ -42,7 +42,6 @@ public class AmplifyPreviewAndApplyDeviceTest {
     public void dialRepaintsPreviewAndApplyChangesAudio() throws Exception {
         Instrumentation instr = InstrumentationRegistry.getInstrumentation();
         Context ctx = instr.getTargetContext();
-        TrialAndBillingManager.setTestOverridePro(Boolean.TRUE);
         AdMobManager.setTestOverrideAdsEnabled(Boolean.FALSE);
 
         File work = new File(RecordingEngine.takesDir(ctx),
@@ -134,9 +133,9 @@ public class AmplifyPreviewAndApplyDeviceTest {
                 previewChanged > 3);
 
         ui(activity, () -> {
-            View apply = root.findViewById(R.id.fxApplyBtn);
-            assertNotNull("Apply button missing", apply);
-            apply.performClick();
+            View stop = activity.findViewById(R.id.fabStopWrap);
+            assertNotNull("Stop FAB missing", stop);
+            stop.performClick();
         });
         for (int i = 0; i < 100; i++) {
             if (baked(frag)) break;
@@ -146,7 +145,6 @@ public class AmplifyPreviewAndApplyDeviceTest {
         double after = rmsDb(input);
         assertTrue("Apply did not change the take: before=" + before
                 + " after=" + after, after - before > 2.0);
-        TrialAndBillingManager.setTestOverridePro(null);
         AdMobManager.setTestOverrideAdsEnabled(null);
     }
 

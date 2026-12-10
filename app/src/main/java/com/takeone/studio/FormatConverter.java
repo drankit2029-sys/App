@@ -3,7 +3,6 @@ package com.takeone.studio;
 import android.media.MediaCodec;
 import android.media.MediaFormat;
 import android.media.MediaMuxer;
-import android.os.Build;
 import android.os.SystemClock;
 
 import java.io.File;
@@ -120,24 +119,31 @@ public final class FormatConverter {
      */
     public static void toWav32(File src, File dst, Progress cb) throws Exception {
         WavInfo info = readFloatWav(src);
-        long totalSamples = info.dataBytes / 4;
+        int ch = Math.max(1, info.channels);
+        long totalFrames = info.dataBytes / (4L * ch);
+        long totalSamples = totalFrames * ch;
         RandomAccessFile r = new RandomAccessFile(src, "r");
         RandomAccessFile w = null;
         try {
             w = new RandomAccessFile(dst, "rw");
             w.setLength(0);
             w.write(Dsp.wavFloatHeader(info.channels, info.sampleRate,
-                    info.dataBytes));
+                    totalSamples * 4L));
             r.seek(info.dataStart);
             int baseChunk = cb != null
                     ? (int) Math.max(2048L, Math.min((long) CONV_CHUNK, totalSamples / 25L))
                     : CONV_CHUNK;
-            int chunk = MemoryBudget.chunkFrames(baseChunk, info.channels);
-            byte[] buf = new byte[chunk * 4];
+            int chunkFrames = MemoryBudget.chunkFrames(baseChunk, ch);
+            int chunkSamples = chunkFrames * ch;
+            byte[] buf = new byte[chunkSamples * 4];
             long done = 0;
             int lastPct = -1;
             while (done < totalSamples) {
-                int want = (int) Math.min(chunk, totalSamples - done);
+                long remaining = totalSamples - done;
+                int want = (int) Math.min(chunkSamples, remaining);
+                if (remaining >= ch) {
+                    want -= want % ch;
+                }
                 r.readFully(buf, 0, want * 4);
                 w.write(buf, 0, want * 4);
                 done += want;
@@ -164,7 +170,9 @@ public final class FormatConverter {
     /** 32-bit float WAV -> 16-bit PCM WAV. */
     public static void toWav16(File src, File dst, Progress cb) throws Exception {
         WavInfo info = readFloatWav(src);
-        long totalSamples = info.dataBytes / 4;
+        int ch = Math.max(1, info.channels);
+        long totalFrames = info.dataBytes / (4L * ch);
+        long totalSamples = totalFrames * ch;
         RandomAccessFile r = new RandomAccessFile(src, "r");
         RandomAccessFile w = null;
         try {
@@ -175,9 +183,10 @@ public final class FormatConverter {
             int baseChunk = cb != null
                     ? (int) Math.max(2048L, Math.min((long) CONV_CHUNK, totalSamples / 25L))
                     : CONV_CHUNK;
-            int chunk = MemoryBudget.chunkFrames(baseChunk, info.channels);
-            byte[] in = new byte[chunk * 4];
-            byte[] out = new byte[chunk * 2];
+            int chunkFrames = MemoryBudget.chunkFrames(baseChunk, ch);
+            int chunkSamples = chunkFrames * ch;
+            byte[] in = new byte[chunkSamples * 4];
+            byte[] out = new byte[chunkSamples * 2];
             java.nio.FloatBuffer fb = ByteBuffer.wrap(in)
                     .order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
             java.nio.ShortBuffer sb = ByteBuffer.wrap(out)
@@ -185,7 +194,11 @@ public final class FormatConverter {
             long done = 0;
             int lastPct = -1;
             while (done < totalSamples) {
-                int want = (int) Math.min(chunk, totalSamples - done);
+                long remaining = totalSamples - done;
+                int want = (int) Math.min(chunkSamples, remaining);
+                if (remaining >= ch) {
+                    want -= want % ch;
+                }
                 r.readFully(in, 0, want * 4);
                 toInt16(fb, want, sb);
                 w.write(out, 0, want * 2);
@@ -239,7 +252,9 @@ public final class FormatConverter {
      */
     public static void toWav24(File src, File dst, Progress cb) throws Exception {
         WavInfo info = readFloatWav(src);
-        long totalSamples = info.dataBytes / 4;
+        int ch = Math.max(1, info.channels);
+        long totalFrames = info.dataBytes / (4L * ch);
+        long totalSamples = totalFrames * ch;
         RandomAccessFile r = new RandomAccessFile(src, "r");
         RandomAccessFile w = null;
         try {
@@ -250,16 +265,21 @@ public final class FormatConverter {
             int baseChunk = cb != null
                     ? (int) Math.max(2048L, Math.min((long) CONV_CHUNK, totalSamples / 25L))
                     : CONV_CHUNK;
-            int chunk = MemoryBudget.chunkFrames(baseChunk, info.channels);
-            byte[] in = new byte[chunk * 4];
-            byte[] out = new byte[chunk * 3];
+            int chunkFrames = MemoryBudget.chunkFrames(baseChunk, ch);
+            int chunkSamples = chunkFrames * ch;
+            byte[] in = new byte[chunkSamples * 4];
+            byte[] out = new byte[chunkSamples * 3];
             java.nio.FloatBuffer fb = ByteBuffer.wrap(in)
                     .order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
-            int[] ints = new int[chunk];
+            int[] ints = new int[chunkSamples];
             long done = 0;
             int lastPct = -1;
             while (done < totalSamples) {
-                int want = (int) Math.min(chunk, totalSamples - done);
+                long remaining = totalSamples - done;
+                int want = (int) Math.min(chunkSamples, remaining);
+                if (remaining >= ch) {
+                    want -= want % ch;
+                }
                 r.readFully(in, 0, want * 4);
                 toInt24(fb, want, ints);
                 int p = 0;
@@ -409,10 +429,12 @@ public final class FormatConverter {
                                 "encoder never finished");
                     }
                 } else if (oidx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    MediaFormat of = enc.getOutputFormat();
-                    track = muxer.addTrack(of);
-                    muxer.start();
-                    muxStarted = true;
+                    if (!muxStarted) {
+                        MediaFormat of = enc.getOutputFormat();
+                        track = muxer.addTrack(of);
+                        muxer.start();
+                        muxStarted = true;
+                    }
                 } else if (oidx >= 0) {
                     ByteBuffer ob = enc.getOutputBuffer(oidx);
                     if ((bi.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
@@ -454,7 +476,7 @@ public final class FormatConverter {
                 } catch (Exception ignored) {}
             }
         }
-        if (dst.length() < 1024) {
+        if (dst.length() < 128) {
             // noinspection ResultOfMethodCallIgnored
             dst.delete();
             throw new IllegalStateException("encode failed");
@@ -662,15 +684,21 @@ public final class FormatConverter {
         // AMR encoders require exact 20 ms frames: 160 samples at 8 kHz,
         // 320 at 16 kHz. Anything else produces a malformed .3gp.
         final int frameSamples = wideband ? 320 : 160;
-        final int decim = Math.max(1, info.sampleRate / outRate);
+        final boolean exactIntDecim = info.sampleRate >= outRate
+                && (info.sampleRate % outRate) == 0;
+        final int decim = exactIntDecim ? (info.sampleRate / outRate) : 1;
+        final double stepRatio = (double) info.sampleRate / (double) outRate;
         final double cutoff = (wideband ? 7000.0 : 3400.0) / info.sampleRate;
         final int taps = wideband ? 48 : 64;
-        Dsp.FirDecimator decimator =
-                new Dsp.FirDecimator(decim, Dsp.firLowpass(cutoff, taps));
+        Dsp.FirDecimator decimator = exactIntDecim
+                ? new Dsp.FirDecimator(decim, Dsp.firLowpass(cutoff, taps))
+                : null;
 
         final int ch = info.channels;
         final long totalFrames = info.dataBytes / 4 / Math.max(1, ch);
-        final long expectOut = totalFrames / decim;
+        final long expectOut = exactIntDecim
+                ? (totalFrames / decim)
+                : Math.max(1L, Math.round(totalFrames / stepRatio));
         RandomAccessFile r = new RandomAccessFile(src, "r");
         try {
             r.seek(info.dataStart);
@@ -697,6 +725,9 @@ public final class FormatConverter {
             int pendLen = 0;
             long readFrames = 0;
             long fed = 0;
+            double srcPos = 0.0;
+            float prevMono = 0f;
+            boolean hasPrevMono = false;
             boolean tailFlushed = false;
             boolean inEos = false;
             boolean outEos = false;
@@ -740,15 +771,39 @@ public final class FormatConverter {
                                     mono[f] = fb.get(f);
                                 }
                             }
-                            int need = pendLen + want / decim + taps + 16;
+                            int maxChunkOut = exactIntDecim
+                                    ? (want / decim + taps + 16)
+                                    : ((int) Math.ceil((want + 1.0) / stepRatio) + 16);
+                            int need = pendLen + maxChunkOut;
                             if (need > pend.length) {
                                 short[] bigger = new short[Math.max(
                                         pend.length * 2, need)];
                                 System.arraycopy(pend, 0, bigger, 0, pendLen);
                                 pend = bigger;
                             }
-                            pendLen += decimator.push(mono, want, pend,
-                                    pendLen);
+                            if (exactIntDecim) {
+                                pendLen += decimator.push(mono, want, pend,
+                                        pendLen);
+                            } else {
+                                while (srcPos < want - 1) {
+                                    float s;
+                                    if (srcPos < 0.0) {
+                                        float frac = (float) (srcPos + 1.0);
+                                        s = prevMono + (mono[0] - prevMono) * frac;
+                                    } else {
+                                        int i0 = (int) srcPos;
+                                        float frac = (float) (srcPos - i0);
+                                        s = mono[i0] + (mono[i0 + 1] - mono[i0]) * frac;
+                                    }
+                                    if (s > 1f) s = 1f;
+                                    else if (s < -1f) s = -1f;
+                                    pend[pendLen++] = (short) (s * 32767f);
+                                    srcPos += stepRatio;
+                                }
+                                prevMono = mono[want - 1];
+                                hasPrevMono = true;
+                                srcPos -= want;
+                            }
                             readFrames += want;
                         } else if (readFrames >= totalFrames
                                 && !tailFlushed) {
@@ -759,8 +814,15 @@ public final class FormatConverter {
                                 System.arraycopy(pend, 0, bigger, 0, pendLen);
                                 pend = bigger;
                             }
-                            pendLen += decimator.flush(totalFrames, pend,
-                                    pendLen);
+                            if (exactIntDecim) {
+                                pendLen += decimator.flush(totalFrames, pend,
+                                        pendLen);
+                            } else if (hasPrevMono && srcPos >= -1.0 && srcPos < 0.0) {
+                                float s = prevMono;
+                                if (s > 1f) s = 1f;
+                                else if (s < -1f) s = -1f;
+                                pend[pendLen++] = (short) (s * 32767f);
+                            }
                             // Zero-pad the final partial frame so every
                             // queued buffer is an exact AMR frame multiple.
                             int pad = (frameSamples - (pendLen % frameSamples))
@@ -876,7 +938,7 @@ public final class FormatConverter {
                     try { muxer.release(); } catch (Exception ignored) {}
                 }
             }
-            if (dst.length() < 512) {
+            if (dst.length() < 64) {
                 // noinspection ResultOfMethodCallIgnored
                 dst.delete();
                 throw new IllegalStateException("amr encode failed");
@@ -947,44 +1009,6 @@ public final class FormatConverter {
             return si;
         }
 
-        /**
-         * Writes {@code fLaC} + STREAMINFO from a codec-config output buffer
-         * (older OMX FLAC encoders emit CSD via an output buffer instead of
-         * {@code INFO_OUTPUT_FORMAT_CHANGED}) and flushes any pending audio
-         * frames. Returns true once the header has been written.
-         */
-        public static boolean tryWriteFromOutputBuffer(ByteBuffer ob, int offset, int size,
-                                                       int flags, java.io.OutputStream out,
-                                                       java.io.ByteArrayOutputStream pending)
-                throws Exception {
-            if (ob == null || size < STREAMINFO_LEN) return false;
-            boolean isConfig = (flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0;
-            ByteBuffer dup = ob.duplicate();
-            dup.position(offset);
-            dup.limit(offset + size);
-            boolean startsWithMagic = size >= 42
-                    && dup.get(offset) == 'f' && dup.get(offset + 1) == 'L'
-                    && dup.get(offset + 2) == 'a' && dup.get(offset + 3) == 'C';
-            if (!isConfig && !startsWithMagic) return false;
-            byte[] si = streamInfoFromCsd(dup);
-            if (si == null) return false;
-            write(out, si);
-            if (pending != null && pending.size() > 0) {
-                pending.writeTo(out);
-                pending.reset();
-            }
-            // If an OMX encoder prepended the 42-byte header onto the first
-            // audio packet without setting CODEC_CONFIG, emit the trailing
-            // frame bytes too.
-            if (!isConfig && startsWithMagic && size > 42) {
-                byte[] tail = new byte[size - 42];
-                dup.position(offset + 42);
-                dup.get(tail);
-                out.write(tail);
-            }
-            return true;
-        }
-
         /** Writes {@code fLaC} + the last-STREAMINFO block header + payload. */
         public static void write(java.io.OutputStream out, byte[] si)
                 throws Exception {
@@ -995,30 +1019,6 @@ public final class FormatConverter {
             out.write(0x00);
             out.write(STREAMINFO_LEN);
             out.write(si);
-        }
-
-        public static byte[] synthesize(int sampleRate, int channels,
-                                        int bitsPerSample, long totalSamples) {
-            byte[] si = new byte[STREAMINFO_LEN];
-            si[0] = (byte) ((16 >>> 8) & 0xFF);
-            si[1] = (byte) (16 & 0xFF);
-            si[2] = (byte) ((4608 >>> 8) & 0xFF);
-            si[3] = (byte) (4608 & 0xFF);
-            int ch = Math.max(1, Math.min(8, channels));
-            int bps = Math.max(4, Math.min(32, bitsPerSample));
-            long ts = Math.max(0L, totalSamples);
-            si[SI_SAMPLE_RATE] = (byte) ((sampleRate >>> 12) & 0xFF);
-            si[SI_SAMPLE_RATE + 1] = (byte) ((sampleRate >>> 4) & 0xFF);
-            si[SI_SAMPLE_RATE + 2] = (byte) (((sampleRate & 0x0F) << 4)
-                    | (((ch - 1) & 0x07) << 1)
-                    | (((bps - 1) >>> 4) & 0x01));
-            si[SI_TOTAL_SAMPLES] = (byte) ((((bps - 1) & 0x0F) << 4)
-                    | (int) ((ts >>> 32) & 0x0F));
-            si[SI_TOTAL_SAMPLES + 1] = (byte) (ts >>> 24);
-            si[SI_TOTAL_SAMPLES + 2] = (byte) (ts >>> 16);
-            si[SI_TOTAL_SAMPLES + 3] = (byte) (ts >>> 8);
-            si[SI_TOTAL_SAMPLES + 4] = (byte) ts;
-            return si;
         }
 
         /**
@@ -1033,7 +1033,7 @@ public final class FormatConverter {
             if (totalSamples <= 0 || totalSamples >= (1L << 36)) return;
             byte[] si = new byte[STREAMINFO_LEN];
             r.seek(8 + SI_TOTAL_SAMPLES - 1); // byte 12: keep its high bits
-            r.readFully(si, SI_TOTAL_SAMPLES - 1, 5);
+            r.readFully(si, SI_TOTAL_SAMPLES - 1, 6);
             si[SI_TOTAL_SAMPLES] = (byte) ((si[SI_TOTAL_SAMPLES] & 0xF0)
                     | ((totalSamples >>> 32) & 0x0F));
             si[SI_TOTAL_SAMPLES + 1] = (byte) (totalSamples >>> 24);
@@ -1041,7 +1041,7 @@ public final class FormatConverter {
             si[SI_TOTAL_SAMPLES + 3] = (byte) (totalSamples >>> 8);
             si[SI_TOTAL_SAMPLES + 4] = (byte) totalSamples;
             r.seek(8 + SI_TOTAL_SAMPLES - 1);
-            r.write(si, SI_TOTAL_SAMPLES - 1, 5);
+            r.write(si, SI_TOTAL_SAMPLES - 1, 6);
         }
 
         /** Sample rate in Hz from a 34-byte STREAMINFO. */
@@ -1085,12 +1085,11 @@ public final class FormatConverter {
         final long totalFrames = info.dataBytes / 4 / Math.max(1, ch);
 
         MediaFormat fmt = MediaFormat.createAudioFormat("audio/flac", sr, ch);
-        if (Build.VERSION.SDK_INT >= 28) {
-            fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 262144);
-        }
+        fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 262144);
         MediaCodec enc = null;
         java.io.FileOutputStream out = null;
         boolean ok = false;
+        Throwable caught = null;
         try {
             enc = MediaCodec.createEncoderByType("audio/flac");
             enc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
@@ -1178,10 +1177,7 @@ public final class FormatConverter {
                         } catch (Exception ignored) {}
                     } else if (oidx >= 0) {
                         ByteBuffer ob = enc.getOutputBuffer(oidx);
-                        if (!wroteInfo && FlacHeader.tryWriteFromOutputBuffer(
-                                ob, bi.offset, bi.size, bi.flags, out, pending)) {
-                            wroteInfo = true;
-                        } else if ((bi.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
+                        if ((bi.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
                                 && bi.size > 0) {
                             byte[] frame = new byte[bi.size];
                             ob.position(bi.offset);
@@ -1210,14 +1206,9 @@ public final class FormatConverter {
                     r.close();
                 } catch (Exception ignored) {}
             }
-            if (!wroteInfo && pending.size() > 0) {
-                FlacHeader.write(out,
-                        FlacHeader.synthesize(sr, ch, 16, totalFrames));
-                pending.writeTo(out);
-                pending.reset();
-                wroteInfo = true;
-            }
             out.flush();
+            out.close();
+            out = null;
             // The encoder streams, so STREAMINFO's total_samples is 0; patch
             // it now that the frame count is known.
             try {
@@ -1228,8 +1219,11 @@ public final class FormatConverter {
                     rr.close();
                 }
             } catch (Exception ignored) {}
-            ok = wroteInfo && dst.length() > 1024;
+            ok = wroteInfo && dst.length() >= 128;
             if (cb != null) cb.onProgress(100);
+        } catch (Throwable t) {
+            caught = t;
+            throw t;
         } finally {
             if (out != null) {
                 try {
@@ -1247,7 +1241,9 @@ public final class FormatConverter {
             if (!ok) {
                 // noinspection ResultOfMethodCallIgnored
                 dst.delete();
-                throw new IllegalStateException("flac encode failed");
+                if (caught == null) {
+                    throw new IllegalStateException("flac encode failed");
+                }
             }
         }
     }

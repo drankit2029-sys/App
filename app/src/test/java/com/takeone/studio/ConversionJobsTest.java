@@ -369,7 +369,7 @@ public class ConversionJobsTest {
             assertNotNull("new conversion job must start immediately", r1.job);
             assertEquals("Original Take", r1.job.title);
             assertEquals("opus", r1.job.formatId);
-            assertEquals(-1L, r1.job.replaceTakeId);
+            assertEquals(origSyntheticId, r1.job.replaceTakeId);
         } finally {
             if (r1.job != null) ConversionJobs.cancel(r1.job.jobId, true);
             engine.abortAndDelete();
@@ -394,16 +394,18 @@ public class ConversionJobsTest {
                 ctx(), RecordPreset.MEMO, SaveFormat.FLAC, null,
                 finishedSyntheticId, "Finished Take");
         try {
-            assertNull("old Take row must be deleted immediately when Replace is chosen",
+            assertNotNull("old Take row must remain until replacement conversion finishes",
                     TakesRepository.find(oldTake.id));
-            assertFalse("old file on disk must be deleted immediately when Replace is chosen",
+            assertTrue("old file on disk must remain until replacement conversion finishes",
                     finishedFile.exists());
             assertNotNull("new conversion job must be enqueued immediately", r2.job);
             assertEquals("Finished Take", r2.job.title);
             assertEquals("flac", r2.job.formatId);
-            assertEquals(-1L, r2.job.replaceTakeId);
+            assertEquals("deferred replace must retain replaceTakeId on queued job",
+                    oldTake.id, r2.job.replaceTakeId);
         } finally {
             if (r2.job != null) ConversionJobs.cancel(r2.job.jobId, true);
+            TakesRepository.deleteImmediateForReplace(oldTake.id);
             ConversionJobs.forgetCompletion(finishedRawPath);
             engine.abortAndDelete();
         }
@@ -518,54 +520,6 @@ public class ConversionJobsTest {
                 TakesRepository.floatMasterFor(impTake.id, impFile).exists());
     }
 
-    @Test
-    public void freeTierStaysLockedForEveryTakeUntilProIsActive() throws Exception {
-        for (Take t : new java.util.ArrayList<>(TakesRepository.all())) {
-            TakesRepository.deleteImmediateForReplace(t.id);
-        }
-        for (ConversionJob j : new java.util.ArrayList<>(ConversionJobs.active())) {
-            ConversionJobs.cancel(j.jobId, true);
-        }
-        ctx().getSharedPreferences("takeone", Context.MODE_PRIVATE)
-                .edit().clear().commit();
-        TrialAndBillingManager.setTestOverridePro(null);
-
-        TrialAndBillingManager mgr = TrialAndBillingManager.get(ctx());
-        assertFalse("A fresh install without a purchase must be on the free tier",
-                mgr.evaluateEntitlement());
-
-        File dir = RecordingEngine.takesDir(ctx());
-        File f1 = new File(dir, "first_take_" + System.nanoTime() + ".m4a");
-        try (java.io.RandomAccessFile w = new java.io.RandomAccessFile(f1, "rw")) {
-            w.write(new byte[2048]);
-        }
-        Take firstTake = TakesRepository.addRecording(f1, 2000L, "First Take", "M4A");
-
-        // The one-free-recording allowance is gone: saving the first take no
-        // longer unlocks Pro, so a reinstall cannot reset the paywall gate.
-        assertFalse("First recording must not bypass the paywall",
-                mgr.evaluateEntitlement());
-
-        // Belt and braces: a leftover legacy free-recording marker must not
-        // unlock Pro either (fresh installs simply have no such marker).
-        ctx().getSharedPreferences("takeone", Context.MODE_PRIVATE).edit()
-                .putBoolean("free_recording_used", true)
-                .putLong("free_recording_id", firstTake.id)
-                .commit();
-        assertFalse("Legacy free-recording state must not unlock Pro",
-                mgr.evaluateEntitlement());
-
-        // A Play-managed trial or paid purchase is what unlocks every take.
-        TrialAndBillingManager.setTestOverridePro(true);
-        try {
-            assertTrue("An active trial or purchase must unlock the free tier",
-                    mgr.evaluateEntitlement());
-        } finally {
-            TrialAndBillingManager.setTestOverridePro(null);
-        }
-
-        TakesRepository.deleteImmediateForReplace(firstTake.id);
-    }
 
     @Test
     public void formatConversionReportsGranularProgressCallbacks() throws Exception {
@@ -626,16 +580,4 @@ public class ConversionJobsTest {
         }
     }
 
-    @Test
-    public void editingFeaturesAreAlwaysAvailableWithoutPaywall() {
-        android.app.Activity activity = org.robolectric.Robolectric
-                .buildActivity(android.app.Activity.class).setup().get();
-        assertTrue("Paywall must be disabled", !TrialAndBillingManager.isPaywallEnabled());
-        assertTrue("Every editing feature must be allowed",
-                TrialAndBillingManager.requireProOrShowPaywall(activity, "Trim", null));
-        assertTrue("Pro access must always be granted",
-                TrialAndBillingManager.get(activity).hasProAccess());
-        assertTrue("No dialog may be shown",
-                org.robolectric.shadows.ShadowDialog.getLatestDialog() == null);
-    }
 }

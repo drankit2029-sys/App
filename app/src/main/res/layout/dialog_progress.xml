@@ -3,7 +3,7 @@
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:background="@drawable/bg_modal"
-    android:elevation="16dp"
+    android:elevation="20dp"
     android:gravity="center_horizontal"
     android:orientation="vertical"
     android:padding="22dp">
@@ -25,7 +25,9 @@
         android:layout_height="wrap_content"
         android:layout_marginTop="16dp"
         android:max="100"
-        android:progress="0" />
+        android:progress="0"
+        android:progressBackgroundTint="@color/wave_idle"
+        android:progressTint="@color/record" />
 
     <TextView
         android:id="@+id/progressMessage"

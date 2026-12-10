@@ -35,7 +35,6 @@ public class AmplifyUiPathTest {
     public void amplifySlotChangesTheAttachedTake() throws Exception {
         Instrumentation instr = InstrumentationRegistry.getInstrumentation();
         Context ctx = instr.getTargetContext();
-        TrialAndBillingManager.setTestOverridePro(Boolean.TRUE);
         AdMobManager.setTestOverrideAdsEnabled(Boolean.FALSE);
 
         File work = new File(RecordingEngine.takesDir(ctx),
@@ -84,7 +83,6 @@ public class AmplifyUiPathTest {
         assertTrue("Amplify slot must change the take: before=" + before
                 + " dB after=" + after + " dB", after - before > 2.5);
         assertTrue("Amplify must not overflow", peak(input) <= 1.0f);
-        TrialAndBillingManager.setTestOverridePro(null);
         AdMobManager.setTestOverrideAdsEnabled(null);
     }
 
@@ -92,7 +90,6 @@ public class AmplifyUiPathTest {
     public void coupledAmplifySlotChangesTheAttachedTake() throws Exception {
         Instrumentation instr = InstrumentationRegistry.getInstrumentation();
         Context ctx = instr.getTargetContext();
-        TrialAndBillingManager.setTestOverridePro(Boolean.TRUE);
         AdMobManager.setTestOverrideAdsEnabled(Boolean.FALSE);
 
         File work = new File(RecordingEngine.takesDir(ctx),
@@ -142,7 +139,6 @@ public class AmplifyUiPathTest {
         assertTrue("Coupled Amplify slot must change the take: before="
                 + before + " dB after=" + after + " dB", after - before > 0.4);
         assertTrue("Amplify must not overflow", peak(input) <= 1.0f);
-        TrialAndBillingManager.setTestOverridePro(null);
         AdMobManager.setTestOverrideAdsEnabled(null);
     }
 

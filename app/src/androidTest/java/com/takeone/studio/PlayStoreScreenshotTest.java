@@ -113,7 +113,6 @@ public class PlayStoreScreenshotTest {
         try {
             // Ads are suppressed under automated test and with a Pro
             // override; do the same here so listing shots never carry an ad.
-            TrialAndBillingManager.setTestOverridePro(Boolean.TRUE);
             engine.abortAndDelete();
 
             File takesDir = RecordingEngine.takesDir(ctx);

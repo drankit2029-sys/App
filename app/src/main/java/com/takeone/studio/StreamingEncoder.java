@@ -548,9 +548,11 @@ public final class StreamingEncoder {
             throws Exception {
         if (oidx == MediaCodec.INFO_TRY_AGAIN_LATER) return false;
         if (oidx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-            mux.track = mux.muxer.addTrack(enc.getOutputFormat());
-            mux.muxer.start();
-            mux.started = true;
+            if (!mux.started) {
+                mux.track = mux.muxer.addTrack(enc.getOutputFormat());
+                mux.muxer.start();
+                mux.started = true;
+            }
             return false;
         }
         if (oidx >= 0) {
@@ -573,9 +575,7 @@ public final class StreamingEncoder {
     private void pumpFlac() throws Exception {
         MediaFormat fmt = MediaFormat.createAudioFormat("audio/flac",
                 sampleRate, channels);
-        if (android.os.Build.VERSION.SDK_INT >= 28) {
-            fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 262144);
-        }
+        fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 262144);
         MediaCodec enc = MediaCodec.createEncoderByType("audio/flac");
         try {
             enc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
@@ -702,14 +702,6 @@ public final class StreamingEncoder {
                     r.close();
                 } catch (Exception ignored) {}
             }
-            if (!wroteInfo && pending.size() > 0) {
-                FormatConverter.FlacHeader.write(out,
-                        FormatConverter.FlacHeader.synthesize(
-                                sampleRate, channels, 16, done));
-                pending.writeTo(out);
-                pending.reset();
-                wroteInfo = true;
-            }
             out.flush();
             // STREAMINFO total_samples stays 0 on a streaming encode; patch it
             // now that every frame has been fed.
@@ -763,10 +755,7 @@ public final class StreamingEncoder {
                                            ByteArrayOutputStream pending,
                                            boolean wroteInfo) throws Exception {
         ByteBuffer ob = enc.getOutputBuffer(oidx);
-        if (!wroteInfo && FormatConverter.FlacHeader.tryWriteFromOutputBuffer(
-                ob, bi.offset, bi.size, bi.flags, out, pending)) {
-            wroteInfo = true;
-        } else if ((bi.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
+        if ((bi.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
                 && bi.size > 0) {
             byte[] frame = new byte[bi.size];
             ob.position(bi.offset);
@@ -894,7 +883,6 @@ public final class StreamingEncoder {
                         // the intermediate buffer plus copy was pointless.
                         pendLen += decimator.push(mono, want, pend, pendLen);
                         readAbs += want;
-                        framesEncoded = readAbs;
                     } else if (finishing && !canRead && !tailFlushed
                             && avail > 0) {
                         int need = pendLen + taps + frameSamples + 16;
@@ -938,6 +926,7 @@ public final class StreamingEncoder {
                             long pts = fed * 1_000_000L / outRate;
                             enc.queueInputBuffer(idx, 0, want * 2, pts, 0);
                             fed += want;
+                            framesEncoded = Math.min(readAbs, fed * decim);
                             System.arraycopy(pend, want, pend, 0,
                                     pendLen - want);
                             pendLen -= want;
@@ -949,6 +938,7 @@ public final class StreamingEncoder {
                         if (idx >= 0) {
                             enc.queueInputBuffer(idx, 0, 0, 0,
                                     MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                            framesEncoded = readAbs;
                             inEos = true;
                             drainDeadline = SystemClock.elapsedRealtime()
                                     + DRAIN_TIMEOUT_MS;
@@ -983,9 +973,11 @@ public final class StreamingEncoder {
                             }
                         } else if (oidx
                                 == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                            track = muxer.addTrack(enc.getOutputFormat());
-                            muxer.start();
-                            muxStarted = true;
+                            if (!muxStarted) {
+                                track = muxer.addTrack(enc.getOutputFormat());
+                                muxer.start();
+                                muxStarted = true;
+                            }
                         }
                         parkForMore();
                         continue;
@@ -998,9 +990,11 @@ public final class StreamingEncoder {
                         throw new IllegalStateException("encoder never finished");
                     }
                 } else if (oidx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    track = muxer.addTrack(enc.getOutputFormat());
-                    muxer.start();
-                    muxStarted = true;
+                    if (!muxStarted) {
+                        track = muxer.addTrack(enc.getOutputFormat());
+                        muxer.start();
+                        muxStarted = true;
+                    }
                 } else if (oidx >= 0) {
                     ByteBuffer ob = enc.getOutputBuffer(oidx);
                     if ((bi.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0

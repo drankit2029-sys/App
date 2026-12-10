@@ -3,13 +3,14 @@
     android:layout_width="wrap_content"
     android:layout_height="wrap_content"
     android:background="@drawable/bg_modal"
-    android:elevation="16dp"
+    android:elevation="20dp"
     android:gravity="center_vertical"
     android:orientation="horizontal"
     android:paddingStart="18dp"
     android:paddingTop="14dp"
     android:paddingEnd="22dp"
-    android:paddingBottom="14dp">
+    android:paddingBottom="14dp"
+    android:foreground="@drawable/ripple_rounded_24">
 
     <FrameLayout
         android:id="@+id/resultIconBg"
@@ -22,6 +23,7 @@
             android:layout_width="18dp"
             android:layout_height="18dp"
             android:layout_gravity="center"
+            android:importantForAccessibility="no"
             android:src="@drawable/ic_check" />
     </FrameLayout>
 
@@ -59,7 +61,9 @@
     <TextView
         android:id="@+id/resultOk"
         android:layout_width="wrap_content"
-        android:layout_height="32dp"
+        android:layout_height="48dp"
+        android:minHeight="48dp"
+        android:minWidth="48dp"
         android:background="@drawable/bg_btn_ghost"
         android:clickable="true"
         android:focusable="true"
@@ -69,5 +73,6 @@
         android:paddingEnd="12dp"
         android:textColor="@color/text_primary"
         android:textSize="12sp"
-        android:visibility="gone" />
+        android:visibility="gone"
+        android:foreground="@drawable/ripple_rounded_16" />
 </LinearLayout>

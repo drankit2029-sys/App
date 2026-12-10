@@ -13,20 +13,38 @@ def ksFile = keystoreProps.getProperty("storeFile") ?: System.getenv("TAKEONE_KE
 def ksPass = keystoreProps.getProperty("storePassword") ?: System.getenv("TAKEONE_KEYSTORE_PASSWORD")
 def kAlias = keystoreProps.getProperty("keyAlias") ?: System.getenv("TAKEONE_KEY_ALIAS")
 def kPass  = keystoreProps.getProperty("keyPassword") ?: System.getenv("TAKEONE_KEY_PASSWORD")
-def hasReleaseKeystore = ksFile != null && !ksFile.isEmpty() && rootProject.file(ksFile).exists()
+def hasReleaseKeystore = ksFile != null && !ksFile.isEmpty() && rootProject.file(ksFile).exists() &&
+        ksPass != null && !ksPass.isEmpty() &&
+        kAlias != null && !kAlias.isEmpty() &&
+        kPass  != null && !kPass.isEmpty()
 
-// AdMob IDs are supplied at build time. Defaults are Google's official test
-// IDs so local/CI debug builds keep working without secrets.
-def admobAppId = System.getenv("TAKEONE_ADMOB_APP_ID")
+// AdMob IDs are supplied via optional gitignored admob.properties or
+// TAKEONE_ADMOB_* environment variables. Debug/CI builds fall back to Google's
+// official Android test IDs; release builds block test IDs unless
+// -PallowTestAdMobIds=true is explicitly passed.
+def admobPropsFile = rootProject.file("admob.properties")
+def admobProps = new Properties()
+if (admobPropsFile.exists()) {
+    admobPropsFile.withInputStream { admobProps.load(it) }
+}
+def TEST_ADMOB_PUBLISHER = "ca-app-pub-3940256099942544"
+def admobAppId = admobProps.getProperty("admobAppId")
+        ?: System.getenv("TAKEONE_ADMOB_APP_ID")
         ?: "ca-app-pub-3940256099942544~3347511713"
-def admobNativeId = System.getenv("TAKEONE_ADMOB_NATIVE_AD_UNIT_ID")
+def admobNativeId = admobProps.getProperty("admobNativeAdUnitId")
+        ?: System.getenv("TAKEONE_ADMOB_NATIVE_AD_UNIT_ID")
         ?: "ca-app-pub-3940256099942544/2247696110"
-def admobBannerId = System.getenv("TAKEONE_ADMOB_BANNER_AD_UNIT_ID")
+def admobBannerId = admobProps.getProperty("admobBannerAdUnitId")
+        ?: System.getenv("TAKEONE_ADMOB_BANNER_AD_UNIT_ID")
         ?: "ca-app-pub-3940256099942544/9214589741"
-def admobInterstitialId = System.getenv("TAKEONE_ADMOB_INTERSTITIAL_AD_UNIT_ID")
+def admobInterstitialId = admobProps.getProperty("admobInterstitialAdUnitId")
+        ?: System.getenv("TAKEONE_ADMOB_INTERSTITIAL_AD_UNIT_ID")
         ?: "ca-app-pub-3940256099942544/1033173712"
-def admobAppOpenId = System.getenv("TAKEONE_ADMOB_APP_OPEN_AD_UNIT_ID")
+def admobAppOpenId = admobProps.getProperty("admobAppOpenAdUnitId")
+        ?: System.getenv("TAKEONE_ADMOB_APP_OPEN_AD_UNIT_ID")
         ?: "ca-app-pub-3940256099942544/9257395921"
+def allowTestAdMobIds = project.findProperty("allowTestAdMobIds")?.toString()?.toBoolean() ?: false
+def allowUnsignedRelease = project.findProperty("allowUnsignedRelease")?.toString()?.toBoolean() ?: false
 
 android {
     buildFeatures {
@@ -34,12 +52,12 @@ android {
     }
 
     namespace 'com.takeone.studio'
-    compileSdk 35
+    compileSdk 36
 
     defaultConfig {
         applicationId "com.takeone.studio"
         minSdk 24
-        targetSdk 35
+        targetSdk 36
         versionCode 4
         versionName "1.3.0"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
@@ -64,7 +82,6 @@ android {
                 storePassword ksPass
                 keyAlias kAlias
                 keyPassword kPass
-                enableV1Signing true
                 enableV2Signing true
                 enableV3Signing true
             }
@@ -75,6 +92,14 @@ android {
         debug {
             applicationIdSuffix ".debug"
             versionNameSuffix "-debug"
+            // Always force official Google test AdMob IDs in debug builds so local
+            // production admob.properties can never serve live ads during development.
+            manifestPlaceholders = [admobAppId: "ca-app-pub-3940256099942544~3347511713"]
+            buildConfigField "String", "ADMOB_APP_ID", "\"ca-app-pub-3940256099942544~3347511713\""
+            buildConfigField "String", "ADMOB_NATIVE_AD_UNIT_ID", "\"ca-app-pub-3940256099942544/2247696110\""
+            buildConfigField "String", "ADMOB_BANNER_AD_UNIT_ID", "\"ca-app-pub-3940256099942544/9214589741\""
+            buildConfigField "String", "ADMOB_INTERSTITIAL_AD_UNIT_ID", "\"ca-app-pub-3940256099942544/1033173712\""
+            buildConfigField "String", "ADMOB_APP_OPEN_AD_UNIT_ID", "\"ca-app-pub-3940256099942544/9257395921\""
         }
         release {
             minifyEnabled true
@@ -112,7 +137,7 @@ android {
 }
 
 def roomVersion = '2.6.1'
-def admobVersion = '23.3.0'
+def admobVersion = '23.6.0'
 
 dependencies {
     implementation 'androidx.appcompat:appcompat:1.6.1'
@@ -154,3 +179,85 @@ dependencies {
     androidTestImplementation 'androidx.test.uiautomator:uiautomator:2.3.0'
 }
 
+tasks.register("verifyReleaseAdMobIds") {
+    doLast {
+        if (!allowTestAdMobIds) {
+            def appRegex = ~/^ca-app-pub-\d{16}~\d{10}$/
+            def unitRegex = ~/^ca-app-pub-\d{16}\/\d{10}$/
+            def bad = []
+            if (!(admobAppId ==~ appRegex) || admobAppId.contains(TEST_ADMOB_PUBLISHER)) {
+                bad << "admobAppId"
+            }
+            [
+                admobNativeId: admobNativeId,
+                admobBannerId: admobBannerId,
+                admobInterstitialId: admobInterstitialId,
+                admobAppOpenId: admobAppOpenId
+            ].each { k, v ->
+                if (!(v ==~ unitRegex) || v.contains(TEST_ADMOB_PUBLISHER)) {
+                    bad << k
+                }
+            }
+            if (!bad.isEmpty()) {
+                throw new GradleException(
+                    "Refusing to build a production Release artifact with test or malformed AdMob IDs: " +
+                    bad.join(", ") +
+                    ". Add valid IDs to admob.properties or TAKEONE_ADMOB_* env vars " +
+                    "(or pass -PallowTestAdMobIds=true for a dry-run test build)."
+                )
+            }
+        }
+    }
+}
+
+tasks.register("verifyReleaseSigning") {
+    doLast {
+        if (!allowUnsignedRelease) {
+            boolean complete = hasReleaseKeystore &&
+                    ksPass != null && !ksPass.isEmpty() &&
+                    kAlias != null && !kAlias.isEmpty() &&
+                    kPass != null && !kPass.isEmpty()
+            if (!complete) {
+                throw new GradleException(
+                    "Refusing to build an unsigned Release artifact. Provide storeFile, " +
+                    "storePassword, keyAlias, and keyPassword via keystore.properties or " +
+                    "TAKEONE_KEYSTORE_* env vars (or pass -PallowUnsignedRelease=true for dry-run)."
+                )
+            }
+        }
+    }
+}
+
+tasks.register("verifyNoBillingPermission") {
+    dependsOn("processReleaseMainManifest")
+    doLast {
+        def candidates = [
+            layout.buildDirectory.file("intermediates/merged_manifest/release/processReleaseMainManifest/AndroidManifest.xml").get().asFile,
+            layout.buildDirectory.file("intermediates/merged_manifests/release/processReleaseMainManifest/AndroidManifest.xml").get().asFile,
+            layout.buildDirectory.file("intermediates/merged_manifest/release/AndroidManifest.xml").get().asFile,
+            layout.buildDirectory.file("intermediates/merged_manifests/release/AndroidManifest.xml").get().asFile
+        ]
+        def manifest = candidates.find { it.exists() }
+        if (manifest == null) {
+            throw new GradleException(
+                "verifyNoBillingPermission failed closed: merged release manifest not found at any of: " +
+                candidates.collect { it.absolutePath }.join(", ")
+            )
+        }
+        def text = manifest.text
+        if (text.contains("com.android.vending.BILLING") ||
+                text.contains("com.google.android.play.billingclient.version")) {
+            throw new GradleException(
+                "Unexpected Google Play Billing permission/metadata found in merged release manifest."
+            )
+        }
+    }
+}
+
+tasks.matching { it.name in ["preReleaseBuild", "assembleRelease", "bundleRelease"] }.configureEach {
+    dependsOn("verifyReleaseAdMobIds")
+    dependsOn("verifyReleaseSigning")
+}
+tasks.matching { it.name in ["assembleRelease", "bundleRelease"] }.configureEach {
+    dependsOn("verifyNoBillingPermission")
+}

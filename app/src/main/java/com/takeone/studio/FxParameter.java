@@ -1,5 +1,8 @@
 package com.takeone.studio;
 
+import android.content.Context;
+
+import java.text.DecimalFormatSymbols;
 import java.util.Locale;
 
 import org.json.JSONArray;
@@ -212,16 +215,34 @@ public final class FxParameter {
         return formatRaw(currentRaw);
     }
 
+    /** Localized human readable value for the current raw setting. */
+    public String formatDisplay(Context ctx) {
+        return formatRaw(ctx, currentRaw);
+    }
+
     /**
      * Stateless display formatter for an arbitrary {@code rawValue}. Safe to
      * call on shared prototype descriptors without mutating {@link #currentRaw}.
      */
     public String formatRaw(int rawValue) {
+        return formatRaw(null, rawValue);
+    }
+
+    /**
+     * Localized stateless display formatter for an arbitrary {@code rawValue}.
+     * Uses localized On/Off strings and {@link Locale#getDefault()} when a
+     * {@link Context} is supplied, preserving {@link Locale#US} formatting for
+     * pure-Java unit tests when {@code ctx} is null.
+     */
+    public String formatRaw(Context ctx, int rawValue) {
         int raw = clampRaw(rawValue);
         if (formatter != null) {
             return formatter.format(this, raw);
         }
         if (type == Type.BOOLEAN) {
+            if (ctx != null) {
+                return ctx.getString(raw != 0 ? R.string.fx_value_on : R.string.fx_value_off);
+            }
             return raw != 0 ? "On" : "Off";
         }
         if (type == Type.ENUM) {
@@ -234,26 +255,30 @@ public final class FxParameter {
             return unit.isEmpty() ? String.valueOf(raw)
                     : raw + unit;
         }
+        Locale loc = ctx != null ? Locale.getDefault() : Locale.US;
         double d = raw / (double) scaleDivisor;
         String num;
         if (scale == Scale.DECIBEL) {
             if (scaleDivisor >= 100 && (Math.abs(raw) % 10) != 0) {
-                num = String.format(Locale.US, "%+.2f", d);
+                num = String.format(loc, "%+.2f", d);
             } else {
-                num = String.format(Locale.US, "%+.1f", d);
+                num = String.format(loc, "%+.1f", d);
             }
         } else if (Math.abs(d) >= 10 || raw % scaleDivisor == 0) {
-            num = trimTrailingZeros(String.format(Locale.US, "%.1f", d));
+            char decSep = DecimalFormatSymbols.getInstance(loc).getDecimalSeparator();
+            num = trimTrailingZeros(String.format(loc, "%.1f", d), decSep);
         } else {
-            num = trimTrailingZeros(String.format(Locale.US, "%.2f", d));
+            char decSep = DecimalFormatSymbols.getInstance(loc).getDecimalSeparator();
+            num = trimTrailingZeros(String.format(loc, "%.2f", d), decSep);
         }
         return unit.isEmpty() ? num : num + unit;
     }
 
-    private static String trimTrailingZeros(String s) {
-        if (!s.contains(".")) return s;
+    private static String trimTrailingZeros(String s, char decSep) {
+        String sep = String.valueOf(decSep);
+        if (!s.contains(sep)) return s;
         while (s.endsWith("0")) s = s.substring(0, s.length() - 1);
-        if (s.endsWith(".")) s = s.substring(0, s.length() - 1);
+        if (s.endsWith(sep)) s = s.substring(0, s.length() - 1);
         return s;
     }
 

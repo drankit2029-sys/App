@@ -36,18 +36,22 @@ public class TeleValueScaleTest {
         return findValueLabel(tv).toString();
     }
 
-    private static String findValueLabel(View root) {
-        CharSequence description = root.getContentDescription();
-        if (root instanceof android.widget.TextView
-                && description != null
-                && "value".contentEquals(description)) {
-            return ((android.widget.TextView) root).getText().toString();
-        }
-        if (root instanceof android.view.ViewGroup) {
-            android.view.ViewGroup group = (android.view.ViewGroup) root;
-            for (int i = 0; i < group.getChildCount(); i++) {
-                String found = findValueLabel(group.getChildAt(i));
-                if (found != null) return found;
+    private static String findValueLabel(TeleValue tv) {
+        if (tv == null || tv.getChildCount() < 2) return null;
+        View rowView = tv.getChildAt(1);
+        if (!(rowView instanceof android.view.ViewGroup)) return null;
+        android.view.ViewGroup row = (android.view.ViewGroup) rowView;
+        for (int i = 0; i < row.getChildCount(); i++) {
+            View child = row.getChildAt(i);
+            if (child instanceof android.widget.TextView) {
+                CharSequence desc = child.getContentDescription();
+                String lower = desc != null
+                        ? desc.toString().toLowerCase(java.util.Locale.US) : "";
+                if (desc == null
+                        || (!lower.startsWith("increase")
+                                && !lower.startsWith("decrease"))) {
+                    return ((android.widget.TextView) child).getText().toString();
+                }
             }
         }
         return null;
@@ -58,7 +62,8 @@ public class TeleValueScaleTest {
         for (int i = 0; i < row.getChildCount(); i++) {
             android.view.View c = row.getChildAt(i);
             CharSequence d = c.getContentDescription();
-            if (d != null && desc.contentEquals(d)) return c;
+            if (d != null && d.toString().toLowerCase(java.util.Locale.US)
+                    .startsWith(desc.toLowerCase(java.util.Locale.US))) return c;
         }
         return null;
     }

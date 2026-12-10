@@ -4,6 +4,7 @@ import android.content.Context;
 import android.media.MediaCodecInfo;
 import android.media.MediaCodecList;
 import android.media.MediaFormat;
+import android.os.Build;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -93,13 +94,16 @@ public enum SaveFormat {
             case WAV32:
                 return true;
             case OPUS:
-                // MediaMuxer only gained OGG/WEBM Opus support across the
-                // board on API 29; older builds have the codec but no muxer.
+                // MediaMuxer Opus output is supported from API 26 / Android 8.0
+                // (Build.VERSION_CODES.O), matching HardwareApiManager.isOpusMuxerSupported().
                 if (!HardwareApiManager.get().isOpusMuxerSupported()) return false;
                 break;
-            case FLAC:
             case AMR_NB:
             case AMR_WB:
+                // MediaMuxer.OutputFormat.MUXER_OUTPUT_3GPP was added in API 26 / Android 8.0.
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false;
+                break;
+            case FLAC:
                 break;
         }
         Boolean hit = AVAIL.get(this);
@@ -267,9 +271,20 @@ public enum SaveFormat {
      * formats never look like a promise.
      */
     public String sizePerMinuteLabel(RecordPreset preset) {
+        return sizePerMinuteLabel(null, preset);
+    }
+
+    /** Localized short human label for the format picker ("~1.9 MB/min", "17 MB/min"). */
+    public String sizePerMinuteLabel(Context ctx, RecordPreset preset) {
         long bpm = bytesPerMinute(preset);
         double mb = bpm / (1024.0 * 1024.0);
         String prefix = sizeIsApproximate() ? "~" : "";
+        if (ctx != null) {
+            return ctx.getString(mb >= 9.95
+                            ? R.string.save_format_size_per_min_whole
+                            : R.string.save_format_size_per_min_decimal,
+                    prefix, mb);
+        }
         if (mb >= 9.95) {
             return String.format(java.util.Locale.US, "%s%.0f MB/min",
                     prefix, mb);

@@ -109,7 +109,6 @@ public class UiScreenshotTourTest {
         Activity activity = null;
         RecordingEngine engine = RecordingEngine.get();
         try {
-            TrialAndBillingManager.setTestOverridePro(Boolean.TRUE);
 
             File takes = RecordingEngine.takesDir(ctx);
             //noinspection ResultOfMethodCallIgnored

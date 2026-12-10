@@ -23,22 +23,27 @@
     public <init>(android.content.Context, androidx.work.WorkerParameters);
 }
 
-# 3. Custom Views referenced in XML layouts
--keep public class * extends android.view.View {
+# 3. Custom Views referenced in XML layouts (scoped to TakeOne package)
+-keep public class com.takeone.studio.** extends android.view.View {
     public <init>(android.content.Context);
     public <init>(android.content.Context, android.util.AttributeSet);
     public <init>(android.content.Context, android.util.AttributeSet, int);
+    public <init>(android.content.Context, android.util.AttributeSet, int, int);
     public void set*(...);
 }
 
 # 4. DSP Processors & Serialization models
 -keep class com.takeone.studio.DspChain$* { *; }
+-keep class com.takeone.studio.FxParameter$* { *; }
 -keep class * extends com.takeone.studio.AudioProcessor { *; }
 
-# 5. Google Play Billing Library
--keep class com.android.vending.billing.** { *; }
--keep class com.android.billingclient.api.** { *; }
+# 5. Fragments (instantiated via FragmentManager / FragmentFactory reflection; scoped to TakeOne)
+-keep public class com.takeone.studio.** extends androidx.fragment.app.Fragment {
+    public <init>();
+}
 
-# 6. Google Mobile Ads SDK (AdMob)
--keep class com.google.android.gms.ads.** { *; }
+# 6. Google Mobile Ads SDK (AdMob) & User Messaging Platform (UMP) Consent SDK
+# Both play-services-ads and user-messaging-platform AARs ship their own official
+# consumer ProGuard rules; no broad blanket -keep rules are needed here.
 -dontwarn com.google.android.gms.ads.**
+-dontwarn com.google.android.ump.**

@@ -62,7 +62,7 @@ public final class ScriptImporter {
             try {
                 if (name != null && name.toLowerCase(java.util.Locale.US)
                         .endsWith(".docx")) {
-                    return readDocx(in);
+                    return readDocx(in, ctx.getCacheDir());
                 }
                 byte[] head = new byte[8];
                 int hn = 0;
@@ -83,7 +83,7 @@ public final class ScriptImporter {
                 }
                 if (hn >= 4 && head[0] == 'P' && head[1] == 'K'
                         && head[2] == 3 && head[3] == 4) {
-                    return readDocx(replay(in, head, hn));
+                    return readDocx(replay(in, head, hn), ctx.getCacheDir());
                 }
                 if (hn <= 0) return new Result("", false, null);
                 return new Result(readPlain(replay(in, head, hn)), false, null);
@@ -192,7 +192,7 @@ public final class ScriptImporter {
         return out.toByteArray();
     }
 
-    private static Result readDocx(InputStream in) {
+    private static Result readDocx(InputStream in, File cacheDir) {
         // ZipInputStream cannot rewind, so buffer the entry we need to a file.
         File tmp = null;
         try (ZipInputStream zip = new ZipInputStream(in)) {
@@ -200,7 +200,7 @@ public final class ScriptImporter {
             byte[] buf = new byte[8192];
             while ((entry = zip.getNextEntry()) != null) {
                 if (!DOCX_ENTRY.equals(entry.getName())) continue;
-                tmp = File.createTempFile("script", ".docx");
+                tmp = File.createTempFile("script", ".docx", cacheDir);
                 OutputStream out = new FileOutputStream(tmp);
                 try {
                     int n;

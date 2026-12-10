@@ -1,5 +1,6 @@
 package com.takeone.studio;
 
+import android.app.Activity;
 import android.app.Dialog;
 import android.content.Context;
 import android.graphics.Color;
@@ -7,7 +8,6 @@ import android.graphics.drawable.ColorDrawable;
 import android.text.Editable;
 import android.text.TextWatcher;
 import android.util.DisplayMetrics;
-import android.view.Gravity;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
@@ -64,30 +64,20 @@ public final class TeleDialogs {
     }
 
     /**
-     * Window styling with landscape width and height bounds so the editor
-     * modal never overflows the screen or hides its Save/Import action row.
+     * Applies wide modal sizing, smooth scale+fade animations, and Studio-pane
+     * centering (in two-pane mode) so the script editor feels spacious and
+     * never overflows the screen or hides its Save/Import action row.
      */
-    private static void style(Dialog d) {
+    private static void style(Dialog d, Context hostCtx) {
         Window w = d.getWindow();
         if (w == null) return;
-        Context ctx = d.getContext();
-        DisplayMetrics dm = ctx.getResources().getDisplayMetrics();
-        boolean isLand = dm.widthPixels > dm.heightPixels;
         w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-        w.setDimAmount(0.62f);
-        WindowManager.LayoutParams lp = w.getAttributes();
-        int maxW = dp(ctx, isLand ? 380 : 340);
-        lp.width = Math.min(Math.round(dm.widthPixels * 0.86f), maxW);
-        lp.height = WindowManager.LayoutParams.WRAP_CONTENT;
-        lp.gravity = Gravity.CENTER;
-        w.setAttributes(lp);
+        w.setWindowAnimations(R.style.ModalAnim);
+        w.setDimAmount(0.68f);
         w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN
                 | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
-        View decor = w.getDecorView();
-        if (decor != null) {
-            int vPad = dp(ctx, isLand ? 8 : 16);
-            decor.setPadding(0, vPad, 0, vPad);
-        }
+        Activity activity = PaneModalHelper.resolveActivity(hostCtx);
+        PaneModalHelper.centerOverPane(d, activity, R.id.studioContainer, true);
     }
 
     // ---- editor ----
@@ -127,11 +117,11 @@ public final class TeleDialogs {
         if (ilp != null) {
             int targetH = isLand
                     ? Math.max(dp(ctx, 88), Math.min(dp(ctx, 130), (int) (dm.heightPixels * 0.34f)))
-                    : Math.max(dp(ctx, 160), Math.min(dp(ctx, 240), (int) (dm.heightPixels * 0.34f)));
+                    : Math.max(dp(ctx, 160), Math.min(dp(ctx, 260), (int) (dm.heightPixels * 0.36f)));
             ilp.height = targetH;
             input.setLayoutParams(ilp);
         }
-        input.setMaxHeight(isLand ? dp(ctx, 130) : dp(ctx, 240));
+        input.setMaxHeight(isLand ? dp(ctx, 130) : dp(ctx, 260));
 
         input.setText(pendingScript != null ? pendingScript
                 : script == null ? "" : script);
@@ -142,7 +132,7 @@ public final class TeleDialogs {
             int words = TeleMath.wordCount(s);
             int secs = TeleMath.estimatedSeconds(words, wpm);
             meta.setText(ctx.getString(R.string.tele_words_format, words,
-                    secs + "s"));
+                    ctx.getString(R.string.tele_seconds_short, secs)));
         };
         updateMeta.run();
         input.addTextChangedListener(new TextWatcher() {
@@ -154,6 +144,7 @@ public final class TeleDialogs {
             }
         });
 
+        OptionsSheet.applyButtonRole(importBtn);
         PressAnim.apply(importBtn);
         importBtn.setOnClickListener(v -> {
             if (onImport != null) onImport.onRequestImport();
@@ -161,6 +152,7 @@ public final class TeleDialogs {
 
         // Explicit Save is the only commit path: Back, tap-outside and
         // rotation dismissals must never overwrite the saved script.
+        OptionsSheet.applyButtonRole(saveBtn);
         PressAnim.apply(saveBtn);
         saveBtn.setOnClickListener(v -> {
             String text = input.getText().toString().trim();
@@ -173,7 +165,7 @@ public final class TeleDialogs {
 
         openInput = new java.lang.ref.WeakReference<>(input);
         openMeta = new java.lang.ref.WeakReference<>(meta);
-        style(d);
+        style(d, ctx);
         d.show();
         // Only an explicit Save commits. Back, tap-outside and rotation
         // dismissals must never overwrite the saved script.
@@ -188,9 +180,15 @@ public final class TeleDialogs {
                 pendingScript = null;
                 return;
             }
-            OptionsSheet.showConfirm(ctx, "Discard script changes?",
-                    "Your unsaved script edits will be lost.",
-                    "Discard", true, () -> pendingScript = null);
+            Activity hostActivity = PaneModalHelper.resolveActivity(ctx);
+            if (hostActivity != null) {
+                OptionsSheet.setAnchorView(hostActivity.findViewById(R.id.studioContainer));
+            }
+            OptionsSheet.showConfirm(ctx,
+                    ctx.getString(R.string.tele_discard_changes_title),
+                    ctx.getString(R.string.tele_discard_changes_msg),
+                    ctx.getString(R.string.action_discard),
+                    true, () -> pendingScript = null);
         });
         return d;
     }

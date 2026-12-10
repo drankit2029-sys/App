@@ -29,7 +29,7 @@ import java.util.concurrent.ConcurrentLinkedDeque;
  * and serial order makes progress reporting and cancellation exact. A kill
  * mid-job loses only the in-memory encoder state — the raw, the sidecar and
  * any WAV partial survive, and {@link ConversionJobs#sweep} requeues on the
- * next launch (or via {@code START_REDELIVER_INTENT}).
+ * next launch (or via {@link ConversionWatchdog}).
  */
 public class ConversionService extends Service {
 
@@ -51,9 +51,19 @@ public class ConversionService extends Service {
     private static final String CHANNEL = "takeone_converting";
     private static final int NOTIF_ID = 42;
     private static final int DONE_NOTIF_ID = 43;
+    private static final long WAKELOCK_TIMEOUT_MS = 30L * 60L * 1000L;
+
+    private static final java.util.concurrent.ExecutorService IO_EXEC =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "takeone-conv-io");
+                t.setDaemon(true);
+                return t;
+            });
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Deque<String> queue = new ConcurrentLinkedDeque<>();
+    private final java.util.concurrent.atomic.AtomicInteger pendingSweeps =
+            new java.util.concurrent.atomic.AtomicInteger(0);
     private Thread worker;
     private volatile boolean workerAlive;
     private static volatile boolean running;
@@ -76,6 +86,11 @@ public class ConversionService extends Service {
         PausedForTimeoutException() {
             super("service time budget expired");
         }
+    }
+
+    /** Package-private R8-safe check for foreground-service timeout pauses. */
+    static boolean isTimeoutPause(Throwable t) {
+        return t instanceof PausedForTimeoutException;
     }
     private volatile ConversionJob current;
     /** Set when a startForegroundService() start still owes a foreground. */
@@ -124,15 +139,27 @@ public class ConversionService extends Service {
 
     @Override
     public void onCreate() {
-        CrashLog.install(this);
         super.onCreate();
         running = true;
         ensureChannel();
-        // Death-resume: rebuild the queue from sidecars before doing any
-        // work, so a redelivered intent can never strand a job.
-        for (ConversionJob job : ConversionJobs.sweep(this)) {
-            enqueueIfNeeded(job.jobId);
-        }
+        // Death-resume: rebuild the queue from sidecars off the main thread
+        // so a redelivered intent can never strand a job or trigger main-thread I/O.
+        final Context app = getApplicationContext();
+        pendingSweeps.incrementAndGet();
+        IO_EXEC.execute(() -> {
+            try {
+                CrashLog.install(app);
+                if (!running) return;
+                for (ConversionJob job : ConversionJobs.sweep(app)) {
+                    enqueueIfNeeded(job.jobId);
+                }
+            } finally {
+                pendingSweeps.decrementAndGet();
+                if (running) {
+                    handler.post(this::pump);
+                }
+            }
+        });
     }
 
     @Override
@@ -160,48 +187,83 @@ public class ConversionService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent == null) {
             pump();
-            return START_REDELIVER_INTENT;
+            return START_NOT_STICKY;
         }
         String a = intent.getAction();
         if (ACTION_CANCEL_JOB.equals(a)) {
             String id = intent.getStringExtra(EXTRA_JOB_ID);
-            if (id != null) {
-                ConversionJob job = ConversionJobs.get(id);
-                if (job != null) job.cancelled = true;
-                queue.remove(id);
-                if (current != null && id.equals(current.jobId)) {
-                    current.cancelled = true;
-                    Thread w = worker;
-                    if (w != null) w.interrupt();
-                } else {
-                    // Queued but never started: drop it now.
-                    ConversionJobs.cancel(id, false);
+            boolean shouldCancelOffThread = false;
+            Thread workerToInterrupt = null;
+            boolean shouldStop;
+            synchronized (this) {
+                if (id != null) {
+                    ConversionJob job = ConversionJobs.get(id);
+                    if (job != null) job.cancelled = true;
+                    queue.remove(id);
+                    if (current != null && id.equals(current.jobId)) {
+                        current.cancelled = true;
+                        workerToInterrupt = worker;
+                    } else {
+                        // Queued but never started: drop it off the main thread.
+                        shouldCancelOffThread = true;
+                    }
+                }
+                shouldStop = queue.isEmpty() && current == null
+                        && pendingSweeps.get() == 0;
+                if (shouldStop) {
+                    stopSelf();
                 }
             }
-            if (queue.isEmpty() && current == null) {
-                stopSelf();
-            } else {
+            if (workerToInterrupt != null) {
+                workerToInterrupt.interrupt();
+            } else if (shouldCancelOffThread) {
+                final String cancelId = id;
+                IO_EXEC.execute(() -> ConversionJobs.cancel(cancelId, false));
+            }
+            if (!shouldStop) {
                 refreshNotif();
             }
-            return START_REDELIVER_INTENT;
+            return START_NOT_STICKY;
         }
         // Started via startForegroundService(): the platform is now watching
         // for startForeground() before pump() decides what to do.
         pendingFg = true;
         // ACTION_CONVERT (or anything else): make sure the id is queued,
-        // then pump. Sweep only when nothing is in flight: sweeping mid-run
-        // used to re-queue the job that was already executing (its id had
-        // been polled off the queue) and reset its state.
-        if (queue.isEmpty() && current == null) {
-            for (ConversionJob job : ConversionJobs.sweep(this)) {
-                enqueueIfNeeded(job.jobId);
-            }
+        // then pump. Sweep only when nothing is in flight, off the main thread.
+        final String explicitJobId = intent.hasExtra(EXTRA_JOB_ID)
+                ? intent.getStringExtra(EXTRA_JOB_ID) : null;
+        if (explicitJobId != null) {
+            enqueueIfNeeded(explicitJobId);
         }
-        if (intent.hasExtra(EXTRA_JOB_ID)) {
-            enqueueIfNeeded(intent.getStringExtra(EXTRA_JOB_ID));
+        if (queue.isEmpty() && current == null) {
+            if (pendingFg) {
+                pendingFg = false;
+                if (!startFg(resolveCurrent())) {
+                    return START_NOT_STICKY;
+                }
+            }
+            final Context app = getApplicationContext();
+            pendingSweeps.incrementAndGet();
+            IO_EXEC.execute(() -> {
+                try {
+                    if (!running) return;
+                    for (ConversionJob job : ConversionJobs.sweep(app)) {
+                        enqueueIfNeeded(job.jobId);
+                    }
+                    if (explicitJobId != null) {
+                        enqueueIfNeeded(explicitJobId);
+                    }
+                } finally {
+                    pendingSweeps.decrementAndGet();
+                    if (running) {
+                        handler.post(this::pump);
+                    }
+                }
+            });
+            return START_NOT_STICKY;
         }
         pump();
-        return START_REDELIVER_INTENT;
+        return START_NOT_STICKY;
     }
 
     @Override
@@ -224,11 +286,12 @@ public class ConversionService extends Service {
                 && ConversionJob.RUNNING.equals(job.state)) {
             job.state = ConversionJob.QUEUED;
             job.updatedAt = System.currentTimeMillis();
-            job.write();
+            final ConversionJob toPersist = job;
+            IO_EXEC.execute(toPersist::write);
         }
         if (!serviceTimedOut && (job != null || !queue.isEmpty())) {
             // Service died with work still pending: make sure a watchdog pass
-            // brings it back even if the user never reopens the app. A dataSync
+            // brings it back even if the user never reopens the app. An FGS
             // budget timeout is deliberate and must not be retried in a loop.
             ConversionWatchdog.arm(this);
         }
@@ -249,7 +312,8 @@ public class ConversionService extends Service {
             job.paused = false;
             job.state = ConversionJob.QUEUED;
             job.updatedAt = System.currentTimeMillis();
-            job.write();
+            final ConversionJob toPersist = job;
+            IO_EXEC.execute(toPersist::write);
         }
         if (!serviceTimedOut) {
             ConversionWatchdog.arm(this);
@@ -275,9 +339,11 @@ public class ConversionService extends Service {
                         "takeone:conversion");
                 wakeLock.setReferenceCounted(false);
             }
-            if (!wakeLock.isHeld()) wakeLock.acquire();
+            wakeLock.acquire(WAKELOCK_TIMEOUT_MS);
         } catch (Throwable t) {
-            CrashLog.breadcrumb(this, "conv wake lock failed: " + t);
+            final Context app = getApplicationContext();
+            final String msg = "conv wake lock failed: " + t;
+            IO_EXEC.execute(() -> CrashLog.breadcrumb(app, msg));
         }
     }
 
@@ -290,6 +356,27 @@ public class ConversionService extends Service {
     // ---- worker ----
 
     private synchronized void pump() {
+        // An FGS budget timeout is deliberate and must not be retried in
+        // a loop: the runtime reclaimed us. Check before startFg() so a
+        // timed-out service is never re-promoted to foreground without a worker.
+        if (serviceTimedOut) {
+            if (pendingFg) {
+                pendingFg = false;
+                try {
+                    startFg(resolveCurrent());
+                } catch (Throwable ignored) {}
+                try {
+                    if (Build.VERSION.SDK_INT >= 24) {
+                        stopForeground(STOP_FOREGROUND_REMOVE);
+                    } else {
+                        // noinspection deprecation
+                        stopForeground(true);
+                    }
+                } catch (Throwable ignored) {}
+            }
+            stopSelf();
+            return;
+        }
         // A4-04: when this service was launched with startForegroundService()
         // the framework requires startForeground() within ~5s or it throws
         // ForegroundServiceDidNotStartInTimeException. Answer every start,
@@ -300,10 +387,8 @@ public class ConversionService extends Service {
             if (!startFg(resolveCurrent())) return;
         }
         if (workerAlive) return;
-        // A dataSync budget timeout is deliberate and must not be retried in
-        // a loop: the runtime reclaimed us. The watchdog (15 min) resumes.
-        if (serviceTimedOut) return;
         if (queue.isEmpty()) {
+            if (pendingSweeps.get() > 0) return;
             ConversionWatchdog.cancel(this);
             stopSelf();
             return;
@@ -333,7 +418,7 @@ public class ConversionService extends Service {
         super.onTimeout(startId);
     }
 
-    /** Android 15 (API 35) dataSync budget expiry: stop cleanly instead of being killed. */
+    /** Android 15 (API 35) mediaProcessing budget expiry: stop cleanly instead of being killed. */
     @Override
     public void onTimeout(int startId, int fgsType) {
         handleForegroundServiceTimeout();
@@ -351,9 +436,11 @@ public class ConversionService extends Service {
         if (job != null && !job.cancelled
                 && ConversionJob.RUNNING.equals(job.state)) {
             job.paused = false;
+            job.pausedForBudget = true;
             job.state = ConversionJob.QUEUED;
             job.updatedAt = System.currentTimeMillis();
-            job.write();
+            final ConversionJob toPersist = job;
+            IO_EXEC.execute(toPersist::write);
         }
         onRecordingStateChanged();
         Thread w;
@@ -363,8 +450,9 @@ public class ConversionService extends Service {
         if (w != null) {
             w.interrupt();
         }
+        releaseWakeLock();
         // onTimeout does not stop WorkManager's own chain; re-arm it so the
-        // queued sidecars are resumed after the dataSync budget resets.
+        // queued sidecars are resumed after the FGS budget resets.
         ConversionWatchdog.retry(this);
         HardwareApiManager.get().stopForegroundCompat(this, true);
         stopSelf();
@@ -400,15 +488,18 @@ public class ConversionService extends Service {
      * keeps its exact in-memory position, so resuming after Pause/Stop is
      * immediate and never restarts the take.
      */
-    private void paceForCapture(ConversionJob job) {
+    private static void paceForCapture(ConversionJob job,
+                                       java.util.function.BooleanSupplier shouldStop,
+                                       Runnable onUiUpdate) {
         if (!recordingInProgress()) return;
         synchronized (CAPTURE_PAUSE_LOCK) {
             try {
-                while (workerAlive && !serviceTimedOut && recordingInProgress()
+                while ((shouldStop == null || !shouldStop.getAsBoolean())
+                        && recordingInProgress()
                         && (job == null || !job.cancelled)) {
                     if (job != null && !job.paused) {
                         job.paused = true;
-                        handler.post(this::refreshNotif);
+                        if (onUiUpdate != null) onUiUpdate.run();
                     }
                     CAPTURE_PAUSE_LOCK.wait(250L);
                 }
@@ -417,9 +508,60 @@ public class ConversionService extends Service {
             } finally {
                 if (job != null && job.paused) {
                     job.paused = false;
-                    handler.post(this::refreshNotif);
+                    if (onUiUpdate != null) onUiUpdate.run();
                 }
             }
+        }
+    }
+
+    /**
+     * Runs pending conversion jobs directly on the caller's background thread
+     * (e.g. {@link ConversionWatchdogWorker}) without starting a foreground
+     * service. Returns {@code true} if all swept jobs ran to completion or
+     * there was nothing pending, and {@code false} if stopped early or a live
+     * {@link ConversionService} took over.
+     */
+    static boolean runPendingJobsInBackground(Context ctx) {
+        return runPendingJobsInBackground(ctx, null);
+    }
+
+    static boolean runPendingJobsInBackground(
+            Context ctx, java.util.function.BooleanSupplier isStopped) {
+        if (ctx == null) return true;
+        Context app = ctx.getApplicationContext();
+        synchronized (WORKER_SERIAL_LOCK) {
+            if (isRunning() || (isStopped != null && isStopped.getAsBoolean())) {
+                return false;
+            }
+            java.util.List<ConversionJob> pending = ConversionJobs.sweep(app);
+            if (pending.isEmpty()) return true;
+            ensureChannel(app);
+            boolean completedAll = true;
+            for (ConversionJob job : pending) {
+                if (isRunning()
+                        || (isStopped != null && isStopped.getAsBoolean())
+                        || Thread.currentThread().isInterrupted()) {
+                    completedAll = false;
+                    break;
+                }
+                if (job == null || job.cancelled) {
+                    if (job != null) ConversionJobs.cancel(job.jobId, false);
+                    continue;
+                }
+                boolean stoppedMidJob = executeJob(
+                        app,
+                        job,
+                        () -> isRunning()
+                                || (isStopped != null && isStopped.getAsBoolean())
+                                || Thread.currentThread().isInterrupted(),
+                        null,
+                        false);
+                if (stoppedMidJob) {
+                    completedAll = false;
+                    break;
+                }
+            }
+            return completedAll;
         }
     }
 
@@ -438,18 +580,32 @@ public class ConversionService extends Service {
             synchronized (WORKER_SERIAL_LOCK) {
                 while (workerAlive && worker == self && !self.isInterrupted()) {
                     String id;
+                    ConversionJob job;
                     synchronized (this) {
                         id = queue.pollFirst();
+                        if (id == null) {
+                            current = null;
+                            break;
+                        }
+                        job = ConversionJobs.get(id);
+                        if (job == null || job.cancelled) {
+                            current = null;
+                        } else {
+                            current = job;
+                        }
                     }
-                    if (id == null) break;
-                    ConversionJob job = ConversionJobs.get(id);
                     if (job == null || job.cancelled) {
                         if (job != null) ConversionJobs.cancel(id, false);
                         continue;
                     }
-                    current = job;
-                    runJob(job);
-                    current = null;
+                    acquireWakeLock();
+                    try {
+                        runJob(job);
+                    } finally {
+                        synchronized (this) {
+                            current = null;
+                        }
+                    }
                     if (serviceTimedOut || !workerAlive || worker != self) break;
                 }
             }
@@ -459,11 +615,11 @@ public class ConversionService extends Service {
                     worker = null;
                     workerAlive = false;
                     releaseWakeLock();
-                    if (queue.isEmpty()) {
+                    if (queue.isEmpty() && pendingSweeps.get() == 0) {
                         ConversionWatchdog.cancel(ConversionService.this);
                         handler.removeCallbacksAndMessages(null);
                         try {
-                            stopForeground(true);
+                            HardwareApiManager.get().stopForegroundCompat(this, true);
                         } catch (Exception ignored) {}
                         try {
                             NotificationManager nm = (NotificationManager)
@@ -471,7 +627,7 @@ public class ConversionService extends Service {
                             if (nm != null) nm.cancel(NOTIF_ID);
                         } catch (Exception ignored) {}
                         stopSelf();
-                    } else {
+                    } else if (!queue.isEmpty()) {
                         pump();
                     }
                 }
@@ -480,17 +636,67 @@ public class ConversionService extends Service {
     }
 
     private void runJob(ConversionJob job) {
-        Context app = getApplicationContext();
+        executeJob(
+                getApplicationContext(),
+                job,
+                () -> serviceTimedOut || !workerAlive,
+                () -> handler.post(this::refreshNotif),
+                true);
+    }
+
+    /**
+     * Executes a single conversion job using {@link FormatConverter} /
+     * {@link TakeSaver} / {@link ConversionJobs}. Shared by both
+     * {@link ConversionService} and {@link ConversionWatchdogWorker}.
+     *
+     * @return {@code true} if the job paused early due to {@code shouldStop}.
+     */
+    private static boolean executeJob(Context app, ConversionJob job,
+                                      java.util.function.BooleanSupplier shouldStop,
+                                      Runnable onUiUpdate,
+                                      boolean notifyOnTimeout) {
+        boolean alreadyCancelled;
+        synchronized (ConversionJobs.EXECUTION_LOCK) {
+            alreadyCancelled = job.cancelled;
+            if (!alreadyCancelled) {
+                ConversionJobs.beginExecution(job.jobId);
+            }
+        }
+        if (alreadyCancelled) {
+            ConversionJobs.finishCancelledExecution(job, job.superseded);
+            return false;
+        }
+        try {
+            return executeJobLocked(app, job, shouldStop, onUiUpdate, notifyOnTimeout);
+        } finally {
+            ConversionJobs.endExecution(job.jobId);
+        }
+    }
+
+    private static boolean executeJobLocked(Context app, ConversionJob job,
+                                            java.util.function.BooleanSupplier shouldStop,
+                                            Runnable onUiUpdate,
+                                            boolean notifyOnTimeout) {
         ConversionJobs.markRunning(job);
         ConversionJobs.updateProgress(job, 0, 0);
-        handler.post(this::refreshNotif);
+        if (onUiUpdate != null) onUiUpdate.run();
         File raw = new File(job.rawPath);
         RecordPreset preset = RecordPreset.of(job.presetId);
         SaveFormat format = SaveFormat.of(job.formatId);
         File bakeWork = null;
+        File rawBak = new File(raw.getAbsolutePath() + ".bakebak");
+        boolean preserveRawBakMarker = false;
         try {
+            if (!raw.exists() && job.needsFxBake && rawBak.exists()) {
+                // Recover raw if process died between raw->rawBak and bakeWork->raw.
+                // noinspection ResultOfMethodCallIgnored
+                rawBak.renameTo(raw);
+            }
             if (!raw.exists()) throw new IllegalStateException("raw gone");
             if (job.cancelled) throw new CancellationException();
+            if (shouldStop != null && shouldStop.getAsBoolean()) {
+                throw new PausedForTimeoutException();
+            }
             if (!recordingInProgress()) {
                 try {
                     Thread.sleep(60L);
@@ -501,17 +707,22 @@ public class ConversionService extends Service {
             final int[] lastReportedPct = {0};
             final long jobStartMs = SystemClock.elapsedRealtime();
             TakeSaver.Progress cb = pct -> {
-                if (serviceTimedOut) throw new PausedForTimeoutException();
+                if (shouldStop != null && shouldStop.getAsBoolean()) {
+                    throw new PausedForTimeoutException();
+                }
                 if (job.cancelled) throw new CancellationException();
                 // Brief yield between chunks while the mic captures; editing
                 // and reading never stop the job.
-                paceForCapture(job);
+                paceForCapture(job, shouldStop, onUiUpdate);
+                if (shouldStop != null && shouldStop.getAsBoolean()) {
+                    throw new PausedForTimeoutException();
+                }
                 if (job.cancelled) throw new CancellationException();
                 if (pct != lastReportedPct[0]) {
                     lastReportedPct[0] = pct;
                     ConversionJobs.updateProgress(job, pct,
                             pct * Math.max(1, job.framesTotal) / 100);
-                    handler.post(this::refreshNotif);
+                    if (onUiUpdate != null) onUiUpdate.run();
                     long elapsed = SystemClock.elapsedRealtime() - jobStartMs;
                     if (pct > 0 && pct < 100 && elapsed < 650L
                             && !recordingInProgress()) {
@@ -528,55 +739,134 @@ public class ConversionService extends Service {
             // A4-08: judge the partial by its bytes, not by job.framesDone,
             // which is only flushed every 5% of progress. A kill at 2% left a
             // perfectly resumable part that this gate threw away.
+            File convertSource = raw;
             final boolean hadDeferredFxBake = job.needsFxBake;
             if (hadDeferredFxBake) {
-                // Bake into a working copy: a cancel or crash mid-bake must
-                // never leave the original raw half-processed, or a later save
-                // would apply the chain twice to the already-baked prefix.
+                if (part.exists()) {
+                    // noinspection ResultOfMethodCallIgnored
+                    part.delete();
+                }
+                File rawPart = ConversionJob.partFor(raw);
+                if (rawPart.exists()) {
+                    // noinspection ResultOfMethodCallIgnored
+                    rawPart.delete();
+                }
                 bakeWork = new File(raw.getAbsolutePath() + ".fxbake-"
                         + job.jobId);
-                copyRawForBake(raw, bakeWork);
-                DspChain.Config cfg = DspChain.Config.load(app);
-                if (cfg != null && cfg.isActive()) {
-                    FormatConverter.WavInfo info = FormatConverter.readFloatWav(bakeWork);
-                    long totalFrames = info.dataBytes / 4 / Math.max(1, info.channels);
-                    if (totalFrames > 0) {
-                        DspChain chain = new DspChain(info.channels, cfg);
-                        chain.setSampleRate(info.sampleRate);
-                        long regionEnd = totalFrames;
-                        java.util.List<AudioProcessor> offline = chain.offlineProcessors();
-                        int offIdx = 0;
-                        for (AudioProcessor proc : offline) {
+                if (rawBak.exists() && !bakeWork.exists()) {
+                    // Previous process died after bakeWork->raw swap but before
+                    // needsFxBake=false was persisted; do not double-bake.
+                    synchronized (ConversionJobs.EXECUTION_LOCK) {
+                        if (job.cancelled) throw new CancellationException();
+                        bakeWork = null;
+                        job.needsFxBake = false;
+                        job.rawBytes = raw.length();
+                        boolean saved = job.write();
+                        if (!saved) {
+                            job.needsFxBake = true;
+                            preserveRawBakMarker = true;
+                            throw new IllegalStateException("sidecar write failed after fx bake recovery");
+                        }
+                        // noinspection ResultOfMethodCallIgnored
+                        rawBak.delete();
+                    }
+                } else {
+                    if (rawBak.exists()) {
+                        // noinspection ResultOfMethodCallIgnored
+                        rawBak.delete();
+                    }
+                    // Bake into a working copy: a cancel or crash mid-bake must
+                    // never leave the original raw half-processed, or a later save
+                    // would apply the chain twice to the already-baked prefix.
+                    copyRawForBake(raw, bakeWork, job);
+                    DspChain.Config cfg = (job.fxConfigJson != null
+                            && !job.fxConfigJson.isEmpty())
+                            ? ConversionJob.deserializeFxConfig(job.fxConfigJson)
+                            : null;
+                    if (cfg == null) {
+                        cfg = DspChain.Config.load(app);
+                    }
+                    if (cfg != null && cfg.isActive()) {
+                        FormatConverter.WavInfo info = FormatConverter.readFloatWav(bakeWork);
+                        long totalFrames = info.dataBytes / 4 / Math.max(1, info.channels);
+                        if (totalFrames > 0) {
+                            DspChain chain = new DspChain(info.channels, cfg);
+                            chain.setSampleRate(info.sampleRate);
+                            long regionEnd = totalFrames;
+                            java.util.List<AudioProcessor> offline = chain.offlineProcessors();
+                            int offIdx = 0;
+                            for (AudioProcessor proc : offline) {
+                                if (job.cancelled) throw new CancellationException();
+                                long next = EditEngine.applyLengthChangingEffectToRange(
+                                        bakeWork, 0, regionEnd, proc, null);
+                                if (next < 0) {
+                                    throw new java.io.IOException(
+                                            "offline effect failed during deferred FX bake: "
+                                                    + proc.getClass().getSimpleName());
+                                }
+                                if (next > 0) regionEnd = next;
+                                offIdx++;
+                                cb.onProgress(Math.min(40, offIdx * 35 / Math.max(1, offline.size())));
+                            }
+                            if (chain.hasInPlaceProcessors()) {
+                                DspChain inPlace = new DspChain(info.channels, cfg);
+                                inPlace.setSampleRate(info.sampleRate);
+                                inPlace.clearOfflineProcessors();
+                                int basePct = offline.isEmpty() ? 0 : 20;
+                                int spanPct = 45 - basePct;
+                                EditEngine.applyDspToRangeWithProgress(
+                                        bakeWork, 0, regionEnd, inPlace, pct -> {
+                                            cb.onProgress(basePct + (pct * spanPct) / 100);
+                                        });
+                            }
+                        }
+                    }
+                    synchronized (ConversionJobs.class) {
+                        synchronized (ConversionJobs.EXECUTION_LOCK) {
                             if (job.cancelled) throw new CancellationException();
-                            long next = EditEngine.applyLengthChangingEffectToRange(
-                                    bakeWork, 0, regionEnd, proc, null);
-                            if (next > 0) regionEnd = next;
-                            offIdx++;
-                            cb.onProgress(Math.min(40, offIdx * 35 / Math.max(1, offline.size())));
-                        }
-                        if (chain.hasInPlaceProcessors()) {
-                            DspChain inPlace = new DspChain(info.channels, cfg);
-                            inPlace.setSampleRate(info.sampleRate);
-                            inPlace.clearOfflineProcessors();
-                            int basePct = offline.isEmpty() ? 0 : 20;
-                            int spanPct = 45 - basePct;
-                            EditEngine.applyDspToRangeWithProgress(
-                                    bakeWork, 0, regionEnd, inPlace, pct -> {
-                                        cb.onProgress(basePct + (pct * spanPct) / 100);
-                                    });
+                            if (ConversionJobs.rawIsBeingRead(job.rawPath)) {
+                                // Active reader holds raw open: leave raw untouched
+                                // and convert directly from bakeWork (adopted/cleaned below).
+                                convertSource = bakeWork;
+                            } else {
+                                // Crash-safe two-step swap via rawBak so restart never double-bakes.
+                                if (!raw.renameTo(rawBak)) {
+                                    throw new IllegalStateException("baked backup rename failed");
+                                }
+                                if (!bakeWork.renameTo(raw)) {
+                                    // noinspection ResultOfMethodCallIgnored
+                                    rawBak.renameTo(raw);
+                                    throw new IllegalStateException("baked swap failed");
+                                }
+                                bakeWork = null;
+                                job.needsFxBake = false;
+                                job.rawBytes = raw.length();
+                                boolean saved = job.write();
+                                if (!saved) {
+                                    job.needsFxBake = true;
+                                    // Restore unbaked rawBak -> raw if possible; otherwise leave
+                                    // rawBak intact as the swap marker so restart never double-bakes.
+                                    if (rawBak.renameTo(raw)) {
+                                        job.rawBytes = raw.length();
+                                    } else {
+                                        preserveRawBakMarker = true;
+                                    }
+                                    throw new IllegalStateException("sidecar write failed after fx bake");
+                                }
+                                // noinspection ResultOfMethodCallIgnored
+                                rawBak.delete();
+                            }
                         }
                     }
                 }
-                if (!bakeWork.renameTo(raw)) {
+                if (part.exists()) {
                     // noinspection ResultOfMethodCallIgnored
-                    raw.delete();
-                    if (!bakeWork.renameTo(raw)) {
-                        throw new IllegalStateException("baked swap failed");
-                    }
+                    part.delete();
                 }
-                bakeWork = null;
-                job.needsFxBake = false;
-                job.write();
+                if (rawPart.exists()) {
+                    // noinspection ResultOfMethodCallIgnored
+                    rawPart.delete();
+                }
             }
             final TakeSaver.Progress convCb = hadDeferredFxBake
                     ? pct -> cb.onProgress(45 + (pct * 55) / 100)
@@ -585,6 +875,7 @@ public class ConversionService extends Service {
             job.title = initialTitle;
             SaveFormat effFormat = format.effective(preset);
             if (effFormat == SaveFormat.WAV32
+                    && convertSource == raw
                     && !ConversionJobs.rawIsBeingRead(job.rawPath)
                     && AudioImporter.isNativeFloatWav(raw)) {
                 if (part.exists()) {
@@ -599,6 +890,7 @@ public class ConversionService extends Service {
                         fin = raw;
                     } else {
                         ConversionJobs.recordAdopted(raw, fin);
+                        ConversionJobs.migratePeaksSidecar(raw, fin);
                     }
                 } else {
                     fin = raw;
@@ -606,73 +898,102 @@ public class ConversionService extends Service {
                 long dur = Math.max(TakeSaver.durationOf(fin),
                         Math.max(job.durationMs, 1000));
                 r = new TakeSaver.Result(fin, effFormat.badge, dur, initialTitle);
-            } else if (part.exists() && part.length() > 44
+            } else if (!hadDeferredFxBake && part.exists() && part.length() > 44
                     && isWavFormat(effFormat)) {
-                r = resumeWav(app, job, raw, part, preset, format, convCb);
+                r = resumeWavConvert(app, convertSource, part, preset, format, job, convCb);
             } else {
                 if (part.exists()) {
                     // noinspection ResultOfMethodCallIgnored
                     part.delete();
                 }
-                r = TakeSaver.convertRaw(app, raw, initialTitle, preset,
+                r = TakeSaver.convertRaw(app, convertSource, raw, initialTitle, preset,
                         format, convCb);
             }
-            if (job.cancelled) throw new CancellationException();
-            // A rename can arrive after encoding finished but before the
-            // finished take is visible. It wins over every title captured
-            // earlier; without one, the initial edit-replace title (or the
-            // live job title, or the conversion result) stands as before.
-            String renamed = ConversionJobs.peekRenamedTitle(job.rawPath);
-            String liveTitle;
-            if (renamed != null) {
-                liveTitle = renamed;
-            } else if (job.replaceTakeId != -1 && job.replaceTitle != null
-                    && !job.replaceTitle.isEmpty()) {
-                liveTitle = job.replaceTitle;
-            } else if (job.title != null && !job.title.trim().isEmpty()) {
-                liveTitle = job.title.trim();
-            } else {
-                liveTitle = r.title;
-            }
-            job.title = liveTitle;
             Take take;
-            if (job.replaceTakeId != -1) {
-                // Edit punch-in saved to the background worker: honour the
-                // replace-vs-new choice made up front and preserve the
-                // recording's immutable ID instead of duplicating.
-                long targetId = job.replaceTakeId;
-                if (targetId < 0) {
-                    targetId = ConversionJobs.cancelForReplace(app, targetId);
+            String renameTargetTitle = null;
+            synchronized (ConversionJobs.class) {
+                synchronized (ConversionJobs.EXECUTION_LOCK) {
+                    if (job.cancelled) throw new CancellationException();
+                    // A rename can arrive after encoding finished but before the
+                    // finished take is visible. It wins over every title captured
+                    // earlier; without one, the initial edit-replace title (or the
+                    // live job title, or the conversion result) stands as before.
+                    String renamed = ConversionJobs.peekRenamedTitle(job.rawPath);
+                    String liveTitle;
+                    if (renamed != null) {
+                        liveTitle = renamed;
+                    } else if (job.replaceTakeId != -1 && job.replaceTitle != null
+                            && !job.replaceTitle.isEmpty()) {
+                        liveTitle = job.replaceTitle;
+                    } else if (job.title != null && !job.title.trim().isEmpty()) {
+                        liveTitle = job.title.trim();
+                    } else {
+                        liveTitle = r.title;
+                    }
+                    job.title = liveTitle;
+                    if (job.replaceTakeId != -1) {
+                        // Edit punch-in saved to the background worker: honour the
+                        // replace-vs-new choice made up front and preserve the
+                        // recording's immutable ID instead of duplicating.
+                        long targetId = job.replaceTakeId;
+                        if (targetId < 0) {
+                            targetId = ConversionJobs.cancelForReplace(app, targetId);
+                        }
+                        if (targetId > 0) {
+                            TakesRepository.deleteImmediateForReplace(targetId);
+                        }
+                        long finalId = job.recordingId > 0 ? job.recordingId
+                                : (targetId > 0 ? targetId : TakesRepository.allocateId());
+                        take = TakesRepository.addRecordingWithId(finalId,
+                                r.file, r.durationMs, liveTitle, r.label);
+                    } else {
+                        long finalId = job.recordingId > 0
+                                ? job.recordingId : TakesRepository.allocateId();
+                        take = TakesRepository.addRecordingWithId(finalId,
+                                r.file, r.durationMs, liveTitle, r.label);
+                    }
+                    ConversionJobs.noteCompletion(job.rawPath, take.id);
+                    String lateRename = ConversionJobs.consumeRenamedTitle(job.rawPath);
+                    if (lateRename != null && !lateRename.equals(take.title)) {
+                        renameTargetTitle = lateRename;
+                    } else if (renamed != null) {
+                        // Rename arrived while encoding: ensure the converted file on
+                        // disk also matches the user's renamed title.
+                        renameTargetTitle = liveTitle;
+                    }
+                    ConversionJobs.markDone(job);
                 }
-                if (targetId > 0) {
-                    TakesRepository.deleteImmediateForReplace(targetId);
-                }
-                long finalId = job.recordingId > 0 ? job.recordingId
-                        : (targetId > 0 ? targetId : TakesRepository.allocateId());
-                take = TakesRepository.addRecordingWithId(finalId,
-                        r.file, r.durationMs, liveTitle, r.label);
-            } else {
-                long finalId = job.recordingId > 0
-                        ? job.recordingId : TakesRepository.allocateId();
-                take = TakesRepository.addRecordingWithId(finalId,
-                        r.file, r.durationMs, liveTitle, r.label);
             }
-            ConversionJobs.noteCompletion(job.rawPath, take.id);
-            String lateRename = ConversionJobs.consumeRenamedTitle(job.rawPath);
-            if (lateRename != null && !lateRename.equals(take.title)) {
-                TakesRepository.rename(take.id, lateRename);
-            } else if (renamed != null) {
-                // Rename arrived while encoding: ensure the converted file on
-                // disk also matches the user's renamed title.
-                TakesRepository.rename(take.id, liveTitle);
+            // Heavy disk I/O (converted file rename and 32-bit float master
+            // adoption/copy) runs outside ConversionJobs.class + EXECUTION_LOCK
+            // so large file copies never stall UI callers of ConversionJobs.
+            if (renameTargetTitle != null) {
+                TakesRepository.rename(take.id, renameTargetTitle);
+                job.title = renameTargetTitle;
             }
-            File finalTakeFile = take.filePath != null
-                    ? new File(take.filePath) : r.file;
+            Take latestTake = TakesRepository.find(take.id);
+            String finalPath = (latestTake != null && latestTake.filePath != null)
+                    ? latestTake.filePath : take.filePath;
+            File finalTakeFile = finalPath != null
+                    ? new File(finalPath) : r.file;
             // Maintain the 32-bit float file in storage linked to take.id
             // (moving job.rawPath into .float32/rec_<take.id>.f32.wav, or
             // deleting it if finalTakeFile is already WAV32), deferring until
             // the last reader finishes if an Edit or preview holds it open.
-            if (finalTakeFile == null || !finalTakeFile.getAbsolutePath()
+            if (convertSource == bakeWork && bakeWork != null && bakeWork.exists()) {
+                // Deferred FX bake kept raw untouched for an active reader: adopt
+                // the baked float copy into .float32/rec_<take.id>.f32.wav and
+                // schedule the unbaked raw for deferred deletion.
+                if (finalTakeFile == null || !finalTakeFile.getAbsolutePath()
+                        .equals(bakeWork.getAbsolutePath())) {
+                    TakesRepository.adoptFloatMaster(take.id, bakeWork, finalTakeFile);
+                    bakeWork = null;
+                } else if (AudioImporter.isNativeFloatWav(finalTakeFile)) {
+                    TakesRepository.deleteFloatMaster(take.id, finalTakeFile);
+                    bakeWork = null;
+                }
+                ConversionJobs.deleteOrDeferRaw(job.rawPath);
+            } else if (finalTakeFile == null || !finalTakeFile.getAbsolutePath()
                     .equals(job.rawPath)) {
                 ConversionJobs.completeOrDeferRawMaster(
                         job.rawPath, finalTakeFile, take.id);
@@ -681,43 +1002,69 @@ public class ConversionService extends Service {
             }
             // noinspection ResultOfMethodCallIgnored
             new File(job.rawPath + ".pending").delete();
-            ConversionJobs.markDone(job);
-            doneNotif(true, job.title, r.label, null);
-            broadcast(true, job, r.label, null);
+            postDoneNotif(app, true, false, job.title, r.label, null);
+            sendDoneBroadcast(app, true, job, r.label, null);
+            return false;
         } catch (PausedForTimeoutException paused) {
             if (bakeWork != null) {
                 // noinspection ResultOfMethodCallIgnored
                 bakeWork.delete();
             }
-            // The platform reclaimed our foreground time mid-job. Park the
-            // job as QUEUED with its sidecar and valid .part intact — never
-            // delete — so the next launch resumes it. Tell the user why
-            // progress stopped.
-            job.state = ConversionJob.QUEUED;
-            job.updatedAt = System.currentTimeMillis();
-            job.write();
-            timeoutPausedNotif(job);
+            boolean cancelledOnTimeout;
+            synchronized (ConversionJobs.EXECUTION_LOCK) {
+                cancelledOnTimeout = job.cancelled;
+                if (!cancelledOnTimeout) {
+                    // The platform reclaimed our foreground time mid-job (or worker
+                    // stopped). Park the job as QUEUED with its sidecar and valid
+                    // .part intact — never delete — so the next pass resumes it.
+                    job.pausedForBudget = true;
+                    job.state = ConversionJob.QUEUED;
+                    job.updatedAt = System.currentTimeMillis();
+                    job.write();
+                }
+            }
+            if (cancelledOnTimeout) {
+                if (rawBak.exists()) {
+                    // noinspection ResultOfMethodCallIgnored
+                    rawBak.delete();
+                }
+                ConversionJobs.finishCancelledExecution(job, job.superseded);
+                return false;
+            }
+            if (notifyOnTimeout) {
+                postTimeoutPausedNotif(app, job);
+            }
+            return true;
         } catch (CancellationException cancelled) {
             if (bakeWork != null) {
                 // noinspection ResultOfMethodCallIgnored
                 bakeWork.delete();
+            }
+            if (rawBak.exists()) {
+                // noinspection ResultOfMethodCallIgnored
+                rawBak.delete();
             }
             if (job.superseded) {
                 // Replaced by an edit while converting: the replacement job
                 // owns the take now. Abort silently — no failure notification,
                 // no toast, no .pending marker — and drop the raw the
                 // replacement no longer needs.
-                ConversionJobs.cancel(job.jobId, true);
-                return;
+                ConversionJobs.finishCancelledExecution(job, true);
+                return false;
             }
-            ConversionJobs.cancel(job.jobId, false);
-            doneNotif(false, job.title, null,
-                    getString(R.string.conv_cancelled_msg, job.title));
-            broadcast(false, job, null, "cancelled");
+            ConversionJobs.finishCancelledExecution(job, false);
+            postDoneNotif(app, false, true, job.title, null,
+                    app.getString(R.string.conv_cancelled_msg, job.title));
+            sendDoneBroadcast(app, false, job, null, "cancelled");
+            return false;
         } catch (Throwable t) {
             if (bakeWork != null) {
                 // noinspection ResultOfMethodCallIgnored
                 bakeWork.delete();
+            }
+            if (!preserveRawBakMarker && rawBak.exists()) {
+                // noinspection ResultOfMethodCallIgnored
+                rawBak.delete();
             }
             // Catch Throwable, not Exception: a native codec aborting throws
             // an Error, which slipped past the old handler and left the job
@@ -726,17 +1073,11 @@ public class ConversionService extends Service {
             if (job.cancelled) {
                 // A superseded job whose raw vanished mid-encode lands here
                 // instead of the CancellationException branch: still silent.
-                if (job.superseded) {
-                    ConversionJobs.cancel(job.jobId, true);
-                    return;
-                }
-                // Lost a race with an explicit cancel (e.g. the raw was
-                // deleted under us): the canceller owns the UX, stay quiet.
-                ConversionJobs.cancel(job.jobId, false);
-                return;
+                // Lost a race with an explicit cancel: clean up safely on exit.
+                ConversionJobs.finishCancelledExecution(job, job.superseded);
+                return false;
             }
-            CrashLog.breadcrumb(getApplicationContext(),
-                    "convert worker THREW: " + t);
+            CrashLog.breadcrumb(app, "convert worker THREW: " + t);
             android.util.Log.w("ConversionService",
                     "convert worker threw", t);
             ConversionJobs.markFailed(job, String.valueOf(t));
@@ -746,12 +1087,18 @@ public class ConversionService extends Service {
                 RecordingEngine.writePendingMarker(raw, job.title,
                         job.channels);
             } catch (Exception markerError) {
-                CrashLog.breadcrumb(getApplicationContext(),
+                CrashLog.breadcrumb(app,
                         "pending re-arm failed: " + markerError);
             }
-            doneNotif(false, job.title, null,
-                    getString(R.string.convert_failed_msg, job.title));
-            broadcast(false, job, null, String.valueOf(t));
+            postDoneNotif(app, false, false, job.title, null,
+                    app.getString(R.string.convert_failed_msg, job.title));
+            sendDoneBroadcast(app, false, job, null, String.valueOf(t));
+            return false;
+        } finally {
+            if (bakeWork != null && bakeWork.exists()) {
+                // noinspection ResultOfMethodCallIgnored
+                bakeWork.delete();
+            }
         }
     }
 
@@ -760,29 +1107,51 @@ public class ConversionService extends Service {
      * The deferred FX bake runs on the copy so a cancel or crash mid-bake can
      * never leave the original raw half-processed.
      */
-    private static void copyRawForBake(File src, File dst) throws java.io.IOException {
-        try (java.io.RandomAccessFile in = new java.io.RandomAccessFile(src, "r");
-             java.io.RandomAccessFile out = new java.io.RandomAccessFile(dst, "rw")) {
-            out.setLength(0);
-            java.nio.channels.FileChannel ic = in.getChannel();
-            java.nio.channels.FileChannel oc = out.getChannel();
-            long pos = 0L;
-            long size = in.length();
-            while (pos < size) {
-                long moved = ic.transferTo(pos,
-                        Math.min(4L * 1024L * 1024L, size - pos), oc);
-                if (moved <= 0L) {
-                    in.seek(pos);
-                    byte[] buf = new byte[262144];
-                    int n;
-                    while ((n = in.read(buf)) > 0) {
-                        out.write(buf, 0, n);
+    private static void copyRawForBake(File src, File dst, ConversionJob job)
+            throws java.io.IOException {
+        if (job != null && job.cancelled) {
+            throw new CancellationException();
+        }
+        boolean completed = false;
+        try {
+            try (java.io.RandomAccessFile in = new java.io.RandomAccessFile(src, "r");
+                 java.io.RandomAccessFile out = new java.io.RandomAccessFile(dst, "rw")) {
+                out.setLength(0);
+                java.nio.channels.FileChannel ic = in.getChannel();
+                java.nio.channels.FileChannel oc = out.getChannel();
+                long pos = 0L;
+                long size = in.length();
+                while (pos < size) {
+                    if (job != null && job.cancelled) {
+                        throw new CancellationException();
                     }
-                    break;
+                    long moved = ic.transferTo(pos,
+                            Math.min(4L * 1024L * 1024L, size - pos), oc);
+                    if (moved <= 0L) {
+                        in.seek(pos);
+                        byte[] buf = new byte[262144];
+                        int n;
+                        while ((n = in.read(buf)) > 0) {
+                            if (job != null && job.cancelled) {
+                                throw new CancellationException();
+                            }
+                            out.write(buf, 0, n);
+                        }
+                        break;
+                    }
+                    pos += moved;
                 }
-                pos += moved;
+                if (job != null && job.cancelled) {
+                    throw new CancellationException();
+                }
+                out.getFD().sync();
             }
-            out.getFD().sync();
+            completed = true;
+        } finally {
+            if (!completed) {
+                // noinspection ResultOfMethodCallIgnored
+                dst.delete();
+            }
         }
     }
 
@@ -823,7 +1192,7 @@ public class ConversionService extends Service {
         FormatConverter.WavInfo info = FormatConverter.readFloatWav(raw);
         int ch = Math.max(1, info.channels);
         int frameBytes = ch * (bits / 8);
-        long totalFrames = info.dataBytes / 4 / ch;
+        long totalFrames = info.dataBytes / (4L * ch);
         long expectLen = 44 + job.framesDone * frameBytes;
         if (!isWavHeaderValid(part, ch, info.sampleRate, pcmFormat, bits)) {
             // noinspection ResultOfMethodCallIgnored
@@ -860,22 +1229,27 @@ public class ConversionService extends Service {
         java.io.RandomAccessFile w = null;
         try {
             w = new java.io.RandomAccessFile(part, "rw");
-            long totalSamples = info.dataBytes / 4;
-            long doneSamples = job.framesDone * info.channels;
+            long totalSamples = totalFrames * ch;
+            long doneSamples = job.framesDone * ch;
             w.seek(w.length());
-            int chunk = MemoryBudget.chunkFrames(65536, ch);
-            byte[] in = new byte[chunk * 4];
+            int chunkFrames = MemoryBudget.chunkFrames(65536, ch);
+            int chunkSamples = chunkFrames * ch;
+            byte[] in = new byte[chunkSamples * 4];
             // Worst case (32-bit float / 24-bit packed: 4 bytes per sample).
-            byte[] out = new byte[chunk * 4];
+            byte[] out = new byte[chunkSamples * 4];
             java.nio.FloatBuffer fb = java.nio.ByteBuffer.wrap(in)
                     .order(java.nio.ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
-            int[] ints = w24 ? new int[chunk] : null;
+            int[] ints = w24 ? new int[chunkSamples] : null;
             java.nio.ShortBuffer sb = w24 ? null : java.nio.ByteBuffer.wrap(out)
                     .order(java.nio.ByteOrder.LITTLE_ENDIAN).asShortBuffer();
             int lastPct = -1;
             while (doneSamples < totalSamples) {
                 if (job.cancelled) throw new CancellationException();
-                int want = (int) Math.min(chunk, totalSamples - doneSamples);
+                long remaining = totalSamples - doneSamples;
+                int want = (int) Math.min(chunkSamples, remaining);
+                if (remaining >= ch) {
+                    want -= want % ch;
+                }
                 r.seek(info.dataStart + doneSamples * 4L);
                 r.readFully(in, 0, want * 4);
                 if (w32) {
@@ -921,7 +1295,7 @@ public class ConversionService extends Service {
             // sidecar is deleted on failure, so nothing could ever resume
             // this part again. Exception: an Android 15 FGS timeout leaves
             // a byte-valid resumable WAV part behind on purpose.
-            boolean keepWavPart = t.getClass().getSimpleName().contains("Timeout")
+            boolean keepWavPart = isTimeoutPause(t)
                     && (eff == SaveFormat.WAV16 || eff == SaveFormat.WAV24
                     || eff == SaveFormat.WAV32);
             if (!keepWavPart) {
@@ -1132,18 +1506,18 @@ public class ConversionService extends Service {
      * and that it resumes on next launch. Informational only: no take state
      * changes and no worker action.
      */
-    private void timeoutPausedNotif(ConversionJob job) {
+    private static void postTimeoutPausedNotif(Context ctx, ConversionJob job) {
         try {
             NotificationManager nm = (NotificationManager)
-                    getSystemService(NOTIFICATION_SERVICE);
+                    ctx.getSystemService(NOTIFICATION_SERVICE);
             if (nm == null) return;
             androidx.core.app.NotificationCompat.Builder b =
-                    new androidx.core.app.NotificationCompat.Builder(this,
+                    new androidx.core.app.NotificationCompat.Builder(ctx,
                             CHANNEL);
             b.setSmallIcon(R.drawable.ic_wave);
             b.setColor(0xFFFF9F0A);
-            b.setContentTitle(getString(R.string.conv_timeout_title));
-            b.setContentText(getString(R.string.conv_timeout_msg,
+            b.setContentTitle(ctx.getString(R.string.conv_timeout_title));
+            b.setContentText(ctx.getString(R.string.conv_timeout_msg,
                     job.title != null ? job.title : ""));
             b.setVisibility(androidx.core.app.NotificationCompat.VISIBILITY_PUBLIC);
             b.setAutoCancel(true);
@@ -1152,31 +1526,31 @@ public class ConversionService extends Service {
         } catch (Exception ignored) {}
     }
 
-    private void doneNotif(boolean ok, String title, String label, String msg) {
+    private static void postDoneNotif(Context ctx, boolean ok,
+                                      boolean cancelled, String title,
+                                      String label, String msg) {
         try {
             NotificationManager nm = (NotificationManager)
-                    getSystemService(NOTIFICATION_SERVICE);
+                    ctx.getSystemService(NOTIFICATION_SERVICE);
             if (nm == null) return;
-            Intent open = new Intent(this, MainActivity.class);
+            Intent open = new Intent(ctx, MainActivity.class);
             PendingIntent content = null;
             try {
-                content = PendingIntent.getActivity(this, 32, open,
+                content = PendingIntent.getActivity(ctx, 32, open,
                         PendingIntent.FLAG_UPDATE_CURRENT
                                 | PendingIntent.FLAG_IMMUTABLE);
             } catch (Exception ignored) {}
-            boolean isCancel = "cancelled".equals(msg)
-                    || (msg != null && msg.contains("cancelled"));
             androidx.core.app.NotificationCompat.Builder b =
-                    new androidx.core.app.NotificationCompat.Builder(this,
+                    new androidx.core.app.NotificationCompat.Builder(ctx,
                             CHANNEL);
             b.setSmallIcon(ok ? R.drawable.ic_check : R.drawable.ic_wave);
             b.setColor(ok ? 0xFF34C759 : 0xFFFF3B30);
             if (label != null && !label.isEmpty()) b.setSubText(label);
-            b.setContentTitle(ok ? getString(R.string.convert_done_title)
-                    : (isCancel ? getString(R.string.conv_cancelled)
-                            : getString(R.string.convert_failed_title)));
+            b.setContentTitle(ok ? ctx.getString(R.string.convert_done_title)
+                    : (cancelled ? ctx.getString(R.string.conv_cancelled)
+                            : ctx.getString(R.string.convert_failed_title)));
             b.setContentText(ok
-                    ? getString(R.string.convert_done_msg, title, label)
+                    ? ctx.getString(R.string.convert_done_msg, title, label)
                     : (msg != null ? msg : ""));
             b.setVisibility(androidx.core.app.NotificationCompat.VISIBILITY_PUBLIC);
             b.setAutoCancel(true);
@@ -1190,8 +1564,9 @@ public class ConversionService extends Service {
         // notification stuck in the notification shade.
     }
 
-    private void broadcast(boolean ok, ConversionJob job, String label,
-                           String message) {
+    private static void sendDoneBroadcast(Context ctx, boolean ok,
+                                          ConversionJob job, String label,
+                                          String message) {
         try {
             Intent b = new Intent(BROADCAST_CONVERSION_DONE);
             b.putExtra(EXTRA_OK, ok);
@@ -1199,8 +1574,8 @@ public class ConversionService extends Service {
             b.putExtra("job_id", job.jobId);
             if (label != null) b.putExtra(EXTRA_LABEL, label);
             if (message != null) b.putExtra("message", message);
-            b.setPackage(getPackageName());
-            sendBroadcast(b);
+            b.setPackage(ctx.getPackageName());
+            ctx.sendBroadcast(b);
         } catch (Exception ignored) {}
         // No bottom toast here: completion is surfaced by the stylized top
         // banner in the Library/Studio, never by a transient snackbar.

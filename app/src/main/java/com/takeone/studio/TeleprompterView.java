@@ -8,6 +8,7 @@ import android.graphics.PorterDuff;
 import android.graphics.PorterDuffXfermode;
 import android.graphics.Shader;
 import android.util.AttributeSet;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 
@@ -39,11 +40,12 @@ public class TeleprompterView extends View {
             new PorterDuffXfermode(PorterDuff.Mode.DST_IN);
     private String[] windowScratch;
     private Shader maskShader;
+    private float maskFadeStart = -1f;
     private float maskOpaqueTop = -1f;
     private float maskOpaqueBottom = -1f;
     private int maskH = -1;
     private static final int[] MASK_COLORS =
-            {0x00000000, 0xFF000000, 0xFF000000, 0x00000000};
+            {0x00000000, 0x00000000, 0x55000000, 0xFF000000, 0xFF000000, 0x00000000};
     private static final String[] EMPTY_WINDOW = new String[0];
 
     /** One entry per display line. Never null; blank lines are "". */
@@ -63,6 +65,7 @@ public class TeleprompterView extends View {
      * middle of the *visible* area — not the middle of the view.
      */
     private float centerShiftPx = 0f;
+    private float topInsetPx = 0f;
 
     private float scrollOffset = 0f;
     private float maxScroll = 0f;
@@ -92,7 +95,7 @@ public class TeleprompterView extends View {
         setClickable(true);
         setFocusable(true);
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
-        setContentDescription("Teleprompter script");
+        setContentDescription(getContext().getString(R.string.a11y_teleprompter_script));
     }
 
     @Override
@@ -100,32 +103,68 @@ public class TeleprompterView extends View {
             android.view.accessibility.AccessibilityNodeInfo info) {
         super.onInitializeAccessibilityNodeInfo(info);
         info.setClassName("android.widget.ScrollView");
-        info.setScrollable(true);
-        info.addAction(android.view.accessibility.AccessibilityNodeInfo
-                .ACTION_SCROLL_FORWARD);
-        info.addAction(android.view.accessibility.AccessibilityNodeInfo
-                .ACTION_SCROLL_BACKWARD);
+        float max = maxScroll();
+        info.setScrollable(max > 0f);
+        if (scrollOffset < max) {
+            info.addAction(android.view.accessibility.AccessibilityNodeInfo
+                    .ACTION_SCROLL_FORWARD);
+        }
+        if (scrollOffset > 0f) {
+            info.addAction(android.view.accessibility.AccessibilityNodeInfo
+                    .ACTION_SCROLL_BACKWARD);
+        }
         StringBuilder sb = new StringBuilder(script == null ? "" : script);
         if (sb.length() > 2000) {
             sb.setLength(2000);
             sb.append("\u2026");
         }
-        info.setContentDescription("Teleprompter script. " + sb);
+        info.setContentDescription(getContext().getString(
+                R.string.a11y_teleprompter_script_content, sb.toString()));
     }
 
     @Override
     public boolean performAccessibilityAction(int action, android.os.Bundle arguments) {
         if (action == android.view.accessibility.AccessibilityNodeInfo
                 .ACTION_SCROLL_FORWARD) {
+            float before = scrollOffset;
             scrollBy(Math.max(100f, getHeight() * 0.75f));
-            return true;
+            return scrollOffset != before;
         }
         if (action == android.view.accessibility.AccessibilityNodeInfo
                 .ACTION_SCROLL_BACKWARD) {
+            float before = scrollOffset;
             scrollBy(-Math.max(100f, getHeight() * 0.75f));
-            return true;
+            return scrollOffset != before;
         }
         return super.performAccessibilityAction(action, arguments);
+    }
+
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (maxScroll() > 0f) {
+            float before = scrollOffset;
+            switch (keyCode) {
+                case KeyEvent.KEYCODE_DPAD_DOWN:
+                    scrollBy(Math.max(lineHeight() * 2f, getHeight() * 0.25f));
+                    if (scrollOffset != before) return true;
+                    break;
+                case KeyEvent.KEYCODE_PAGE_DOWN:
+                    scrollBy(Math.max(100f, getHeight() * 0.75f));
+                    if (scrollOffset != before) return true;
+                    break;
+                case KeyEvent.KEYCODE_DPAD_UP:
+                    scrollBy(-Math.max(lineHeight() * 2f, getHeight() * 0.25f));
+                    if (scrollOffset != before) return true;
+                    break;
+                case KeyEvent.KEYCODE_PAGE_UP:
+                    scrollBy(-Math.max(100f, getHeight() * 0.75f));
+                    if (scrollOffset != before) return true;
+                    break;
+                default:
+                    break;
+            }
+        }
+        return super.onKeyDown(keyCode, event);
     }
 
     public void setTextColor(int color) {
@@ -183,6 +222,19 @@ public class TeleprompterView extends View {
         float clamped = Math.max(0f, px);
         if (Math.abs(clamped - centerShiftPx) > 0.5f) {
             centerShiftPx = clamped;
+            invalidate();
+        }
+    }
+
+    /**
+     * Sets the top inset (in pixels) occupied by the overlaid teleprompter chrome
+     * so script lines are clipped and faded smoothly strictly below the chrome's
+     * bottom border without ever being hard-chopped behind it.
+     */
+    public void setTopInsetPx(float px) {
+        float clamped = Math.max(0f, px);
+        if (Math.abs(clamped - topInsetPx) > 0.5f) {
+            topInsetPx = clamped;
             invalidate();
         }
     }
@@ -524,12 +576,16 @@ public class TeleprompterView extends View {
         }
         String[] window = cachedWindowForScroll(segments, drawCount, drawFrom);
 
+        float topInset = Math.max(0f, Math.min(h * 0.80f, topInsetPx));
         int save = canvas.save();
+        if (topInset > 0.5f) {
+            canvas.clipRect(0f, topInset, w, h);
+        }
         if (mirror) {
             canvas.translate(w, 0);
             canvas.scale(-1f, 1f);
         }
-        int layer = canvas.saveLayer(0, 0, w, h, null);
+        int layer = canvas.saveLayer(0, topInset, w, h, null);
 
         textPaint.setColor(textColor);
         textPaint.setTextSize(renderedTextSizePx());
@@ -555,22 +611,41 @@ public class TeleprompterView extends View {
         textPaint.setAlpha(255);
 
         maskPaint.setXfermode(dstInXfermode);
-        // Opaque band follows the reading centre: 30% of the height each
-        // side, clamped into the view.
-        float opaqueTop = Math.max(0f, (centreY - h * 0.30f) / h);
-        float opaqueBottom = Math.min(1f, (centreY + h * 0.30f) / h);
+        // Opaque band follows the reading centre within the visible region
+        // [topInset, h], reserving smooth top (>= 24dp) and bottom (>= 28dp)
+        // fade zones so lines never hard-chop behind teleChrome or the bottom border.
+        float dens = getResources().getDisplayMetrics().density;
+        float visibleH = Math.max(1f, h - topInset);
+        // Reserve a zero-alpha buffer below topInset so top-line ascenders dissolve
+        // completely before the clip edge, then ease smoothly into full opacity.
+        float topZeroPx = topInset > 0.5f ? Math.min(visibleH * 0.08f, 6f * dens) : 0f;
+        float fadeStart = Math.max(0f, Math.min(0.82f, (topInset + topZeroPx) / h));
+        float topFadePx = Math.min(visibleH * 0.32f, Math.max(30f * dens, visibleH * 0.20f));
+        float bottomFadePx = Math.min(visibleH * 0.30f, Math.max(28f * dens, visibleH * 0.18f));
+        float opaqueTop = Math.max(fadeStart + (topFadePx / h),
+                Math.min(0.86f, (centreY - visibleH * 0.22f) / h));
+        float opaqueBottom = Math.min(1f - (bottomFadePx / h),
+                (centreY + visibleH * 0.25f) / h);
+        if (opaqueBottom < opaqueTop + 0.04f) {
+            float mid = Math.max(fadeStart + 0.04f, Math.min(0.92f, (fadeStart + 1f) * 0.5f));
+            opaqueTop = Math.max(fadeStart + 0.02f, mid - 0.04f);
+            opaqueBottom = Math.min(0.96f, mid + 0.04f);
+        }
+        float topEaseMid = fadeStart + (opaqueTop - fadeStart) * 0.55f;
         if (maskShader == null || maskH != h
+                || Math.abs(fadeStart - maskFadeStart) > 1e-4f
                 || Math.abs(opaqueTop - maskOpaqueTop) > 1e-4f
                 || Math.abs(opaqueBottom - maskOpaqueBottom) > 1e-4f) {
             maskShader = new LinearGradient(0, 0, 0, h, MASK_COLORS,
-                    new float[]{0f, opaqueTop, opaqueBottom, 1f},
+                    new float[]{0f, fadeStart, topEaseMid, opaqueTop, opaqueBottom, 1f},
                     Shader.TileMode.CLAMP);
             maskH = h;
+            maskFadeStart = fadeStart;
             maskOpaqueTop = opaqueTop;
             maskOpaqueBottom = opaqueBottom;
         }
         maskPaint.setShader(maskShader);
-        canvas.drawRect(0, 0, w, h, maskPaint);
+        canvas.drawRect(0, topInset, w, h, maskPaint);
         maskPaint.setShader(null);
         maskPaint.setXfermode(null);
         canvas.restoreToCount(layer);

@@ -1,4 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Base layout & responsive design tokens (width-bucketed tokens live in dimens_width.xml; height-bucketed tokens live in dimens_height.xml) -->
 <resources>
     <dimen name="studio_bottom_padding">114dp</dimen>
+
+    <!-- Surface geometry & pane dividers -->
+    <dimen name="studio_card_radius">14dp</dimen>
+    <dimen name="studio_dock_radius">28dp</dimen>
+    <dimen name="studio_pane_divider_w">16dp</dimen>
+
+    <!-- Touch targets & adaptive pane bounds (scaled up in sw600dp, w680dp, w840dp) -->
+    <dimen name="studio_touch_target">48dp</dimen>
+    <dimen name="studio_sidebar_default_w">280dp</dimen>
+    <dimen name="studio_sidebar_min_w">240dp</dimen>
+    <dimen name="studio_inspector_width">320dp</dimen>
+    <dimen name="studio_transport_max_w">420dp</dimen>
+    <dimen name="studio_stage_max_w">600dp</dimen>
 </resources>

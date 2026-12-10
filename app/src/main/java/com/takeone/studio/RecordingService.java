@@ -1,5 +1,6 @@
 package com.takeone.studio;
 
+import android.Manifest;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -7,6 +8,7 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.media.AudioManager;
 import android.os.Build;
@@ -15,6 +17,8 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.widget.Toast;
+
+import androidx.core.content.ContextCompat;
 
 import java.io.File;
 
@@ -88,7 +92,7 @@ public class RecordingService extends Service {
                     android.os.PowerManager.PARTIAL_WAKE_LOCK,
                     "takeone:recording");
             wl.setReferenceCounted(false);
-            wl.acquire();
+            wl.acquire(4L * 60L * 60L * 1000L);
             wakeLock = wl;
         } catch (Throwable ignored) {}
     }
@@ -104,6 +108,8 @@ public class RecordingService extends Service {
     private AudioManager.OnAudioFocusChangeListener focusListener;
 
     public static void start(Context ctx, String presetId) {
+        if (ctx == null) return;
+        if (!PermissionsHelper.hasMicPermission(ctx)) return;
         Intent i = new Intent(ctx, RecordingService.class);
         i.setAction(ACTION_START);
         i.putExtra(EXTRA_FORMAT, presetId);
@@ -121,10 +127,30 @@ public class RecordingService extends Service {
      * finalizes, clears, aborts, or renames, so the notification updates
      * immediately without waiting for the next tick.
      */
+    private static final java.util.concurrent.ExecutorService PAUSE_EXEC =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "takeone-rec-pause");
+                t.setDaemon(true);
+                return t;
+            });
+    private static final java.util.concurrent.ExecutorService IO_EXEC =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "takeone-rec-io");
+                t.setDaemon(true);
+                return t;
+            });
+
     public static void onRecordingStateChanged() {
         RecordingService s = activeInstance;
         if (s != null) {
-            s.handler.post(() -> s.refreshNotif(true));
+            s.handler.post(() -> {
+                RecordingEngine e = RecordingEngine.get();
+                if (e.state != RecordingEngine.State.RECORDING) {
+                    s.releaseWakeLock();
+                    s.abandonFocus();
+                }
+                s.refreshNotif(true);
+            });
         }
     }
 
@@ -138,7 +164,8 @@ public class RecordingService extends Service {
 
     @Override
     public void onCreate() {
-        CrashLog.install(this);
+        final Context crashAppCtx = getApplicationContext();
+        IO_EXEC.execute(() -> CrashLog.install(crashAppCtx));
         super.onCreate();
         activeInstance = this;
         ensureChannel();
@@ -168,7 +195,9 @@ public class RecordingService extends Service {
             RecordingEngine e = RecordingEngine.get();
             if (e.hasSession() && (e.state == RecordingEngine.State.RECORDING
                     || e.state == RecordingEngine.State.PAUSED)) {
-                startFg();
+                if (!startFg()) {
+                    return START_NOT_STICKY;
+                }
                 refreshNotif(true);
             } else {
                 stopSelf();
@@ -179,8 +208,30 @@ public class RecordingService extends Service {
             String preset = intent.getStringExtra(EXTRA_FORMAT);
             if (preset != null) RecordPreset.of(preset).save(this);
             captureStartedAt = SystemClock.elapsedRealtime();
-            registerFocus();
-            startFg();
+            if (!startFg()) {
+                return START_NOT_STICKY;
+            }
+            if (!registerFocus()) {
+                final Context appCtx = getApplicationContext();
+                PAUSE_EXEC.execute(() -> CrashLog.breadcrumb(
+                        appCtx, "RecordingService ACTION_START audio focus denied"));
+                toast(getString(isCallActive(this)
+                        ? R.string.msg_call_active
+                        : R.string.msg_speaker_engaged));
+                RecordingEngine e = RecordingEngine.get();
+                if (e.state == RecordingEngine.State.RECORDING) {
+                    PAUSE_EXEC.execute(() -> {
+                        try {
+                            e.pauseCapture();
+                        } catch (Throwable ignored) {}
+                    });
+                }
+                releaseWakeLock();
+                stopTick();
+                HardwareApiManager.get().stopForegroundCompat(this, true);
+                stopSelf();
+                return START_NOT_STICKY;
+            }
             startTick();
             acquireWakeLock();
         } else if (ACTION_TOGGLE.equals(a)) {
@@ -199,14 +250,22 @@ public class RecordingService extends Service {
         // The system may tear the FGS down mid-take (OEM process manager,
         // FGS timeout racing a trim): pause cleanly before leaving so the
         // WAV header and the .pending recovery marker stay consistent.
-        try {
-            RecordingEngine e = RecordingEngine.get();
-            if (e.state == RecordingEngine.State.RECORDING) {
-                e.pauseCapture();
-            }
-        } catch (Throwable ignored) {}
+        RecordingEngine e = RecordingEngine.get();
+        if (e.state == RecordingEngine.State.RECORDING) {
+            PAUSE_EXEC.execute(() -> {
+                try {
+                    e.pauseCapture();
+                } catch (Throwable ignored) {}
+            });
+        }
         releaseWakeLock();
         stopTick();
+        handler.removeCallbacksAndMessages(null);
+        try {
+            NotificationManager nm = (NotificationManager)
+                    getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) nm.cancel(NOTIF_ID);
+        } catch (Throwable ignored) {}
         abandonFocus();
         super.onDestroy();
     }
@@ -231,12 +290,14 @@ public class RecordingService extends Service {
     }
 
     private void handleForegroundServiceTimeout() {
-        try {
-            RecordingEngine e = RecordingEngine.get();
-            if (e.state == RecordingEngine.State.RECORDING) {
-                e.pauseCapture();
-            }
-        } catch (Throwable ignored) {}
+        RecordingEngine e = RecordingEngine.get();
+        if (e.state == RecordingEngine.State.RECORDING) {
+            PAUSE_EXEC.execute(() -> {
+                try {
+                    e.pauseCapture();
+                } catch (Throwable ignored) {}
+            });
+        }
         releaseWakeLock();
         stopTick();
         abandonFocus();
@@ -264,16 +325,6 @@ public class RecordingService extends Service {
                     return true;
                 }
             }
-            android.telephony.TelephonyManager tm =
-                    (android.telephony.TelephonyManager) ctx.getSystemService(
-                            Context.TELEPHONY_SERVICE);
-            if (tm != null) {
-                int callState = tm.getCallState();
-                if (callState == android.telephony.TelephonyManager.CALL_STATE_RINGING
-                        || callState == android.telephony.TelephonyManager.CALL_STATE_OFFHOOK) {
-                    return true;
-                }
-            }
         } catch (Throwable ignored) {}
         return false;
     }
@@ -289,6 +340,9 @@ public class RecordingService extends Service {
                 audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
             }
             if (audioManager == null) return true;
+            if (focusReq26 != null || focusListener != null) {
+                abandonFocus();
+            }
             if (focusListener == null) {
                 focusListener = focus -> {
                     if (focus == AudioManager.AUDIOFOCUS_LOSS
@@ -301,13 +355,18 @@ public class RecordingService extends Service {
                         handler.post(() -> {
                             RecordingEngine e = RecordingEngine.get();
                             if (e.state == RecordingEngine.State.RECORDING) {
-                                e.pauseCapture();
+                                releaseWakeLock();
                                 abandonFocus();
                                 boolean call = isCallActive(RecordingService.this);
                                 toast(getString(call
                                         ? R.string.msg_paused_call
                                         : R.string.msg_speaker_engaged));
-                                refreshNotif(true);
+                                PAUSE_EXEC.execute(() -> {
+                                    try {
+                                        e.pauseCapture();
+                                    } catch (Throwable ignored) {}
+                                    handler.post(() -> refreshNotif(true));
+                                });
                             }
                         });
                     }
@@ -322,9 +381,9 @@ public class RecordingService extends Service {
                     && token instanceof android.media.AudioFocusRequest) {
                 focusReq26 = (android.media.AudioFocusRequest) token;
             }
-            return token != null;
-        } catch (Exception ignored) {
-            return true;
+            return token != null && !Boolean.FALSE.equals(token);
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 
@@ -349,8 +408,15 @@ public class RecordingService extends Service {
         RecordingEngine e = RecordingEngine.get();
         try {
             if (e.state == RecordingEngine.State.RECORDING) {
-                e.pauseCapture();
+                releaseWakeLock();
                 abandonFocus();
+                PAUSE_EXEC.execute(() -> {
+                    try {
+                        e.pauseCapture();
+                    } catch (Throwable ignored) {}
+                    handler.post(() -> refreshNotif(true));
+                });
+                return;
             } else if (e.state == RecordingEngine.State.PAUSED) {
                 if (isCallActive(this)) {
                     toast(getString(R.string.msg_call_active));
@@ -363,21 +429,44 @@ public class RecordingService extends Service {
                     refreshNotif(true);
                     return;
                 }
-                e.resumeCapture(getApplicationContext(),
-                        RecordPreset.load(this).audioSource);
+                final Context appCtx = getApplicationContext();
+                final int audioSource = RecordPreset.load(this).audioSource;
+                PAUSE_EXEC.execute(() -> {
+                    try {
+                        e.resumeCapture(appCtx, audioSource);
+                        handler.post(() -> {
+                            acquireWakeLock();
+                            refreshNotif(true);
+                        });
+                    } catch (SecurityException se) {
+                        handler.post(() -> {
+                            abandonFocus();
+                            toast(getString(R.string.msg_need_mic));
+                            refreshNotif(true);
+                        });
+                    } catch (Exception ex) {
+                        handler.post(() -> {
+                            abandonFocus();
+                            toast(getString(R.string.couldnt_save));
+                            refreshNotif(true);
+                        });
+                    }
+                });
+                return;
             } else {
                 return;
             }
         } catch (SecurityException se) {
+            abandonFocus();
             toast(getString(R.string.msg_need_mic));
             refreshNotif(true);
             return;
         } catch (Exception ex) {
+            abandonFocus();
             toast(getString(R.string.couldnt_save));
             refreshNotif(true);
             return;
         }
-        refreshNotif(true);
     }
 
     private void doSave() {
@@ -415,8 +504,9 @@ public class RecordingService extends Service {
                 SaveFormat save = SaveFormat.load(this);
                 // NEW-06 fix: honour and clear stashed EditLink when saving
                 // an edited take from the notification action.
-                String rawPath = e.rawFile != null
-                        ? e.rawFile.getAbsolutePath() : null;
+                final File saveRaw = e.rawFile;
+                String rawPath = saveRaw != null
+                        ? saveRaw.getAbsolutePath() : null;
                 long replaceId = -1;
                 String replaceTitle = null;
                 if (EditLink.matches(appCtx, rawPath)) {
@@ -428,15 +518,24 @@ public class RecordingService extends Service {
                         replaceId, replaceTitle);
                 EditLink.clear(appCtx);
                 if (r.adopted) {
-                    if (replaceId > 0) {
-                        TakesRepository.deleteImmediateForReplace(replaceId);
-                    }
                     String rt = replaceTitle != null
                             && !replaceTitle.isEmpty()
                             ? replaceTitle : r.title;
-                    TakesRepository.addRecordingWithId(
-                            r.recordingId, r.file, r.durationMs,
-                            rt, r.label);
+                    if (replaceId != -1) {
+                        TakesRepository.replaceRecording(
+                                replaceId, r.file, r.durationMs,
+                                rt, r.label);
+                    } else {
+                        TakesRepository.addRecordingWithId(
+                                r.recordingId, r.file, r.durationMs,
+                                rt, r.label);
+                    }
+                    if (saveRaw != null) {
+                        RecordingEngine.deletePendingMarker(saveRaw);
+                    }
+                    if (r.file != null && !r.file.equals(saveRaw)) {
+                        RecordingEngine.deletePendingMarker(r.file);
+                    }
                     e.clearSession();
                     ok = true;
                     msg = getString(R.string.convert_done_msg, r.title,
@@ -475,12 +574,13 @@ public class RecordingService extends Service {
                 convertingPct = -1;
                 abandonFocus();
                 try {
-                    stopForeground(true);
+                    HardwareApiManager.get().stopForegroundCompat(this, true);
                 } catch (Exception ignored) {}
                 stopSelf();
                 } catch (Exception ex) {
-                    CrashLog.breadcrumb(getApplicationContext(),
-                            "service completion FAILED: " + ex);
+                    final Context appCtx = getApplicationContext();
+                    final String errMsg = "service completion FAILED: " + ex;
+                    PAUSE_EXEC.execute(() -> CrashLog.breadcrumb(appCtx, errMsg));
                     try {
                         stopSelf();
                     } catch (Exception ignored) {}
@@ -515,7 +615,7 @@ public class RecordingService extends Service {
                 busy = false;
                 abandonFocus();
                 try {
-                    stopForeground(true);
+                    HardwareApiManager.get().stopForegroundCompat(this, true);
                 } catch (Exception ignored) {}
                 stopSelf();
             });
@@ -531,18 +631,39 @@ public class RecordingService extends Service {
                 NotificationManager.IMPORTANCE_LOW);
     }
 
-    private void startFg() {
+    private boolean startFg() {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+                != PackageManager.PERMISSION_GRANTED) {
+            if (Build.VERSION.SDK_INT < 34) {
+                try {
+                    startForeground(NOTIF_ID, buildNotif());
+                } catch (Throwable ignored) {}
+            }
+            try {
+                stopSelf();
+            } catch (Throwable ignored) {}
+            return false;
+        }
         lastNotifTitle = "";
         lastNotifText = "";
         lastNotifPaused = null;
         lastNotifPct = -2;
         Notification n = buildNotif();
-        if (!HardwareApiManager.get().promoteServiceToForeground(
-                this, NOTIF_ID, n, true)) {
+        try {
+            if (!HardwareApiManager.get().promoteServiceToForeground(
+                    this, NOTIF_ID, n, true)) {
+                try {
+                    stopSelf();
+                } catch (Throwable ignored) {}
+                return false;
+            }
+        } catch (Throwable ignored) {
             try {
                 stopSelf();
-            } catch (Exception ignored) {}
+            } catch (Throwable ignored2) {}
+            return false;
         }
+        return true;
     }
 
     private void refreshNotif() {
@@ -659,12 +780,10 @@ public class RecordingService extends Service {
         b.setContentText(text);
         b.setCategory(androidx.core.app.NotificationCompat.CATEGORY_SERVICE);
         b.setVisibility(androidx.core.app.NotificationCompat.VISIBILITY_PUBLIC);
-        b.setContentTitle(title);
-        b.setContentText(text);
         b.setOngoing(true);
         b.setOnlyAlertOnce(true);
         b.setSilent(true);
-        if (cachedRestoreIntent != null) {
+        if (cachedRestoreIntent != null && Build.VERSION.SDK_INT < 34) {
             b.setDeleteIntent(cachedRestoreIntent);
         }
         // Native SystemUI Chronometer ticks in real time on the system UI
@@ -683,23 +802,25 @@ public class RecordingService extends Service {
             b.setContentIntent(cachedContentIntent);
         }
         if (convertingPct < 0) {
-            b.addAction(0,
-                    paused ? getString(R.string.notif_resume)
-                            : getString(R.string.notif_pause),
-                    cachedToggleIntent);
-            b.addAction(0, getString(R.string.notif_save),
-                    cachedSaveIntent);
-            b.addAction(0, getString(R.string.notif_cancel),
-                    cachedCancelIntent);
+            if (cachedToggleIntent != null) {
+                b.addAction(0,
+                        paused ? getString(R.string.notif_resume)
+                                : getString(R.string.notif_pause),
+                        cachedToggleIntent);
+            }
+            if (cachedSaveIntent != null) {
+                b.addAction(0, getString(R.string.notif_save),
+                        cachedSaveIntent);
+            }
+            if (cachedCancelIntent != null) {
+                b.addAction(0, getString(R.string.notif_cancel),
+                        cachedCancelIntent);
+            }
         } else {
             b.setProgress(100, Math.max(0, Math.min(100, convertingPct)), false);
         }
         try {
-            Notification n = b.build();
-            n.flags |= Notification.FLAG_ONGOING_EVENT
-                    | Notification.FLAG_NO_CLEAR
-                    | Notification.FLAG_FOREGROUND_SERVICE;
-            return n;
+            return b.build();
         } catch (Exception ex) {
             return new Notification();
         }
@@ -730,8 +851,7 @@ public class RecordingService extends Service {
                     PendingIntent.FLAG_UPDATE_CURRENT
                             | PendingIntent.FLAG_IMMUTABLE);
         } catch (Exception e) {
-            return PendingIntent.getService(this, code, i,
-                    PendingIntent.FLAG_UPDATE_CURRENT);
+            return null;
         }
     }
 

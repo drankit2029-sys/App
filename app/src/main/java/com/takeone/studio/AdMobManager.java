@@ -1,5 +1,8 @@
 package com.takeone.studio;
 
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
+import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.content.Context;
 import android.content.SharedPreferences;
@@ -33,14 +36,20 @@ import com.google.android.gms.ads.AdView;
 import com.google.android.gms.ads.FullScreenContentCallback;
 import com.google.android.gms.ads.LoadAdError;
 import com.google.android.gms.ads.MobileAds;
+import com.google.android.gms.ads.RequestConfiguration;
+import com.google.android.gms.ads.VideoOptions;
 import com.google.android.gms.ads.appopen.AppOpenAd;
 import com.google.android.gms.ads.interstitial.InterstitialAd;
 import com.google.android.gms.ads.interstitial.InterstitialAdLoadCallback;
 import com.google.android.gms.ads.nativead.NativeAd;
 import com.google.android.gms.ads.nativead.NativeAdOptions;
+import com.google.android.gms.ads.nativead.AdChoicesView;
 import com.google.android.gms.ads.nativead.NativeAdView;
 
 import java.lang.ref.WeakReference;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 /**
  * Centralized, audio-safe Google AdMob controller for TakeOne with UMP consent
@@ -56,10 +65,11 @@ import java.lang.ref.WeakReference;
  *       blast into studio monitoring headphones. Never renders ads inside
  *       {@link StudioFragment} while recording, pausing, scrubbing, or using
  *       the Teleprompter / 52-effect DSP Rack.</li>
- *   <li><b>Post-Save, Post-Export &amp; Pre-Share Interstitials:</b> Fires
- *       reliably on take saves ({@link #onTakeSaved(Activity)}), folder exports
- *       ({@link #onExportCompleted(Activity)}), and Share sheet launches
- *       ({@link #onShareRequested(Activity, Runnable)}). Explicitly allows
+ *   <li><b>Post-Save &amp; Post-Export Interstitials:</b> Fires
+ *       reliably on take saves ({@link #onTakeSaved(Activity)}) and folder
+ *       exports ({@link #onExportCompleted(Activity)}), while Share sheet
+ *       launches ({@link #onShareRequested(Activity, Runnable)}) suppress
+ *       warm-resume App Open ads and preload for the next break-point. Allows
  *       post-save interstitials while {@link RecordingEngine#isSaving()} is
  *       handing the raw file off to the background conversion worker thread.</li>
  *   <li><b>Offline Pre-Caching &amp; Auto-Reconnect:</b>
@@ -101,8 +111,8 @@ public final class AdMobManager {
      */
     public static final int INTERSTITIAL_ACTION_INTERVAL = 1;
 
-    /** Minimum 15-second cooldown between back-to-back full-screen ads. */
-    public static final long INTERSTITIAL_COOLDOWN_MS = 15_000L;
+    /** Minimum 60-second cooldown between back-to-back full-screen ads. */
+    public static final long INTERSTITIAL_COOLDOWN_MS = 60_000L;
 
     /** Minimum 10-minute cooldown between App Open ads on warm resume. */
     public static final long APP_OPEN_COOLDOWN_MS = 10L * 60_000L;
@@ -112,9 +122,6 @@ public final class AdMobManager {
 
     /** Google AdMob App Open cached ads expire after 4 hours. */
     public static final long APP_OPEN_EXPIRY_MS = 4L * 3600_000L;
-
-    /** Grace window to display an interstitial that finishes loading right after save. */
-    private static final long LATE_INTERSTITIAL_GRACE_MS = 4_000L;
 
     /** Delay after Studio -> Library transition before launching Interstitial AdActivity. */
     private static final long POST_SAVE_TRANSITION_DELAY_MS = 350L;
@@ -132,24 +139,32 @@ public final class AdMobManager {
 
     private volatile boolean sdkInitialized = false;
     private volatile boolean sdkInitInProgress = false;
+    private final AtomicBoolean mobileAdsInitStarted = new AtomicBoolean(false);
+    private volatile boolean umpFormShowing = false;
     private volatile boolean networkCallbackRegistered = false;
     private volatile boolean audioPlaybackActive = false;
     private volatile boolean showingFullScreenAd = false;
     private volatile boolean coldStartSeen = false;
+    private volatile boolean wasBackgrounded = false;
+    private volatile boolean suppressNextAppOpen = false;
+    private volatile boolean libraryPaused = false;
+    private final AtomicInteger adRequestEpoch = new AtomicInteger(0);
+    private final AtomicInteger libraryBindEpoch = new AtomicInteger(0);
+    private WeakReference<Activity> lastActivityRef;
 
-    private InterstitialAd cachedInterstitial;
-    private long interstitialLoadedAtMs = 0L;
+    private volatile InterstitialAd cachedInterstitial;
+    private volatile long interstitialLoadedAtMs = 0L;
     private boolean loadingInterstitial = false;
-    private WeakReference<Activity> pendingInterstitialActivityRef;
-    private long pendingInterstitialRequestedAtMs = 0L;
 
-    private AppOpenAd cachedAppOpenAd;
-    private long appOpenLoadedAtMs = 0L;
+    private volatile AppOpenAd cachedAppOpenAd;
+    private volatile long appOpenLoadedAtMs = 0L;
     private boolean loadingAppOpen = false;
 
     private NativeAd activeNativeAd;
     private AdView activeBannerAdView;
+    private AdView pendingBannerAdView;
     private boolean libraryAdLoaded = false;
+    private boolean libraryAdLoading = false;
     private WeakReference<Activity> boundLibraryActivityRef;
     private WeakReference<FrameLayout> boundLibraryContainerRef;
     private boolean boundLibraryHideForUiMode = false;
@@ -178,12 +193,15 @@ public final class AdMobManager {
     /** Test hook for unit/instrumentation tests to force-enable or disable ads. */
     public static void setTestOverrideAdsEnabled(@Nullable Boolean override) {
         testOverrideAdsEnabled = override;
+        AdMobManager mgr = instance;
+        if (Boolean.FALSE.equals(override) && mgr != null) {
+            mgr.unregisterNetworkReconnectCallback();
+        }
     }
 
     /**
      * Returns true when ads should be served. Automatically suppresses all ads
-     * if the user owns a paid Pro entitlement (for future hybrid releases) or
-     * if running inside automated Robolectric/Instrumentation suites unless
+     * when running inside automated Robolectric/Instrumentation suites unless
      * explicitly overridden in {@link #setTestOverrideAdsEnabled(Boolean)}.
      */
     public boolean isAdsEnabled() {
@@ -231,8 +249,23 @@ public final class AdMobManager {
         }
     }
 
+    private synchronized void unregisterNetworkReconnectCallback() {
+        if (!networkCallbackRegistered) return;
+        networkCallbackRegistered = false;
+        HardwareApiManager.get().unregisterDefaultNetworkCallback(appCtx);
+    }
+
+    /** Tears down network listeners and cached ad state. */
+    public synchronized void teardown() {
+        unregisterNetworkReconnectCallback();
+        clearCachedAds();
+    }
+
     private void onNetworkReconnected() {
-        if (!isAdsEnabled()) return;
+        if (!isAdsEnabled()) {
+            unregisterNetworkReconnectCallback();
+            return;
+        }
         if (!sdkInitialized && !sdkInitInProgress) {
             init(appCtx);
         } else {
@@ -241,9 +274,10 @@ public final class AdMobManager {
         }
         Activity act = boundLibraryActivityRef != null
                 ? boundLibraryActivityRef.get() : null;
+        if (act == null || act.isFinishing() || act.isDestroyed()) return;
         FrameLayout container = boundLibraryContainerRef != null
                 ? boundLibraryContainerRef.get() : null;
-        if (act != null && container != null && !libraryAdLoaded) {
+        if (container != null && !libraryAdLoaded) {
             bindLibraryAd(act, container, boundLibraryHideForUiMode);
         }
     }
@@ -256,7 +290,10 @@ public final class AdMobManager {
      */
     public synchronized void init(@NonNull Context context) {
         this.appCtx = context.getApplicationContext();
-        if (!isAdsEnabled()) return;
+        if (!isAdsEnabled()) {
+            unregisterNetworkReconnectCallback();
+            return;
+        }
         registerNetworkReconnectCallback();
         if (sdkInitialized) {
             applyAudioSafeSettings();
@@ -267,8 +304,14 @@ public final class AdMobManager {
         if (sdkInitInProgress) return;
         Activity consentAct = context instanceof android.app.Activity
                 ? (android.app.Activity) context : null;
+        if (consentAct != null) {
+            lastActivityRef = new WeakReference<>(consentAct);
+        }
         if (consentAct == null && boundLibraryActivityRef != null) {
             consentAct = boundLibraryActivityRef.get();
+        }
+        if (consentAct == null && lastActivityRef != null) {
+            consentAct = lastActivityRef.get();
         }
         // UMP needs an Activity to present the European or US state form.
         if (consentAct == null || consentAct.isFinishing()
@@ -292,10 +335,27 @@ public final class AdMobManager {
                 .build();
         ConsentInformation consent = UserMessagingPlatform
                 .getConsentInformation(appCtx);
-        consent.requestConsentInfoUpdate(activity, params, () ->
-                UserMessagingPlatform.loadAndShowConsentFormIfRequired(activity,
-                        formError -> maybeInitAdsSdk()),
-                formError -> maybeInitAdsSdk());
+        final WeakReference<Activity> actRef = new WeakReference<>(activity);
+        consent.requestConsentInfoUpdate(activity, params, () -> {
+            Activity act = actRef.get();
+            if (act == null || act.isFinishing() || act.isDestroyed()) {
+                sdkInitInProgress = false;
+                return;
+            }
+            final boolean formWasRequired = consent.isConsentFormAvailable()
+                    && consent.getConsentStatus()
+                            == ConsentInformation.ConsentStatus.REQUIRED;
+            if (formWasRequired) {
+                umpFormShowing = true;
+            }
+            UserMessagingPlatform.loadAndShowConsentFormIfRequired(act, formError -> {
+                umpFormShowing = false;
+                maybeInitAdsSdk(formWasRequired);
+            });
+            if (!formWasRequired && consent.canRequestAds()) {
+                maybeInitAdsSdk(false);
+            }
+        }, formError -> maybeInitAdsSdk());
     }
 
     /** True once Google's UMP SDK says ads may be requested. */
@@ -325,29 +385,142 @@ public final class AdMobManager {
         }
     }
 
-    /** Presents Google's privacy options form from a user-initiated tap. */
-    public void showPrivacyOptionsForm(@NonNull Activity activity,
-                                       @Nullable Runnable onDismissed) {
-        try {
-            UserMessagingPlatform.showPrivacyOptionsForm(activity, formError -> {
-                if (!canRequestAds()) clearCachedAds();
-                else maybeInitAdsSdk();
-                if (onDismissed != null) onDismissed.run();
-            });
-        } catch (Throwable ignored) {
-            if (onDismissed != null) onDismissed.run();
+    /**
+     * Builds an {@link AdRequest}. Google's Mobile Ads SDK automatically reads
+     * the IAB TCF v2.2 and US Privacy / GPP strings written by UMP (serving
+     * personalized, non-personalized, or limited ads according to user consent)
+     * as well as Android's system-level Advertising ID settings.
+     */
+    @NonNull
+    public AdRequest buildAdRequest() {
+        return new AdRequest.Builder().build();
+    }
+
+    /**
+     * Suppresses the next warm-resume App Open ad (used right before launching
+     * an in-app system file picker or share sheet so returning from the picker
+     * never triggers an unexpected full-screen ad).
+     */
+    public void suppressNextAppOpen() {
+        suppressNextAppOpen = true;
+    }
+
+    public void clearSuppressNextAppOpen() {
+        suppressNextAppOpen = false;
+    }
+
+    static boolean isActivityInForeground(@Nullable Activity act) {
+        if (act == null || act.isFinishing() || act.isDestroyed()) return false;
+        if (act instanceof androidx.appcompat.app.AppCompatActivity) {
+            return ((androidx.appcompat.app.AppCompatActivity) act)
+                    .getLifecycle().getCurrentState()
+                    .isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)
+                    && act.hasWindowFocus();
+        }
+        return act.hasWindowFocus();
+    }
+
+    /**
+     * Marks genuine backgrounding from {@link MainActivity#onStop()} while
+     * ignoring configuration changes, finishing, and full-screen ad/UMP modals.
+     */
+    public void onMainActivityStopped(boolean isChangingConfigurations,
+                                      boolean isFinishing) {
+        if (!isChangingConfigurations && !isFinishing
+                && !showingFullScreenAd && !umpFormShowing) {
+            wasBackgrounded = true;
         }
     }
 
-    private void clearCachedAds() {
+    /** Presents Google's privacy options form from a user-initiated tap. */
+    public void showPrivacyOptionsForm(@NonNull Activity activity,
+                                       @Nullable Runnable onDismissed) {
+        showPrivacyOptionsForm(activity,
+                ok -> { if (onDismissed != null) onDismissed.run(); });
+    }
+
+    /**
+     * Presents Google's UMP privacy options form and reports {@code true} on
+     * normal dismissal or {@code false} if loading/presenting failed.
+     */
+    public void showPrivacyOptionsForm(@NonNull Activity activity,
+                                       @Nullable Consumer<Boolean> onResult) {
+        try {
+            umpFormShowing = true;
+            UserMessagingPlatform.showPrivacyOptionsForm(activity, formError -> {
+                umpFormShowing = false;
+                if (formError != null) {
+                    if (onResult != null) onResult.accept(false);
+                    return;
+                }
+                // Always clear cached ads on consent form dismissal so stale
+                // personalized ads are never shown if the user withdrew or
+                // narrowed consent.
+                clearCachedAds();
+                if (canRequestAds()) {
+                    if (!sdkInitialized) {
+                        maybeInitAdsSdk();
+                    } else {
+                        reloadAdsAfterConsentChange();
+                    }
+                }
+                if (onResult != null) onResult.accept(true);
+            });
+        } catch (Throwable ignored) {
+            umpFormShowing = false;
+            suppressNextAppOpen = false;
+            if (onResult != null) onResult.accept(false);
+        }
+    }
+
+    private void reloadAdsAfterConsentChange() {
+        mainHandler.post(() -> {
+            if (!sdkInitialized || !canRequestAds()) return;
+            preloadInterstitial();
+            preloadAppOpenAd();
+            Activity act = boundLibraryActivityRef != null
+                    ? boundLibraryActivityRef.get() : null;
+            FrameLayout container = boundLibraryContainerRef != null
+                    ? boundLibraryContainerRef.get() : null;
+            if (act != null && container != null
+                    && !act.isFinishing() && !act.isDestroyed()) {
+                bindLibraryAd(act, container, boundLibraryHideForUiMode);
+            }
+        });
+    }
+
+    synchronized void clearCachedAds() {
+        adRequestEpoch.incrementAndGet();
+        libraryBindEpoch.incrementAndGet();
         cachedInterstitial = null;
+        interstitialLoadedAtMs = 0L;
+        loadingInterstitial = false;
         cachedAppOpenAd = null;
+        appOpenLoadedAtMs = 0L;
+        loadingAppOpen = false;
+        libraryAdLoaded = false;
+        libraryAdLoading = false;
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            clearLibraryViewsOnMainThread();
+        } else {
+            mainHandler.post(this::clearLibraryViewsOnMainThread);
+        }
+    }
+
+    private void destroyLibraryAdsOnMain() {
         if (activeNativeAd != null) {
             try {
                 activeNativeAd.destroy();
             } catch (Throwable ignored) {
             }
             activeNativeAd = null;
+        }
+        if (pendingBannerAdView != null) {
+            try {
+                pendingBannerAdView.destroy();
+            } catch (Throwable ignored) {
+            }
+            pendingBannerAdView = null;
         }
         if (activeBannerAdView != null) {
             try {
@@ -356,44 +529,81 @@ public final class AdMobManager {
             }
             activeBannerAdView = null;
         }
-        libraryAdLoaded = false;
+    }
+
+    private void clearLibraryViewsOnMainThread() {
+        destroyLibraryAdsOnMain();
+        FrameLayout container = boundLibraryContainerRef != null
+                ? boundLibraryContainerRef.get() : null;
+        if (container != null) {
+            setContainerVisibleAnimated(container, false, container::removeAllViews);
+        }
     }
 
     private void maybeInitAdsSdk() {
+        maybeInitAdsSdk(false);
+    }
+
+    private void maybeInitAdsSdk(boolean consentChanged) {
         if (!canRequestAds()) {
             sdkInitInProgress = false;
             clearCachedAds();
             return;
         }
-        initAdsSdk();
+        initAdsSdk(consentChanged);
     }
 
     private void initAdsSdk() {
+        initAdsSdk(false);
+    }
+
+    private void initAdsSdk(boolean consentChanged) {
         if (!canRequestAds()) {
             sdkInitInProgress = false;
             return;
         }
-        try {
-            MobileAds.initialize(appCtx, initializationStatus -> {
-                sdkInitialized = true;
-                sdkInitInProgress = false;
-                mainHandler.post(() -> {
-                    applyAudioSafeSettings();
-                    preloadInterstitial();
-                    preloadAppOpenAd();
-                    Activity act = boundLibraryActivityRef != null
-                            ? boundLibraryActivityRef.get() : null;
-                    FrameLayout container = boundLibraryContainerRef != null
-                            ? boundLibraryContainerRef.get() : null;
-                    if (act != null && container != null && !libraryAdLoaded
-                            && isNetworkAvailable()) {
-                        bindLibraryAd(act, container, boundLibraryHideForUiMode);
-                    }
-                });
-            });
-        } catch (Throwable ignored) {
+        if (sdkInitialized) {
             sdkInitInProgress = false;
+            if (consentChanged) {
+                clearCachedAds();
+                reloadAdsAfterConsentChange();
+            }
+            return;
         }
+        if (!mobileAdsInitStarted.compareAndSet(false, true)) {
+            return;
+        }
+        new Thread(() -> {
+            try {
+                applyAudioSafeSettings();
+                MobileAds.initialize(appCtx, initializationStatus -> {
+                    sdkInitialized = true;
+                    sdkInitInProgress = false;
+                    mainHandler.post(() -> {
+                        applyAudioSafeSettings();
+                        if (!canRequestAds()) {
+                            clearCachedAds();
+                            return;
+                        }
+                        preloadInterstitial();
+                        preloadAppOpenAd();
+                        Activity act = boundLibraryActivityRef != null
+                                ? boundLibraryActivityRef.get() : null;
+                        FrameLayout container = boundLibraryContainerRef != null
+                                ? boundLibraryContainerRef.get() : null;
+                        if (act != null && container != null
+                                && !act.isFinishing() && !act.isDestroyed()
+                                && !libraryAdLoaded && !libraryAdLoading
+                                && isNetworkAvailable()) {
+                            bindLibraryAd(act, container, boundLibraryHideForUiMode);
+                        }
+                    });
+                });
+            } catch (Throwable ignored) {
+                mobileAdsInitStarted.set(false);
+                sdkInitInProgress = false;
+            }
+        }, "takeone-admob-init").start();
     }
 
     /**
@@ -404,30 +614,59 @@ public final class AdMobManager {
         try {
             MobileAds.setAppMuted(true);
             MobileAds.setAppVolume(0f);
+            RequestConfiguration config = new RequestConfiguration.Builder()
+                    .setTagForChildDirectedTreatment(
+                            RequestConfiguration.TAG_FOR_CHILD_DIRECTED_TREATMENT_FALSE)
+                    .setTagForUnderAgeOfConsent(
+                            RequestConfiguration.TAG_FOR_UNDER_AGE_OF_CONSENT_FALSE)
+                    .setMaxAdContentRating(
+                            RequestConfiguration.MAX_AD_CONTENT_RATING_PG)
+                    .build();
+            MobileAds.setRequestConfiguration(config);
         } catch (Throwable ignored) {}
     }
 
+    private volatile boolean studioActive = false;
+
     public void setAudioPlaybackActive(boolean active) {
+        if (this.audioPlaybackActive == active) return;
         this.audioPlaybackActive = active;
+        syncBoundLibraryAdVisibilityOnMain();
+    }
+
+    public void setStudioActive(boolean active) {
+        if (this.studioActive == active) return;
+        this.studioActive = active;
+        syncBoundLibraryAdVisibilityOnMain();
     }
 
     public boolean isAudioPlaybackActive() {
         return audioPlaybackActive;
     }
 
+    private void syncBoundLibraryAdVisibilityOnMain() {
+        mainHandler.post(() -> {
+            FrameLayout c = boundLibraryContainerRef != null
+                    ? boundLibraryContainerRef.get() : null;
+            if (c != null) {
+                updateLibraryAdVisibility(c, boundLibraryHideForUiMode);
+            }
+        });
+    }
+
     // ---- Placement 1: Library Native Advanced Card (with Adaptive Banner + Offline House Fallback) ----
 
     /**
      * Loads a non-intrusive Native Advanced ad styled like a TakeOne library
-     * card into {@code container} (located below the filter chips in
-     * {@link LibraryFragment}, far away from the bottom Record FAB).
+     * card into {@code container} (positioned as a bottom footer below the
+     * scrollable takes list in {@link LibraryFragment}, with explicit bottom
+     * margin clearance above the floating Record FAB on single-pane phones).
      * <ul>
      *   <li>If Native Advanced fails to load while online, falls back to an
      *       Anchored Adaptive Banner.</li>
-     *   <li>If the device is offline (or both online requests fail), renders a
-     *       sleek in-house offline card promoting upcoming TakeOne Pro features,
-     *       and automatically swaps it for a live AdMob ad as soon as internet
-     *       reconnects.</li>
+     *   <li>If the device is offline (or both online requests fail), hides the
+     *       ad slot cleanly (no placeholder) and automatically loads a live
+     *       AdMob ad as soon as internet reconnects.</li>
      * </ul>
      */
     public void bindLibraryAd(@NonNull Activity activity,
@@ -438,27 +677,51 @@ public final class AdMobManager {
         boundLibraryContainerRef = new WeakReference<>(container);
         boundLibraryHideForUiMode = hideForUiMode;
 
-        if (!canRequestAds() || hideForUiMode) {
-            container.setVisibility(View.GONE);
+        if (!sdkInitialized || !canRequestAds() || hideForUiMode) {
+            setContainerVisibleAnimated(container, false, null);
             return;
         }
         if (libraryAdLoaded && container.getChildCount() > 0) {
-            container.setVisibility(View.VISIBLE);
+            updateLibraryAdVisibility(container, hideForUiMode);
             return;
         }
         if (!isNetworkAvailable()) {
             hideLibraryAd(container);
             return;
         }
-        if (container.getChildCount() == 0) {
-            container.setVisibility(View.GONE);
+        if (libraryAdLoading) {
+            return;
         }
+        if (container.getChildCount() == 0) {
+            setContainerVisibleAnimated(container, false, null);
+        }
+        libraryAdLoading = true;
+        final int reqEpoch = adRequestEpoch.get();
+        final int bindEpoch = libraryBindEpoch.get();
         try {
             AdLoader adLoader = new AdLoader.Builder(activity, NATIVE_AD_UNIT_ID)
                     .forNativeAd(nativeAd -> {
-                        if (activity.isFinishing() || activity.isDestroyed()) {
+                        boolean currentEpoch = reqEpoch == adRequestEpoch.get()
+                                && bindEpoch == libraryBindEpoch.get();
+                        boolean stale = !currentEpoch
+                                || !canRequestAds()
+                                || activity.isFinishing()
+                                || activity.isDestroyed()
+                                || boundLibraryContainerRef == null
+                                || boundLibraryContainerRef.get() != container
+                                || !container.isAttachedToWindow();
+                        if (stale) {
+                            if (currentEpoch) {
+                                libraryAdLoading = false;
+                            }
                             nativeAd.destroy();
                             return;
+                        }
+                        if (activeBannerAdView != null) {
+                            try {
+                                activeBannerAdView.destroy();
+                            } catch (Throwable ignored) {}
+                            activeBannerAdView = null;
                         }
                         if (activeNativeAd != null && activeNativeAd != nativeAd) {
                             try {
@@ -467,64 +730,113 @@ public final class AdMobManager {
                         }
                         activeNativeAd = nativeAd;
                         libraryAdLoaded = true;
+                        libraryAdLoading = false;
                         NativeAdView adView = (NativeAdView) LayoutInflater
                                 .from(activity)
                                 .inflate(R.layout.item_native_ad, container, false);
                         populateNativeAdView(nativeAd, adView);
                         container.removeAllViews();
                         container.addView(adView);
-                        if (!boundLibraryHideForUiMode) {
-                            container.setVisibility(View.VISIBLE);
-                        }
+                        updateLibraryAdVisibility(container, boundLibraryHideForUiMode);
                     })
                     .withAdListener(new AdListener() {
                         @Override
                         public void onAdFailedToLoad(@NonNull LoadAdError error) {
-                            loadAdaptiveBannerFallback(activity, container);
+                            if (reqEpoch != adRequestEpoch.get()
+                                    || bindEpoch != libraryBindEpoch.get()) {
+                                return;
+                            }
+                            if (boundLibraryContainerRef == null
+                                    || boundLibraryContainerRef.get() != container) {
+                                libraryAdLoading = false;
+                                return;
+                            }
+                            loadAdaptiveBannerFallback(activity, container,
+                                    reqEpoch, bindEpoch);
                         }
                     })
                     .withNativeAdOptions(new NativeAdOptions.Builder()
                             .setRequestMultipleImages(false)
+                            .setAdChoicesPlacement(NativeAdOptions.ADCHOICES_TOP_RIGHT)
+                            .setVideoOptions(new VideoOptions.Builder()
+                                    .setStartMuted(true)
+                                    .build())
                             .build())
                     .build();
-            adLoader.loadAd(new AdRequest.Builder().build());
+            adLoader.loadAd(buildAdRequest());
         } catch (Throwable ignored) {
-            loadAdaptiveBannerFallback(activity, container);
+            loadAdaptiveBannerFallback(activity, container, reqEpoch, bindEpoch);
         }
+    }
+
+    public boolean isLibraryAdLoaded() {
+        return libraryAdLoaded;
+    }
+
+    public boolean isLibraryAdLoading() {
+        return libraryAdLoading;
     }
 
     /** Hides the Library ad slot; no placeholder is shown when offline. */
     private void hideLibraryAd(@NonNull FrameLayout container) {
-        container.removeAllViews();
-        container.setVisibility(View.GONE);
         libraryAdLoaded = false;
+        libraryAdLoading = false;
+        destroyLibraryAdsOnMain();
+        setContainerVisibleAnimated(container, false, container::removeAllViews);
     }
 
-    private void populateNativeAdView(@NonNull NativeAd nativeAd,
-                                      @NonNull NativeAdView adView) {
+    void populateNativeAdView(@NonNull NativeAd nativeAd,
+                              @NonNull NativeAdView adView) {
         TextView headlineView = adView.findViewById(R.id.adHeadline);
         TextView bodyView = adView.findViewById(R.id.adBody);
+        TextView advertiserView = adView.findViewById(R.id.adAdvertiser);
         TextView ctaView = adView.findViewById(R.id.adCallToAction);
         ImageView iconView = adView.findViewById(R.id.adAppIcon);
+        AdChoicesView choicesView = adView.findViewById(R.id.adChoicesView);
 
         adView.setHeadlineView(headlineView);
         adView.setBodyView(bodyView);
+        adView.setAdvertiserView(advertiserView);
         adView.setCallToActionView(ctaView);
         adView.setIconView(iconView);
+        if (choicesView != null) {
+            adView.setAdChoicesView(choicesView);
+        }
 
         if (headlineView != null) {
             headlineView.setText(nativeAd.getHeadline());
         }
+        if (advertiserView != null) {
+            String advertiser = nativeAd.getAdvertiser();
+            if (advertiser != null && !advertiser.trim().isEmpty()) {
+                advertiserView.setText(advertiser.trim());
+                advertiserView.setVisibility(View.VISIBLE);
+            } else {
+                advertiserView.setText("");
+                advertiserView.setVisibility(View.GONE);
+            }
+        }
         if (bodyView != null) {
             String body = nativeAd.getBody();
-            String advertiser = nativeAd.getAdvertiser();
-            String sub = (body != null && !body.trim().isEmpty())
-                    ? body.trim()
-                    : (advertiser != null ? advertiser.trim() : "Sponsored");
-            bodyView.setText(sub);
-            bodyView.setVisibility(View.VISIBLE);
+            if (body != null && !body.trim().isEmpty()) {
+                bodyView.setText(body.trim());
+                bodyView.setVisibility(View.VISIBLE);
+            } else {
+                bodyView.setText("");
+                bodyView.setVisibility(View.GONE);
+            }
         }
         if (ctaView != null) {
+            androidx.core.view.ViewCompat.setAccessibilityDelegate(ctaView,
+                    new androidx.core.view.AccessibilityDelegateCompat() {
+                        @Override
+                        public void onInitializeAccessibilityNodeInfo(
+                                @NonNull View host,
+                                @NonNull androidx.core.view.accessibility.AccessibilityNodeInfoCompat info) {
+                            super.onInitializeAccessibilityNodeInfo(host, info);
+                            info.setClassName(android.widget.Button.class.getName());
+                        }
+                    });
             String cta = nativeAd.getCallToAction();
             if (cta != null && !cta.trim().isEmpty()) {
                 ctaView.setText(cta.trim());
@@ -537,18 +849,29 @@ public final class AdMobManager {
             NativeAd.Image icon = nativeAd.getIcon();
             if (icon != null && icon.getDrawable() != null) {
                 iconView.setImageDrawable(icon.getDrawable());
+                iconView.setVisibility(View.VISIBLE);
             } else {
-                iconView.setImageResource(R.drawable.ic_wave);
+                iconView.setImageDrawable(null);
+                iconView.setVisibility(View.GONE);
             }
-            iconView.setVisibility(View.VISIBLE);
         }
         adView.setNativeAd(nativeAd);
     }
 
     private void loadAdaptiveBannerFallback(@NonNull Activity activity,
-                                            @NonNull FrameLayout container) {
-        if (activity.isFinishing() || activity.isDestroyed()
-                || !canRequestAds()) {
+                                            @NonNull FrameLayout container,
+                                            int reqEpoch,
+                                            int bindEpoch) {
+        if (reqEpoch != adRequestEpoch.get() || bindEpoch != libraryBindEpoch.get()) {
+            return;
+        }
+        if (activity.isFinishing()
+                || activity.isDestroyed()
+                || !sdkInitialized
+                || !canRequestAds()
+                || boundLibraryContainerRef == null
+                || boundLibraryContainerRef.get() != container) {
+            libraryAdLoading = false;
             return;
         }
         if (!isNetworkAvailable()) {
@@ -556,37 +879,104 @@ public final class AdMobManager {
             return;
         }
         try {
+            if (pendingBannerAdView != null) {
+                try {
+                    pendingBannerAdView.destroy();
+                } catch (Throwable ignored) {}
+                pendingBannerAdView = null;
+            }
             if (activeBannerAdView != null) {
                 try {
                     activeBannerAdView.destroy();
                 } catch (Throwable ignored) {}
+                activeBannerAdView = null;
+            }
+            AdSize adSize = computeAnchoredAdaptiveSize(activity, container);
+            if (adSize == null) {
+                libraryAdLoading = false;
+                hideLibraryAd(container);
+                return;
             }
             AdView adView = new AdView(activity);
+            pendingBannerAdView = adView;
             adView.setAdUnitId(BANNER_AD_UNIT_ID);
-            AdSize adSize = computeAnchoredAdaptiveSize(activity, container);
             adView.setAdSize(adSize);
             adView.setAdListener(new AdListener() {
                 @Override
                 public void onAdLoaded() {
+                    if (pendingBannerAdView == adView) {
+                        pendingBannerAdView = null;
+                    }
+                    boolean currentEpoch = reqEpoch == adRequestEpoch.get()
+                            && bindEpoch == libraryBindEpoch.get();
+                    boolean stale = !currentEpoch
+                            || !canRequestAds()
+                            || activity.isFinishing()
+                            || activity.isDestroyed()
+                            || boundLibraryContainerRef == null
+                            || boundLibraryContainerRef.get() != container
+                            || !container.isAttachedToWindow();
+                    if (stale) {
+                        if (currentEpoch) {
+                            libraryAdLoading = false;
+                        }
+                        try {
+                            adView.destroy();
+                        } catch (Throwable ignored) {}
+                        return;
+                    }
+                    if (activeNativeAd != null) {
+                        try {
+                            activeNativeAd.destroy();
+                        } catch (Throwable ignored) {}
+                        activeNativeAd = null;
+                    }
+                    if (activeBannerAdView != null && activeBannerAdView != adView) {
+                        try {
+                            activeBannerAdView.destroy();
+                        } catch (Throwable ignored) {}
+                    }
+                    activeBannerAdView = adView;
                     libraryAdLoaded = true;
+                    libraryAdLoading = false;
                     container.removeAllViews();
                     container.addView(adView, new FrameLayout.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT,
                             ViewGroup.LayoutParams.WRAP_CONTENT));
-                    if (!boundLibraryHideForUiMode) {
-                        container.setVisibility(View.VISIBLE);
-                    }
+                    updateLibraryAdVisibility(container, boundLibraryHideForUiMode);
                 }
 
                 @Override
                 public void onAdFailedToLoad(@NonNull LoadAdError loadAdError) {
+                    if (pendingBannerAdView == adView) {
+                        pendingBannerAdView = null;
+                    }
+                    try {
+                        adView.destroy();
+                    } catch (Throwable ignored) {}
+                    if (reqEpoch != adRequestEpoch.get() || bindEpoch != libraryBindEpoch.get()) {
+                        return;
+                    }
+                    libraryAdLoading = false;
+                    if (boundLibraryContainerRef == null
+                            || boundLibraryContainerRef.get() != container) {
+                        return;
+                    }
                     hideLibraryAd(container);
                 }
             });
-            activeBannerAdView = adView;
-            adView.loadAd(new AdRequest.Builder().build());
+            adView.loadAd(buildAdRequest());
         } catch (Throwable ignored) {
-            hideLibraryAd(container);
+            if (pendingBannerAdView != null) {
+                try {
+                    pendingBannerAdView.destroy();
+                } catch (Throwable ignored2) {}
+                pendingBannerAdView = null;
+            }
+            if (reqEpoch == adRequestEpoch.get() && bindEpoch == libraryBindEpoch.get()) {
+                libraryAdLoading = false;
+                hideLibraryAd(container);
+            }
         }
     }
 
@@ -596,10 +986,26 @@ public final class AdMobManager {
             DisplayMetrics outMetrics = activity.getResources().getDisplayMetrics();
             float density = outMetrics.density > 0 ? outMetrics.density : 1f;
             int widthPixels = container.getWidth();
-            if (widthPixels <= 0) {
-                widthPixels = outMetrics.widthPixels - Math.round(32 * density);
+            if (widthPixels <= 0 && container.getParent() instanceof View) {
+                View p = (View) container.getParent();
+                int pw = p.getWidth() - p.getPaddingLeft() - p.getPaddingRight();
+                if (pw > 0) widthPixels = pw - Math.round(32 * density);
             }
-            int adWidth = Math.max(320, (int) (widthPixels / density));
+            if (widthPixels <= 0) {
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                    widthPixels = activity.getWindowManager()
+                            .getCurrentWindowMetrics().getBounds().width()
+                            - Math.round(32 * density);
+                } else {
+                    widthPixels = outMetrics.widthPixels - Math.round(32 * density);
+                }
+            }
+            int adWidth = (int) (widthPixels / density);
+            if (adWidth < 280) {
+                // Container is narrower than AdMob's safe adaptive banner floor
+                // (e.g. compact two-pane sidebar); skip banner rather than clip.
+                return null;
+            }
             return AdSize.getCurrentOrientationAnchoredAdaptiveBannerAdSize(
                     activity, adWidth);
         } catch (Throwable ignored) {
@@ -615,23 +1021,22 @@ public final class AdMobManager {
                                           boolean hideForUiMode) {
         boundLibraryHideForUiMode = hideForUiMode;
         if (container == null) return;
-        if (!isAdsEnabled() || hideForUiMode || !libraryAdLoaded
-                || container.getChildCount() == 0) {
-            container.setVisibility(View.GONE);
+        boolean studioOrRecording = studioActive
+                || RecordingEngine.get().state == RecordingEngine.State.RECORDING;
+        boolean shouldShow = isAdsEnabled() && !hideForUiMode
+                && !libraryPaused
+                && !showingFullScreenAd
+                && !audioPlaybackActive && !studioOrRecording
+                && libraryAdLoaded && container.getChildCount() > 0;
+        if (shouldShow) {
+            resumeActiveBanner();
         } else {
-            container.setVisibility(View.VISIBLE);
+            pauseActiveBanner();
         }
+        setContainerVisibleAnimated(container, shouldShow, null);
     }
 
-    public void onLibraryPaused() {
-        if (activeBannerAdView != null) {
-            try {
-                activeBannerAdView.pause();
-            } catch (Throwable ignored) {}
-        }
-    }
-
-    public void onLibraryResumed() {
+    private void resumeActiveBanner() {
         if (activeBannerAdView != null) {
             try {
                 activeBannerAdView.resume();
@@ -639,21 +1044,293 @@ public final class AdMobManager {
         }
     }
 
-    public void onLibraryDestroyed() {
-        libraryAdLoaded = false;
-        boundLibraryContainerRef = null;
+    private void pauseActiveBanner() {
         if (activeBannerAdView != null) {
             try {
-                activeBannerAdView.destroy();
+                activeBannerAdView.pause();
             } catch (Throwable ignored) {}
-            activeBannerAdView = null;
         }
-        if (activeNativeAd != null) {
-            try {
-                activeNativeAd.destroy();
-            } catch (Throwable ignored) {}
-            activeNativeAd = null;
+    }
+
+    private void cancelLibraryContainerAnimator(@Nullable FrameLayout container) {
+        if (container == null) return;
+        Object prior = container.getTag(R.id.tag_ad_height_anim);
+        if (prior instanceof ValueAnimator) {
+            ((ValueAnimator) prior).cancel();
+            container.setTag(R.id.tag_ad_height_anim, null);
         }
+    }
+
+    /**
+     * Resolves and caches the container's target top and bottom vertical margins
+     * in its default view tag so expand/collapse animations smoothly interpolate
+     * margins in sync with height (avoiding a 1-frame vertical margin snap).
+     */
+    @NonNull
+    private int[] resolveTargetVerticalMargins(@NonNull FrameLayout container,
+                                               @NonNull ViewGroup.MarginLayoutParams mlp) {
+        Object tag = container.getTag();
+        int[] stored = (tag instanceof int[] && ((int[]) tag).length >= 2)
+                ? (int[]) tag : null;
+        if (stored == null) {
+            stored = new int[]{Math.max(0, mlp.topMargin), Math.max(0, mlp.bottomMargin)};
+            container.setTag(stored);
+        } else if (container.getTag(R.id.tag_ad_height_anim) == null) {
+            if (mlp.topMargin > 0) stored[0] = mlp.topMargin;
+            if (mlp.bottomMargin > 0) stored[1] = mlp.bottomMargin;
+        }
+        return stored;
+    }
+
+    private void setContainerVisibleAnimated(@NonNull FrameLayout container,
+                                             boolean visible,
+                                             @Nullable Runnable onHidden) {
+        cancelLibraryContainerAnimator(container);
+        ViewGroup.LayoutParams lp = container.getLayoutParams();
+        ViewGroup.MarginLayoutParams mlp = (lp instanceof ViewGroup.MarginLayoutParams)
+                ? (ViewGroup.MarginLayoutParams) lp : null;
+        int[] targetMargins = mlp != null ? resolveTargetVerticalMargins(container, mlp) : null;
+        if (!container.isLaidOut() || !PressAnim.areAnimatorsEnabled(container.getContext())
+                || lp == null) {
+            if (lp != null) {
+                boolean changed = false;
+                if (lp.height != ViewGroup.LayoutParams.WRAP_CONTENT) {
+                    lp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+                    changed = true;
+                }
+                if (mlp != null && targetMargins != null) {
+                    int desiredTop = visible ? targetMargins[0] : 0;
+                    int desiredBottom = visible ? targetMargins[1] : 0;
+                    if (mlp.topMargin != desiredTop || mlp.bottomMargin != desiredBottom) {
+                        mlp.topMargin = desiredTop;
+                        mlp.bottomMargin = desiredBottom;
+                        changed = true;
+                    }
+                }
+                if (changed) {
+                    container.setLayoutParams(lp);
+                }
+            }
+            container.setAlpha(1f);
+            container.setVisibility(visible ? View.VISIBLE : View.GONE);
+            if (!visible && onHidden != null) {
+                onHidden.run();
+            }
+            return;
+        }
+        if (visible) {
+            final int endTop = targetMargins != null ? targetMargins[0] : 0;
+            final int endBottom = targetMargins != null ? targetMargins[1] : 0;
+            if (container.getVisibility() == View.VISIBLE
+                    && container.getAlpha() >= 0.99f
+                    && lp.height == ViewGroup.LayoutParams.WRAP_CONTENT
+                    && (mlp == null || (mlp.topMargin == endTop && mlp.bottomMargin == endBottom))) {
+                return;
+            }
+            int width = container.getWidth();
+            if (width <= 0 && container.getParent() instanceof View) {
+                width = ((View) container.getParent()).getWidth();
+            }
+            if (width <= 0) {
+                lp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+                if (mlp != null) {
+                    mlp.topMargin = endTop;
+                    mlp.bottomMargin = endBottom;
+                }
+                container.setLayoutParams(lp);
+                container.setAlpha(1f);
+                container.setVisibility(View.VISIBLE);
+                return;
+            }
+            int widthSpec = View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY);
+            int heightSpec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED);
+            container.measure(widthSpec, heightSpec);
+            int targetH = container.getMeasuredHeight();
+            if (targetH <= 0) {
+                lp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+                if (mlp != null) {
+                    mlp.topMargin = endTop;
+                    mlp.bottomMargin = endBottom;
+                }
+                container.setLayoutParams(lp);
+                container.setAlpha(1f);
+                container.setVisibility(View.VISIBLE);
+                return;
+            }
+            boolean wasVisible = container.getVisibility() == View.VISIBLE;
+            int startH = wasVisible ? Math.max(0, container.getHeight()) : 0;
+            final int startTop = (mlp != null && wasVisible) ? Math.max(0, mlp.topMargin) : 0;
+            final int startBottom = (mlp != null && wasVisible) ? Math.max(0, mlp.bottomMargin) : 0;
+            lp.height = startH;
+            if (mlp != null) {
+                mlp.topMargin = startTop;
+                mlp.bottomMargin = startBottom;
+            }
+            container.setLayoutParams(lp);
+            if (!wasVisible) {
+                container.setAlpha(0f);
+                container.setVisibility(View.VISIBLE);
+            }
+            final float startAlpha = container.getAlpha();
+            final boolean[] cancelled = {false};
+            ValueAnimator anim = ValueAnimator.ofInt(startH, targetH);
+            anim.setDuration(200L);
+            anim.setInterpolator(PressAnim.SMOOTH_OUT);
+            anim.addUpdateListener(a -> {
+                float f = a.getAnimatedFraction();
+                ViewGroup.LayoutParams cur = container.getLayoutParams();
+                if (cur != null) {
+                    cur.height = (Integer) a.getAnimatedValue();
+                    if (cur instanceof ViewGroup.MarginLayoutParams) {
+                        ViewGroup.MarginLayoutParams curMlp = (ViewGroup.MarginLayoutParams) cur;
+                        curMlp.topMargin = Math.round(startTop + (endTop - startTop) * f);
+                        curMlp.bottomMargin = Math.round(startBottom + (endBottom - startBottom) * f);
+                    }
+                    container.setLayoutParams(cur);
+                }
+                container.setAlpha(startAlpha + (1f - startAlpha) * f);
+            });
+            anim.addListener(new AnimatorListenerAdapter() {
+                @Override
+                public void onAnimationCancel(Animator animation) {
+                    cancelled[0] = true;
+                }
+
+                @Override
+                public void onAnimationEnd(Animator animation) {
+                    if (container.getTag(R.id.tag_ad_height_anim) == animation) {
+                        container.setTag(R.id.tag_ad_height_anim, null);
+                    }
+                    if (!cancelled[0]) {
+                        ViewGroup.LayoutParams cur = container.getLayoutParams();
+                        if (cur != null) {
+                            cur.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+                            if (cur instanceof ViewGroup.MarginLayoutParams) {
+                                ViewGroup.MarginLayoutParams curMlp = (ViewGroup.MarginLayoutParams) cur;
+                                curMlp.topMargin = endTop;
+                                curMlp.bottomMargin = endBottom;
+                            }
+                            container.setLayoutParams(cur);
+                        }
+                        container.setAlpha(1f);
+                    }
+                }
+            });
+            container.setTag(R.id.tag_ad_height_anim, anim);
+            anim.start();
+        } else {
+            if (container.getVisibility() == View.GONE) {
+                boolean changed = false;
+                if (lp.height != ViewGroup.LayoutParams.WRAP_CONTENT) {
+                    lp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+                    changed = true;
+                }
+                if (mlp != null && (mlp.topMargin != 0 || mlp.bottomMargin != 0)) {
+                    mlp.topMargin = 0;
+                    mlp.bottomMargin = 0;
+                    changed = true;
+                }
+                if (changed) {
+                    container.setLayoutParams(lp);
+                }
+                container.setAlpha(1f);
+                if (onHidden != null) onHidden.run();
+                return;
+            }
+            int startH = container.getHeight();
+            if (startH <= 0) {
+                lp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+                if (mlp != null) {
+                    mlp.topMargin = 0;
+                    mlp.bottomMargin = 0;
+                }
+                container.setLayoutParams(lp);
+                container.setAlpha(1f);
+                container.setVisibility(View.GONE);
+                if (onHidden != null) onHidden.run();
+                return;
+            }
+            final int startTop = mlp != null ? Math.max(0, mlp.topMargin) : 0;
+            final int startBottom = mlp != null ? Math.max(0, mlp.bottomMargin) : 0;
+            final float startAlpha = container.getAlpha();
+            final boolean[] cancelled = {false};
+            ValueAnimator anim = ValueAnimator.ofInt(startH, 0);
+            anim.setDuration(160L);
+            anim.setInterpolator(PressAnim.FAST_OUT_SLOW_IN);
+            anim.addUpdateListener(a -> {
+                float f = a.getAnimatedFraction();
+                ViewGroup.LayoutParams cur = container.getLayoutParams();
+                if (cur != null) {
+                    cur.height = (Integer) a.getAnimatedValue();
+                    if (cur instanceof ViewGroup.MarginLayoutParams) {
+                        ViewGroup.MarginLayoutParams curMlp = (ViewGroup.MarginLayoutParams) cur;
+                        curMlp.topMargin = Math.round(startTop * (1f - f));
+                        curMlp.bottomMargin = Math.round(startBottom * (1f - f));
+                    }
+                    container.setLayoutParams(cur);
+                }
+                container.setAlpha(startAlpha * (1f - f));
+            });
+            anim.addListener(new AnimatorListenerAdapter() {
+                @Override
+                public void onAnimationCancel(Animator animation) {
+                    cancelled[0] = true;
+                }
+
+                @Override
+                public void onAnimationEnd(Animator animation) {
+                    if (container.getTag(R.id.tag_ad_height_anim) == animation) {
+                        container.setTag(R.id.tag_ad_height_anim, null);
+                    }
+                    if (!cancelled[0]) {
+                        container.setVisibility(View.GONE);
+                        ViewGroup.LayoutParams cur = container.getLayoutParams();
+                        if (cur != null) {
+                            cur.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+                            if (cur instanceof ViewGroup.MarginLayoutParams) {
+                                ViewGroup.MarginLayoutParams curMlp = (ViewGroup.MarginLayoutParams) cur;
+                                curMlp.topMargin = 0;
+                                curMlp.bottomMargin = 0;
+                            }
+                            container.setLayoutParams(cur);
+                        }
+                        container.setAlpha(1f);
+                        if (onHidden != null) {
+                            onHidden.run();
+                        }
+                    }
+                }
+            });
+            container.setTag(R.id.tag_ad_height_anim, anim);
+            anim.start();
+        }
+    }
+
+    public void onLibraryPaused() {
+        libraryPaused = true;
+        pauseActiveBanner();
+    }
+
+    public void onLibraryResumed() {
+        libraryPaused = false;
+        FrameLayout container = boundLibraryContainerRef != null
+                ? boundLibraryContainerRef.get() : null;
+        if (container != null) {
+            updateLibraryAdVisibility(container, boundLibraryHideForUiMode);
+        }
+    }
+
+    public void onLibraryDestroyed() {
+        FrameLayout container = boundLibraryContainerRef != null
+                ? boundLibraryContainerRef.get() : null;
+        cancelLibraryContainerAnimator(container);
+        libraryBindEpoch.incrementAndGet();
+        libraryAdLoaded = false;
+        libraryAdLoading = false;
+        boundLibraryActivityRef = null;
+        boundLibraryContainerRef = null;
+        destroyLibraryAdsOnMain();
+        unregisterNetworkReconnectCallback();
     }
 
     // ---- Placement 2, 3 & 4: Post-Save, Post-Export & Share Interstitial Ads ----
@@ -669,51 +1346,48 @@ public final class AdMobManager {
     }
 
     public synchronized void preloadInterstitial() {
-        if (!canRequestAds() || isInterstitialAvailable() || loadingInterstitial) {
+        if (!sdkInitialized || !canRequestAds()
+                || isInterstitialAvailable() || loadingInterstitial) {
             return;
         }
         if (!isNetworkAvailable()) {
             return;
         }
         loadingInterstitial = true;
+        final int reqEpoch = adRequestEpoch.get();
         try {
             InterstitialAd.load(appCtx, INTERSTITIAL_AD_UNIT_ID,
-                    new AdRequest.Builder().build(),
+                    buildAdRequest(),
                     new InterstitialAdLoadCallback() {
                         @Override
                         public void onAdLoaded(@NonNull InterstitialAd ad) {
-                            cachedInterstitial = ad;
-                            interstitialLoadedAtMs = android.os.SystemClock.elapsedRealtime();
-                            loadingInterstitial = false;
-                            maybeDeliverPendingInterstitial();
+                            synchronized (AdMobManager.this) {
+                                if (reqEpoch != adRequestEpoch.get()) {
+                                    return;
+                                }
+                                loadingInterstitial = false;
+                                if (!canRequestAds()) {
+                                    return;
+                                }
+                                cachedInterstitial = ad;
+                                interstitialLoadedAtMs = android.os.SystemClock.elapsedRealtime();
+                            }
                         }
 
                         @Override
                         public void onAdFailedToLoad(@NonNull LoadAdError err) {
-                            cachedInterstitial = null;
-                            loadingInterstitial = false;
+                            synchronized (AdMobManager.this) {
+                                if (reqEpoch != adRequestEpoch.get()) {
+                                    return;
+                                }
+                                loadingInterstitial = false;
+                                cachedInterstitial = null;
+                            }
                         }
                     });
         } catch (Throwable ignored) {
             loadingInterstitial = false;
         }
-    }
-
-    private void maybeDeliverPendingInterstitial() {
-        WeakReference<Activity> ref = pendingInterstitialActivityRef;
-        pendingInterstitialActivityRef = null;
-        if (ref == null) return;
-        Activity act = ref.get();
-        long now = android.os.SystemClock.elapsedRealtime();
-        if (act == null || act.isFinishing() || act.isDestroyed()) return;
-        if ((now - pendingInterstitialRequestedAtMs) > LATE_INTERSTITIAL_GRACE_MS) {
-            return;
-        }
-        if (isActivelyCapturingOrPlaying()) return;
-        if (act instanceof MainActivity && ((MainActivity) act).isInStudio()) {
-            return;
-        }
-        showCachedInterstitialNow(act, now, null);
     }
 
     /**
@@ -802,7 +1476,7 @@ public final class AdMobManager {
         final WeakReference<Activity> actRef = new WeakReference<>(activity);
         mainHandler.postDelayed(() -> {
             Activity act = actRef.get();
-            if (act != null && !act.isFinishing() && !act.isDestroyed()) {
+            if (isActivityInForeground(act)) {
                 maybeShowPostActionInterstitial(act, null);
             }
         }, POST_SAVE_TRANSITION_DELAY_MS);
@@ -824,10 +1498,11 @@ public final class AdMobManager {
      */
     public void onShareRequested(@Nullable Activity activity,
                                  @NonNull Runnable onProceedToShare) {
+        suppressNextAppOpen();
         try {
             onProceedToShare.run();
         } finally {
-            maybeShowPostActionInterstitial(activity, null);
+            preloadInterstitial();
         }
     }
 
@@ -837,19 +1512,22 @@ public final class AdMobManager {
             if (onAfterAd != null) onAfterAd.run();
             return;
         }
-        long now = android.os.SystemClock.elapsedRealtime();
-        boolean eligible = recordActionAndEvaluateInterstitialEligibility(now);
-        if (!eligible || activity == null
-                || activity.isFinishing() || activity.isDestroyed()) {
+        if (!isActivityInForeground(activity)) {
             preloadInterstitial();
             if (onAfterAd != null) onAfterAd.run();
             return;
         }
-        if (!isInterstitialAvailable()) {
-            if (onAfterAd == null) {
-                pendingInterstitialActivityRef = new WeakReference<>(activity);
-                pendingInterstitialRequestedAtMs = now;
+        if (activity instanceof MainActivity) {
+            MainActivity main = (MainActivity) activity;
+            if (main.isInStudio()) {
+                preloadInterstitial();
+                if (onAfterAd != null) onAfterAd.run();
+                return;
             }
+        }
+        long now = android.os.SystemClock.elapsedRealtime();
+        boolean eligible = recordActionAndEvaluateInterstitialEligibility(now);
+        if (!eligible || !isInterstitialAvailable()) {
             preloadInterstitial();
             if (onAfterAd != null) onAfterAd.run();
             return;
@@ -866,10 +1544,27 @@ public final class AdMobManager {
             return;
         }
         cachedInterstitial = null;
-        pendingInterstitialActivityRef = null;
         showingFullScreenAd = true;
-        recordFullScreenAdShown(now, false);
         applyAudioSafeSettings();
+        FrameLayout libContainer = boundLibraryContainerRef != null
+                ? boundLibraryContainerRef.get() : null;
+        if (libContainer != null) {
+            cancelLibraryContainerAnimator(libContainer);
+            if (libContainer.getVisibility() == View.VISIBLE) {
+                ViewGroup.LayoutParams curLp = libContainer.getLayoutParams();
+                if (curLp instanceof ViewGroup.MarginLayoutParams) {
+                    ViewGroup.MarginLayoutParams curMlp = (ViewGroup.MarginLayoutParams) curLp;
+                    resolveTargetVerticalMargins(libContainer, curMlp);
+                    curMlp.topMargin = 0;
+                    curMlp.bottomMargin = 0;
+                    curMlp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+                    libContainer.setLayoutParams(curMlp);
+                }
+                libContainer.setVisibility(View.GONE);
+            }
+        }
+        pauseActiveBanner();
+        OptionsSheet.dismissTopPopupIfShowing();
         final boolean[] callbackRan = {false};
         final Runnable fireAfter = () -> {
             if (callbackRan[0]) return;
@@ -885,6 +1580,7 @@ public final class AdMobManager {
                 @Override
                 public void onAdDismissedFullScreenContent() {
                     showingFullScreenAd = false;
+                    syncBoundLibraryAdVisibilityOnMain();
                     preloadInterstitial();
                     fireAfter.run();
                 }
@@ -893,6 +1589,7 @@ public final class AdMobManager {
                 public void onAdFailedToShowFullScreenContent(
                         @NonNull AdError adError) {
                     showingFullScreenAd = false;
+                    syncBoundLibraryAdVisibilityOnMain();
                     preloadInterstitial();
                     fireAfter.run();
                 }
@@ -900,11 +1597,14 @@ public final class AdMobManager {
                 @Override
                 public void onAdShowedFullScreenContent() {
                     showingFullScreenAd = true;
+                    recordFullScreenAdShown(
+                            android.os.SystemClock.elapsedRealtime(), false);
                 }
             });
             ad.show(activity);
         } catch (Throwable ignored) {
             showingFullScreenAd = false;
+            syncBoundLibraryAdVisibilityOnMain();
             preloadInterstitial();
             fireAfter.run();
         }
@@ -913,28 +1613,43 @@ public final class AdMobManager {
     // ---- Placement 5: Warm-Resume App Open Ad (Library Only) ----
 
     public synchronized void preloadAppOpenAd() {
-        if (!canRequestAds() || isAppOpenAdAvailable() || loadingAppOpen) {
+        if (!sdkInitialized || !canRequestAds()
+                || isAppOpenAdAvailable() || loadingAppOpen) {
             return;
         }
         if (!isNetworkAvailable()) {
             return;
         }
         loadingAppOpen = true;
+        final int reqEpoch = adRequestEpoch.get();
         try {
             AppOpenAd.load(appCtx, APP_OPEN_AD_UNIT_ID,
-                    new AdRequest.Builder().build(),
+                    buildAdRequest(),
                     new AppOpenAd.AppOpenAdLoadCallback() {
                         @Override
                         public void onAdLoaded(@NonNull AppOpenAd ad) {
-                            cachedAppOpenAd = ad;
-                            appOpenLoadedAtMs = android.os.SystemClock.elapsedRealtime();
-                            loadingAppOpen = false;
+                            synchronized (AdMobManager.this) {
+                                if (reqEpoch != adRequestEpoch.get()) {
+                                    return;
+                                }
+                                loadingAppOpen = false;
+                                if (!canRequestAds()) {
+                                    return;
+                                }
+                                cachedAppOpenAd = ad;
+                                appOpenLoadedAtMs = android.os.SystemClock.elapsedRealtime();
+                            }
                         }
 
                         @Override
                         public void onAdFailedToLoad(@NonNull LoadAdError err) {
-                            cachedAppOpenAd = null;
-                            loadingAppOpen = false;
+                            synchronized (AdMobManager.this) {
+                                if (reqEpoch != adRequestEpoch.get()) {
+                                    return;
+                                }
+                                loadingAppOpen = false;
+                                cachedAppOpenAd = null;
+                            }
                         }
                     });
         } catch (Throwable ignored) {
@@ -954,16 +1669,21 @@ public final class AdMobManager {
 
     /**
      * Evaluates whether a warm-resume App Open ad is eligible to be shown.
-     * Skips the very first cold start so the user lands in TakeOne immediately,
+     * Requires a true background-to-foreground transition, skips cold start,
      * and blocks whenever the user is in Studio, recording, or playing audio.
      */
     public boolean canShowAppOpenAd(boolean inStudio, long nowMs) {
-        if (!canRequestAds() || inStudio
-                || hasActiveOrPausedRecordingOrPlayback()) {
-            return false;
-        }
         if (!coldStartSeen) {
             coldStartSeen = true;
+            wasBackgrounded = false;
+            return false;
+        }
+        boolean bg = wasBackgrounded;
+        wasBackgrounded = false;
+        boolean suppressed = suppressNextAppOpen;
+        suppressNextAppOpen = false;
+        if (!bg || suppressed || !canRequestAds() || inStudio
+                || hasActiveOrPausedRecordingOrPlayback()) {
             return false;
         }
         SharedPreferences prefs = appCtx.getSharedPreferences(
@@ -986,6 +1706,15 @@ public final class AdMobManager {
      */
     public void onMainActivityResumed(@NonNull Activity activity,
                                       boolean inStudio) {
+        lastActivityRef = new WeakReference<>(activity);
+        if (isAdsEnabled()) {
+            registerNetworkReconnectCallback();
+        } else {
+            unregisterNetworkReconnectCallback();
+        }
+        if (!sdkInitialized && !sdkInitInProgress && isNetworkAvailable()) {
+            init(activity);
+        }
         long now = android.os.SystemClock.elapsedRealtime();
         preloadInterstitial();
         if (!canShowAppOpenAd(inStudio, now)) {
@@ -993,20 +1722,47 @@ public final class AdMobManager {
             return;
         }
         if (!isAppOpenAdAvailable()
-                || activity.isFinishing() || activity.isDestroyed()) {
+                || !isActivityInForeground(activity)) {
             preloadAppOpenAd();
             return;
         }
         AppOpenAd ad = cachedAppOpenAd;
         cachedAppOpenAd = null;
         showingFullScreenAd = true;
-        recordFullScreenAdShown(now, true);
         applyAudioSafeSettings();
+        // Never display an App Open ad on top of a visible Library ad or floating popup.
+        FrameLayout libContainer = boundLibraryContainerRef != null
+                ? boundLibraryContainerRef.get() : null;
+        if (libContainer != null) {
+            cancelLibraryContainerAnimator(libContainer);
+            if (libContainer.getVisibility() == View.VISIBLE) {
+                ViewGroup.LayoutParams curLp = libContainer.getLayoutParams();
+                if (curLp instanceof ViewGroup.MarginLayoutParams) {
+                    ViewGroup.MarginLayoutParams curMlp = (ViewGroup.MarginLayoutParams) curLp;
+                    resolveTargetVerticalMargins(libContainer, curMlp);
+                    curMlp.topMargin = 0;
+                    curMlp.bottomMargin = 0;
+                    curMlp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+                    libContainer.setLayoutParams(curMlp);
+                }
+                libContainer.setVisibility(View.GONE);
+            }
+        }
+        pauseActiveBanner();
+        OptionsSheet.dismissTopPopupIfShowing();
+        final Runnable restoreLibraryAd = () -> {
+            FrameLayout c = boundLibraryContainerRef != null
+                    ? boundLibraryContainerRef.get() : null;
+            if (c != null) {
+                updateLibraryAdVisibility(c, boundLibraryHideForUiMode);
+            }
+        };
         try {
             ad.setFullScreenContentCallback(new FullScreenContentCallback() {
                 @Override
                 public void onAdDismissedFullScreenContent() {
                     showingFullScreenAd = false;
+                    restoreLibraryAd.run();
                     preloadAppOpenAd();
                 }
 
@@ -1014,12 +1770,21 @@ public final class AdMobManager {
                 public void onAdFailedToShowFullScreenContent(
                         @NonNull AdError adError) {
                     showingFullScreenAd = false;
+                    restoreLibraryAd.run();
                     preloadAppOpenAd();
+                }
+
+                @Override
+                public void onAdShowedFullScreenContent() {
+                    showingFullScreenAd = true;
+                    recordFullScreenAdShown(
+                            android.os.SystemClock.elapsedRealtime(), true);
                 }
             });
             ad.show(activity);
         } catch (Throwable ignored) {
             showingFullScreenAd = false;
+            restoreLibraryAd.run();
             preloadAppOpenAd();
         }
     }
@@ -1035,14 +1800,43 @@ public final class AdMobManager {
         ed.apply();
     }
 
+    void setSdkInitializedForTesting(boolean initialized) {
+        this.sdkInitialized = initialized;
+        this.mobileAdsInitStarted.set(initialized);
+    }
+
+    boolean isSdkInitializedForTesting() {
+        return sdkInitialized;
+    }
+
+    int getAdRequestEpochForTesting() {
+        return adRequestEpoch.get();
+    }
+
     /** Reset state helper for deterministic unit tests. */
+    @android.annotation.SuppressLint("ApplySharedPref")
     void resetForTesting() {
+        sdkInitialized = false;
+        sdkInitInProgress = false;
+        mobileAdsInitStarted.set(false);
+        umpFormShowing = false;
         coldStartSeen = false;
+        wasBackgrounded = false;
+        suppressNextAppOpen = false;
+        libraryPaused = false;
         audioPlaybackActive = false;
         showingFullScreenAd = false;
         libraryAdLoaded = false;
-        pendingInterstitialActivityRef = null;
-        pendingInterstitialRequestedAtMs = 0L;
+        libraryAdLoading = false;
+        pendingBannerAdView = null;
+        cachedInterstitial = null;
+        interstitialLoadedAtMs = 0L;
+        loadingInterstitial = false;
+        cachedAppOpenAd = null;
+        appOpenLoadedAtMs = 0L;
+        loadingAppOpen = false;
+        adRequestEpoch.set(0);
+        libraryBindEpoch.set(0);
         appCtx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .edit()
                 .remove(KEY_AD_COMPLETED_ACTIONS)

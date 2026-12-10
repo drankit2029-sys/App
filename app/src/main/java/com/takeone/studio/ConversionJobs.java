@@ -4,6 +4,7 @@ import android.content.Context;
 
 import java.io.File;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -88,7 +89,12 @@ public final class ConversionJobs {
     private static final long MAX_INLINE_TAIL_FRAMES =
             RecordingEngine.SAMPLE_RATE * 3L / 2L;
 
+    static final Object EXECUTION_LOCK = new Object();
+    private static volatile String executingJobId = null;
+    private static final Set<String> DELETE_RAW_ON_CANCEL = new HashSet<>();
+
     private static final Map<String, ConversionJob> ACTIVE = new HashMap<>();
+    private static volatile List<ConversionJob> activeSnapshot = Collections.emptyList();
     private static final Set<Listener> LISTENERS = new CopyOnWriteArraySet<>();
     /** rawPath -> finished library take id, for replace-after-completion. */
     private static final Map<String, Long> COMPLETED = new HashMap<>();
@@ -127,8 +133,14 @@ public final class ConversionJobs {
         }
     }
 
-    public static synchronized List<ConversionJob> active() {
-        return new ArrayList<>(ACTIVE.values());
+    private static void refreshActiveSnapshot() {
+        activeSnapshot = ACTIVE.isEmpty()
+                ? Collections.emptyList()
+                : Collections.unmodifiableList(new ArrayList<>(ACTIVE.values()));
+    }
+
+    public static List<ConversionJob> active() {
+        return activeSnapshot;
     }
 
     public static synchronized ConversionJob get(String jobId) {
@@ -466,6 +478,20 @@ public final class ConversionJobs {
                                                      long replaceTakeId,
                                                      String replaceTitle,
                                                      long explicitRecordingId) {
+        return enqueue(ctx, raw, title, preset, format, durationMs,
+                replaceTakeId, replaceTitle, explicitRecordingId, false, null);
+    }
+
+    public static synchronized ConversionJob enqueue(Context ctx, File raw,
+                                                     String title,
+                                                     RecordPreset preset,
+                                                     SaveFormat format,
+                                                     long durationMs,
+                                                     long replaceTakeId,
+                                                     String replaceTitle,
+                                                     long explicitRecordingId,
+                                                     boolean needsFxBake,
+                                                     String fxConfigJson) {
         ConversionJob existing = forRaw(raw.getAbsolutePath());
         if (existing != null) return existing;
         // Refuse early with the size estimate instead of dying three hours
@@ -518,9 +544,13 @@ public final class ConversionJobs {
         job.recordingId = resolvedRecId;
         job.replaceTakeId = replaceTakeId;
         job.replaceTitle = replaceTitle;
+        job.needsFxBake = needsFxBake;
+        job.fxConfigJson = fxConfigJson;
+        job.rawBytes = raw.length();
         RAW_TO_RECORDING_ID.put(raw.getAbsolutePath(), job.recordingId);
         NEG_TO_RAW.put(job.takeId(), raw.getAbsolutePath());
         ACTIVE.put(job.jobId, job);
+        refreshActiveSnapshot();
         job.write();
         fireChanged();
         return job;
@@ -533,37 +563,130 @@ public final class ConversionJobs {
      * launch offers the usual continue/discard recovery instead of leaking
      * an invisible file.
      */
-    public static synchronized boolean cancel(String jobId, boolean deleteRaw) {
-        ConversionJob job = ACTIVE.get(jobId);
-        if (job == null) return false;
-        job.cancelled = true;
-        job.state = ConversionJob.CANCELLED;
-        job.updatedAt = System.currentTimeMillis();
-        job.write();
-        ACTIVE.remove(jobId);
+    static void beginExecution(String jobId) {
+        synchronized (EXECUTION_LOCK) {
+            executingJobId = jobId;
+        }
+    }
+
+    static void endExecution(String jobId) {
+        synchronized (EXECUTION_LOCK) {
+            if (jobId != null && jobId.equals(executingJobId)) {
+                executingJobId = null;
+            }
+            if (jobId != null) {
+                DELETE_RAW_ON_CANCEL.remove(jobId);
+            }
+        }
+    }
+
+    static synchronized void finishCancelledExecution(ConversionJob job,
+                                                      boolean forceDeleteRaw) {
+        if (job == null) return;
+        boolean deleteRaw;
+        synchronized (EXECUTION_LOCK) {
+            if (job.jobId.equals(executingJobId)) {
+                executingJobId = null;
+            }
+            deleteRaw = forceDeleteRaw
+                    || DELETE_RAW_ON_CANCEL.remove(job.jobId);
+            job.cancelled = true;
+            job.pausedForBudget = false;
+            job.state = ConversionJob.CANCELLED;
+            job.updatedAt = System.currentTimeMillis();
+            job.deleteSidecar();
+        }
+        boolean wasActive = ACTIVE.remove(job.jobId) != null;
+        if (wasActive) {
+            refreshActiveSnapshot();
+        }
         try {
-            // noinspection ResultOfMethodCallIgnored
-            new File(job.partPath).delete();
+            if (job.partPath != null) {
+                // noinspection ResultOfMethodCallIgnored
+                new File(job.partPath).delete();
+            }
         } catch (Exception ignored) {}
-        job.deleteSidecar();
         if (deleteRaw) {
             DEFERRED_RAW_DELETES.remove(job.rawPath);
             DEFERRED_RAW_MASTERS.remove(job.rawPath);
+            deleteOrDeferRaw(job.rawPath);
             try {
-                // noinspection ResultOfMethodCallIgnored
-                new File(job.rawPath).delete();
-                // noinspection ResultOfMethodCallIgnored
-                new File(job.rawPath + ".pending").delete();
+                if (job.rawPath != null) {
+                    // noinspection ResultOfMethodCallIgnored
+                    new File(job.rawPath + ".pending").delete();
+                }
             } catch (Exception ignored) {}
             forgetCompletion(job.rawPath);
         } else {
             try {
-                File raw = new File(job.rawPath);
-                if (raw.exists()) {
-                    RecordingEngine.writePendingMarker(raw, job.title,
-                            job.channels);
+                if (job.rawPath != null) {
+                    File raw = new File(job.rawPath);
+                    if (raw.exists()) {
+                        RecordingEngine.writePendingMarker(raw, job.title,
+                                Math.max(1, job.channels));
+                    }
                 }
             } catch (Exception ignored) {}
+        }
+        if (wasActive) {
+            fireChanged();
+        }
+    }
+
+    public static synchronized boolean cancel(String jobId, boolean deleteRaw) {
+        if (jobId == null) return false;
+        ConversionJob job = ACTIVE.get(jobId);
+        boolean isExecuting;
+        synchronized (EXECUTION_LOCK) {
+            isExecuting = jobId.equals(executingJobId);
+            if (job == null) {
+                if (isExecuting && deleteRaw) {
+                    DELETE_RAW_ON_CANCEL.add(jobId);
+                }
+                return false;
+            }
+            job.cancelled = true;
+            job.pausedForBudget = false;
+            job.state = ConversionJob.CANCELLED;
+            job.updatedAt = System.currentTimeMillis();
+            job.deleteSidecar();
+            if (isExecuting && deleteRaw) {
+                DELETE_RAW_ON_CANCEL.add(jobId);
+            }
+        }
+        ACTIVE.remove(jobId);
+        refreshActiveSnapshot();
+        if (deleteRaw) {
+            DEFERRED_RAW_DELETES.remove(job.rawPath);
+            DEFERRED_RAW_MASTERS.remove(job.rawPath);
+            forgetCompletion(job.rawPath);
+        }
+        if (!isExecuting) {
+            try {
+                if (job.partPath != null) {
+                    // noinspection ResultOfMethodCallIgnored
+                    new File(job.partPath).delete();
+                }
+            } catch (Exception ignored) {}
+            if (deleteRaw) {
+                deleteOrDeferRaw(job.rawPath);
+                try {
+                    if (job.rawPath != null) {
+                        // noinspection ResultOfMethodCallIgnored
+                        new File(job.rawPath + ".pending").delete();
+                    }
+                } catch (Exception ignored) {}
+            } else {
+                try {
+                    if (job.rawPath != null) {
+                        File raw = new File(job.rawPath);
+                        if (raw.exists()) {
+                            RecordingEngine.writePendingMarker(raw, job.title,
+                                    Math.max(1, job.channels));
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }
         }
         fireChanged();
         return true;
@@ -654,6 +777,7 @@ public final class ConversionJobs {
 
     static synchronized void updateProgress(ConversionJob job, int pct,
                                             long framesDone) {
+        if (job.cancelled) return;
         job.progress = pct;
         job.framesDone = framesDone;
         job.updatedAt = System.currentTimeMillis();
@@ -662,11 +786,37 @@ public final class ConversionJobs {
     }
 
     static synchronized void markRunning(ConversionJob job) {
+        if (job.cancelled) return;
+        job.pausedForBudget = false;
         job.state = ConversionJob.RUNNING;
         job.updatedAt = System.currentTimeMillis();
         job.write();
-        if (!ACTIVE.containsKey(job.jobId)) ACTIVE.put(job.jobId, job);
+        if (!ACTIVE.containsKey(job.jobId)) {
+            ACTIVE.put(job.jobId, job);
+            refreshActiveSnapshot();
+        }
         fireChanged();
+    }
+
+    /**
+     * Marks any currently RUNNING active jobs as cleanly paused for execution
+     * budget (e.g. WorkManager stop) so the next sweep resumes without burning
+     * a native-crash attempt strike.
+     */
+    static void markRunningPausedForBudget() {
+        List<ConversionJob> toPersist = new ArrayList<>();
+        synchronized (ConversionJobs.class) {
+            for (ConversionJob j : ACTIVE.values()) {
+                if (j != null && !j.cancelled && ConversionJob.RUNNING.equals(j.state)) {
+                    j.pausedForBudget = true;
+                    j.updatedAt = System.currentTimeMillis();
+                    toPersist.add(j);
+                }
+            }
+        }
+        for (ConversionJob j : toPersist) {
+            j.write();
+        }
     }
 
     /** Toast posted to the UI thread from the save worker. */
@@ -680,20 +830,39 @@ public final class ConversionJobs {
     }
 
     static synchronized void markDone(ConversionJob job) {
+        job.pausedForBudget = false;
         job.state = ConversionJob.DONE;
         job.progress = 100;
         job.updatedAt = System.currentTimeMillis();
         ACTIVE.remove(job.jobId);
+        refreshActiveSnapshot();
         job.deleteSidecar();
         fireChanged();
     }
 
     static synchronized void markFailed(ConversionJob job, String error) {
+        job.pausedForBudget = false;
         job.state = ConversionJob.FAILED;
         job.error = error;
         job.updatedAt = System.currentTimeMillis();
         ACTIVE.remove(job.jobId);
+        refreshActiveSnapshot();
+        try {
+            if (job.partPath != null) {
+                // noinspection ResultOfMethodCallIgnored
+                new File(job.partPath).delete();
+            }
+        } catch (Exception ignored) {}
         job.deleteSidecar();
+        try {
+            if (job.rawPath != null) {
+                File raw = new File(job.rawPath);
+                if (raw.exists()) {
+                    RecordingEngine.writePendingMarker(raw, job.title,
+                            Math.max(1, job.channels));
+                }
+            }
+        } catch (Exception ignored) {}
         fireChanged();
     }
 
@@ -732,6 +901,7 @@ public final class ConversionJobs {
         if (files == null) return resume;
         long now = System.currentTimeMillis();
         Set<String> liveParts = new HashSet<>();
+        Set<String> liveRawPaths = new HashSet<>();
         // A live capture owns a .part with no sidecar yet. Sweep used to
         // assume it only ran at cold start, but the service sweeps on every
         // start command, so this file was deleted out from under the running
@@ -739,6 +909,12 @@ public final class ConversionJobs {
         File activeRaw = RecordingEngine.get().rawFile;
         if (activeRaw != null) {
             liveParts.add(ConversionJob.partFor(activeRaw).getAbsolutePath());
+            liveRawPaths.add(activeRaw.getAbsolutePath());
+        }
+        for (ConversionJob active : ACTIVE.values()) {
+            if (active != null && active.rawPath != null) {
+                liveRawPaths.add(active.rawPath);
+            }
         }
         // Same protection for a session that is being written but not yet
         // finalized (a .pending marker sits beside it).
@@ -748,6 +924,7 @@ public final class ConversionJobs {
                         f.getName().length() - ".pending".length());
                 liveParts.add(new File(dir, rawName + ".part")
                         .getAbsolutePath());
+                liveRawPaths.add(new File(dir, rawName).getAbsolutePath());
             }
         }
         for (File f : files) {
@@ -772,7 +949,6 @@ public final class ConversionJobs {
                 f.delete();
                 continue;
             }
-            liveParts.add(job.partPath);
             // A completed-but-crashed adoption must not re-encode.
             if (job.adoptedPath != null) {
                 try {
@@ -789,11 +965,21 @@ public final class ConversionJobs {
             // because the raw was already gone.
             ConversionJob inMem = ACTIVE.get(job.jobId);
             if (inMem != null) {
+                liveParts.add(inMem.partPath);
+                if (inMem.rawPath != null) liveRawPaths.add(inMem.rawPath);
                 resume.add(inMem);
                 continue;
             }
             boolean stale = now - job.updatedAt > 7L * 24 * 3600_000L;
             File raw = new File(job.rawPath);
+            if (!raw.exists() && job.needsFxBake) {
+                File rawBak = new File(raw.getAbsolutePath() + ".bakebak");
+                if (rawBak.exists()) {
+                    // Recover raw if process died mid-swap between raw->rawBak and bakeWork->raw.
+                    // noinspection ResultOfMethodCallIgnored
+                    rawBak.renameTo(raw);
+                }
+            }
             if (stale || !raw.exists()
                     || ConversionJob.DONE.equals(job.state)
                     || ConversionJob.FAILED.equals(job.state)
@@ -809,32 +995,81 @@ public final class ConversionJobs {
             if (job.recordingId <= 0) {
                 job.recordingId = TakesRepository.allocateId();
             }
-            job.attempts++;
-            if (job.attempts >= 3) {
-                // Three native crashes is a broken codec, not a bad file:
-                // stop the loop and surface the failure.
-                markFailed(job, "conversion crashed repeatedly");
-                continue;
+            if (job.pausedForBudget) {
+                // Clean yield to FGS timeout or WorkManager stop: resume
+                // without burning a native-crash attempt strike.
+                job.pausedForBudget = false;
+            } else {
+                job.attempts++;
+                if (job.attempts >= 3) {
+                    // Three native crashes is a broken codec, not a bad file:
+                    // stop the loop and surface the failure.
+                    markFailed(job, "conversion crashed repeatedly");
+                    continue;
+                }
             }
+            liveParts.add(job.partPath);
+            if (job.rawPath != null) liveRawPaths.add(job.rawPath);
             job.state = ConversionJob.QUEUED;
             job.cancelled = false;
+            job.rawBytes = raw.length();
             job.write();
             RAW_TO_RECORDING_ID.put(job.rawPath, job.recordingId);
             NEG_TO_RAW.put(job.takeId(), job.rawPath);
             ACTIVE.put(job.jobId, job);
+            refreshActiveSnapshot();
             resume.add(job);
         }
-        // Partial outputs with no sidecar are crash garbage — except the one
-        // a live capture may be writing right now (protected above).
+        // Partial outputs with no sidecar and orphaned crash-scratch files are
+        // garbage — except those belonging to an active recording session or a
+        // live conversion job (protected above).
         for (File f : files) {
-            if (!f.isFile() || !f.getName().endsWith(".part")) continue;
-            if (!liveParts.contains(f.getAbsolutePath())) {
+            if (!f.isFile()) continue;
+            if (f.getName().endsWith(".part")) {
+                if (!liveParts.contains(f.getAbsolutePath())) {
+                    // noinspection ResultOfMethodCallIgnored
+                    f.delete();
+                }
+                continue;
+            }
+            String scratchOwner = scratchOwnerPath(f);
+            if (scratchOwner != null && !liveRawPaths.contains(scratchOwner)) {
                 // noinspection ResultOfMethodCallIgnored
                 f.delete();
             }
         }
         if (!resume.isEmpty()) fireChanged();
         return resume;
+    }
+
+    /**
+     * Returns the owning raw file's absolute path if {@code f} is a known
+     * FX-bake, edit, splice, backup, or Select-&-Replace tail scratch file,
+     * or {@code null} otherwise.
+     */
+    static String scratchOwnerPath(File f) {
+        if (f == null) return null;
+        String name = f.getName();
+        String abs = f.getAbsolutePath();
+        int fxIdx = name.indexOf(".fxbake-");
+        if (fxIdx > 0) {
+            return abs.substring(0, abs.length() - (name.length() - fxIdx));
+        }
+        final String[] suffixes = new String[] {
+                ".fxbake.tmp",
+                ".fxbake.bak",
+                ".bakebak",
+                ".splice.tmp",
+                ".restorebak",
+                ".bak",
+                ".reptail"
+        };
+        for (String suffix : suffixes) {
+            if (name.length() > suffix.length() && name.endsWith(suffix)) {
+                return abs.substring(0, abs.length() - suffix.length());
+            }
+        }
+        return null;
     }
 
     /**
@@ -867,26 +1102,17 @@ public final class ConversionJobs {
         // original recording's immutable ID!
         long preservedRecordingId = (replaceTakeId != -1)
                 ? resolveRecordingId(replaceTakeId) : -1L;
-        // If replacing a take that is still converting (replaceTakeId < 0),
-        // cancel the original conversion job immediately so we never convert
-        // the original file first and then convert the edited file second.
-        if (replaceTakeId < 0) {
-            long finishedId = cancelForReplace(ctx, replaceTakeId);
-            if (preservedRecordingId <= 0 && finishedId > 0) {
-                preservedRecordingId = finishedId;
-            }
-            replaceTakeId = finishedId;
-        }
-        // If the original take already exists in the library (either because
-        // the user edited a finished take, or because the converting take
-        // finished while the user was editing in Studio), delete the previous
-        // take and its file immediately before starting the new conversion!
-        if (replaceTakeId > 0) {
-            if (preservedRecordingId <= 0) {
-                preservedRecordingId = replaceTakeId;
-            }
-            TakesRepository.deleteImmediateForReplace(replaceTakeId);
-            replaceTakeId = -1L;
+        // Defer cancelling a still-converting original take (replaceTakeId < 0,
+        // excluding the -1 "not replacing" sentinel) until replacement adoption
+        // or background enqueue succeeds so a failed inline FX bake, validation,
+        // or enqueue never destroys the original converting take.
+        final boolean cancelConvertingOriginal = (replaceTakeId < 0 && replaceTakeId != -1L);
+        // Defer deleting the previous library take until the replacement output
+        // is persisted (StudioFragment.onSaveAdopted -> TakesRepository.replaceRecording
+        // for inline adoption, or ConversionService after encoding) so a failed
+        // save/conversion never destroys the original take.
+        if (replaceTakeId > 0 && preservedRecordingId <= 0) {
+            preservedRecordingId = replaceTakeId;
         }
         final long recordingId = preservedRecordingId > 0
                 ? preservedRecordingId : TakesRepository.allocateId();
@@ -919,6 +1145,7 @@ public final class ConversionJobs {
                 ConversionJob.partFor(raw).delete();
             } catch (Exception ignored) {}
             if (needsFxBake) {
+                File bakeTmp = null;
                 try {
                     if (ctx != null) {
                         DspChain.Config cfg = DspChain.Config.load(ctx);
@@ -928,12 +1155,19 @@ public final class ConversionJobs {
                             long totalFrames = info.dataBytes / 4
                                     / Math.max(1, info.channels);
                             if (totalFrames > 0) {
+                                bakeTmp = new File(raw.getAbsolutePath() + ".fxbake.tmp");
+                                copyFileForInlineBake(raw, bakeTmp);
                                 DspChain chain = new DspChain(info.channels, cfg);
                                 chain.setSampleRate(info.sampleRate);
                                 long regionEnd = totalFrames;
                                 for (AudioProcessor proc : chain.offlineProcessors()) {
                                     long next = EditEngine.applyLengthChangingEffectToRange(
-                                            raw, 0, regionEnd, proc, null);
+                                            bakeTmp, 0, regionEnd, proc, null);
+                                    if (next < 0) {
+                                        throw new java.io.IOException(
+                                                "offline effect failed during wav32 FX bake: "
+                                                        + proc.getClass().getSimpleName());
+                                    }
                                     if (next > 0) regionEnd = next;
                                 }
                                 if (chain.hasInPlaceProcessors()) {
@@ -941,11 +1175,15 @@ public final class ConversionJobs {
                                     inPlace.setSampleRate(info.sampleRate);
                                     inPlace.clearOfflineProcessors();
                                     EditEngine.applyDspToRangeWithProgress(
-                                            raw, 0, regionEnd, inPlace, pct -> {
+                                            bakeTmp, 0, regionEnd, inPlace, pct -> {
                                                 if (cb != null) cb.onProgress(pct);
                                             });
                                 }
+                                swapInlineBakeResult(bakeTmp, raw);
+                                bakeTmp = null;
+                                WaveformView.deletePeaksSidecar(raw);
                                 e.dataBytes = RecordingEngine.payloadBytesOf(raw);
+                                dur = Math.max(e.durationMs(), 1000);
                             }
                         }
                     }
@@ -955,12 +1193,17 @@ public final class ConversionJobs {
                         RecordingEngine.writePendingMarker(raw, title,
                                 Math.max(1, e.channels));
                     } catch (Exception ignored2) {}
-                    e.setFxBakeRequired(false);
                     throw new IllegalStateException(
                             "effect chain could not be applied; take was not saved",
                             ex);
+                } finally {
+                    if (bakeTmp != null && bakeTmp.exists()) {
+                        // noinspection ResultOfMethodCallIgnored
+                        bakeTmp.delete();
+                    }
                 }
                 e.setFxBakeRequired(false);
+                needsFxBake = false;
             }
             String rawOrigPath = raw.getAbsolutePath();
             try {
@@ -971,15 +1214,25 @@ public final class ConversionJobs {
                         fin = raw;
                     } else {
                         ConversionJobs.recordAdopted(raw, fin);
+                        migratePeaksSidecar(raw, fin);
                     }
                 } else {
                     fin = raw;
                 }
+                if (cancelConvertingOriginal) {
+                    long finishedId = cancelForReplace(ctx, replaceTakeId);
+                    if (finishedId > 0) {
+                        TakesRepository.deleteImmediateForReplace(finishedId);
+                    }
+                }
                 // No duplicate .float32 companion file is needed when the saved
                 // take itself is a 32-bit float WAV.
                 TakesRepository.deleteFloatMaster(recordingId, fin);
-                // noinspection ResultOfMethodCallIgnored
-                new File(rawOrigPath + ".pending").delete();
+                if (replaceTakeId <= 0) {
+                    // noinspection ResultOfMethodCallIgnored
+                    new File(rawOrigPath + ".pending").delete();
+                }
+                EditEngine.clearSessionUndo(raw);
                 noteCompletion(rawOrigPath, recordingId);
                 if (cb != null) cb.onProgress(100);
                 return SaveResult.adopted(recordingId, fin,
@@ -1001,23 +1254,39 @@ public final class ConversionJobs {
                 } catch (Exception ignored) {}
                 sess = null;
             }
+            try {
+                // noinspection ResultOfMethodCallIgnored
+                ConversionJob.partFor(raw).delete();
+            } catch (Exception ignored) {}
             if (deferLargeFxBake) {
                 // Defer large-file FX baking into ConversionService (foreground
                 // service + WakeLock + live progress bar + Throwable safety) so
                 // Save returns in <5 ms and the Converting card appears right away
                 // instead of hanging silently for minutes before converting starts.
-                e.setFxBakeRequired(false);
+                DspChain.Config snapCfg = ctx != null ? DspChain.Config.load(ctx) : null;
+                String fxSnap = ConversionJob.serializeFxConfig(snapCfg);
                 ConversionJob prequeued = enqueue(ctx, raw, title, preset, format,
                         Math.max(e.durationMs(), 1000), replaceTakeId,
-                        replaceTitle, recordingId);
-                prequeued.needsFxBake = true;
-                prequeued.write();
+                        replaceTitle, recordingId, true, fxSnap);
+                if (cancelConvertingOriginal) {
+                    long finishedId = cancelForReplace(ctx, replaceTakeId);
+                    if (finishedId > 0 && prequeued != null) {
+                        prequeued.replaceTakeId = finishedId;
+                        prequeued.write();
+                    }
+                }
+                e.setFxBakeRequired(false);
                 // noinspection ResultOfMethodCallIgnored
                 new File(raw.getAbsolutePath() + ".pending").delete();
+                try {
+                    // noinspection ResultOfMethodCallIgnored
+                    ConversionJob.partFor(raw).delete();
+                } catch (Exception ignored) {}
                 if (cb != null) cb.onProgress(0);
                 return SaveResult.background(prequeued);
             }
-            // Small files: bake inline (<20 ms) before enqueuing.
+            // Small files: bake inline (<20 ms) into a working copy before enqueuing.
+            File bakeTmp = null;
             try {
                 if (ctx != null) {
                     DspChain.Config cfg = DspChain.Config.load(ctx);
@@ -1027,21 +1296,31 @@ public final class ConversionJobs {
                         long totalFrames = info.dataBytes / 4
                                 / Math.max(1, info.channels);
                         if (totalFrames > 0) {
+                            bakeTmp = new File(raw.getAbsolutePath() + ".fxbake.tmp");
+                            copyFileForInlineBake(raw, bakeTmp);
                             DspChain chain = new DspChain(info.channels, cfg);
                             chain.setSampleRate(info.sampleRate);
                             long regionEnd = totalFrames;
                             for (AudioProcessor proc : chain.offlineProcessors()) {
                                 long next = EditEngine.applyLengthChangingEffectToRange(
-                                        raw, 0, regionEnd, proc, null);
+                                        bakeTmp, 0, regionEnd, proc, null);
+                                if (next < 0) {
+                                    throw new java.io.IOException(
+                                            "offline effect failed during inline FX bake: "
+                                                    + proc.getClass().getSimpleName());
+                                }
                                 if (next > 0) regionEnd = next;
                             }
                             if (chain.hasInPlaceProcessors()) {
                                 DspChain inPlace = new DspChain(info.channels, cfg);
                                 inPlace.setSampleRate(info.sampleRate);
                                 inPlace.clearOfflineProcessors();
-                                EditEngine.applyDspToRange(raw, 0, regionEnd,
+                                EditEngine.applyDspToRange(bakeTmp, 0, regionEnd,
                                         inPlace, null);
                             }
+                            swapInlineBakeResult(bakeTmp, raw);
+                            bakeTmp = null;
+                            WaveformView.deletePeaksSidecar(raw);
                             e.dataBytes = RecordingEngine.payloadBytesOf(raw);
                         }
                     }
@@ -1052,15 +1331,26 @@ public final class ConversionJobs {
                     RecordingEngine.writePendingMarker(raw, title,
                             Math.max(1, e.channels));
                 } catch (Exception ignored2) {}
-                e.setFxBakeRequired(false);
                 throw new IllegalStateException(
                         "effect chain could not be applied; take was not saved",
                         ex);
+            } finally {
+                if (bakeTmp != null && bakeTmp.exists()) {
+                    // noinspection ResultOfMethodCallIgnored
+                    bakeTmp.delete();
+                }
             }
             e.setFxBakeRequired(false);
             ConversionJob prequeued = enqueue(ctx, raw, title, preset, format,
                     Math.max(e.durationMs(), 1000), replaceTakeId,
                     replaceTitle, recordingId);
+            if (cancelConvertingOriginal) {
+                long finishedId = cancelForReplace(ctx, replaceTakeId);
+                if (finishedId > 0 && prequeued != null) {
+                    prequeued.replaceTakeId = finishedId;
+                    prequeued.write();
+                }
+            }
             // noinspection ResultOfMethodCallIgnored
             new File(raw.getAbsolutePath() + ".pending").delete();
             if (cb != null) cb.onProgress(0);
@@ -1101,11 +1391,19 @@ public final class ConversionJobs {
                         throw new IllegalStateException("adopt failed");
                     }
                     ConversionJobs.recordAdopted(raw, fin);
+                    if (cancelConvertingOriginal) {
+                        long finishedId = cancelForReplace(ctx, replaceTakeId);
+                        if (finishedId > 0) {
+                            TakesRepository.deleteImmediateForReplace(finishedId);
+                        }
+                    }
                     // Maintain the 32-bit float file in storage linked to
                     // recordingId (or delete raw if fin is already WAV32).
                     TakesRepository.adoptFloatMaster(recordingId, raw, fin);
-                    // noinspection ResultOfMethodCallIgnored
-                    new File(raw.getAbsolutePath() + ".pending").delete();
+                    if (replaceTakeId <= 0) {
+                        // noinspection ResultOfMethodCallIgnored
+                        new File(raw.getAbsolutePath() + ".pending").delete();
+                    }
                     return SaveResult.adopted(recordingId, fin,
                             TakeSaver.labelFor(preset, format), dur, title);
                 }
@@ -1122,6 +1420,13 @@ public final class ConversionJobs {
         }
         ConversionJob job = enqueue(ctx, raw, title, preset, format, dur,
                 replaceTakeId, replaceTitle, recordingId);
+        if (cancelConvertingOriginal) {
+            long finishedId = cancelForReplace(ctx, replaceTakeId);
+            if (finishedId > 0 && job != null) {
+                job.replaceTakeId = finishedId;
+                job.write();
+            }
+        }
         // The sidecar now exists, so recovery no longer needs the pending
         // marker. Keep it until this instant to close the finalize/enqueue
         // crash window.
@@ -1129,5 +1434,62 @@ public final class ConversionJobs {
         new File(raw.getAbsolutePath() + ".pending").delete();
         if (cb != null) cb.onProgress(0);
         return SaveResult.background(job);
+    }
+
+    private static void copyFileForInlineBake(File src, File dst)
+            throws java.io.IOException {
+        try (java.io.RandomAccessFile in = new java.io.RandomAccessFile(src, "r");
+             java.io.RandomAccessFile out = new java.io.RandomAccessFile(dst, "rw")) {
+            out.setLength(0L);
+            java.nio.channels.FileChannel ic = in.getChannel();
+            java.nio.channels.FileChannel oc = out.getChannel();
+            long pos = 0L;
+            long size = in.length();
+            while (pos < size) {
+                long moved = ic.transferTo(pos,
+                        Math.min(4L * 1024L * 1024L, size - pos), oc);
+                if (moved <= 0L) {
+                    in.seek(pos);
+                    byte[] buf = new byte[65536];
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        out.write(buf, 0, n);
+                    }
+                    break;
+                }
+                pos += moved;
+            }
+            out.getFD().sync();
+        }
+    }
+
+    static void migratePeaksSidecar(File src, File dst) {
+        if (src == null || dst == null) return;
+        File srcPeaks = new File(src.getAbsolutePath() + ".peaks");
+        if (!srcPeaks.exists()) return;
+        File dstPeaks = new File(dst.getAbsolutePath() + ".peaks");
+        if (!srcPeaks.renameTo(dstPeaks)) {
+            // noinspection ResultOfMethodCallIgnored
+            srcPeaks.delete();
+        }
+    }
+
+    private static void swapInlineBakeResult(File bakeTmp, File raw)
+            throws java.io.IOException {
+        if (bakeTmp.renameTo(raw)) return;
+        File bak = new File(raw.getAbsolutePath() + ".fxbake.bak");
+        if (bak.exists()) {
+            // noinspection ResultOfMethodCallIgnored
+            bak.delete();
+        }
+        if (!raw.renameTo(bak) || !bakeTmp.renameTo(raw)) {
+            if (!raw.exists() && bak.exists()) {
+                // noinspection ResultOfMethodCallIgnored
+                bak.renameTo(raw);
+            }
+            throw new java.io.IOException("inline fx swap failed");
+        }
+        // noinspection ResultOfMethodCallIgnored
+        bak.delete();
     }
 }

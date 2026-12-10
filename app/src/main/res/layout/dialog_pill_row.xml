@@ -4,12 +4,13 @@
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:gravity="center_vertical"
-    android:minHeight="46dp"
+    android:minHeight="48dp"
     android:orientation="horizontal"
-    android:paddingLeft="12dp"
+    android:paddingLeft="14dp"
     android:paddingTop="@dimen/dialog_pill_pad_v"
-    android:paddingRight="12dp"
-    android:paddingBottom="@dimen/dialog_pill_pad_v">
+    android:paddingRight="14dp"
+    android:paddingBottom="@dimen/dialog_pill_pad_v"
+    android:foreground="@drawable/ripple_rounded_16">
 
     <ImageView
         android:id="@+id/pillIcon"
@@ -41,7 +42,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="1dp"
             android:ellipsize="end"
-            android:maxLines="1"
+            android:maxLines="2"
             android:textColor="@color/text_secondary"
             android:textSize="11sp"
             android:visibility="gone" />
@@ -51,6 +52,7 @@
         android:id="@+id/pillCheck"
         android:layout_width="24dp"
         android:layout_height="24dp"
+        android:importantForAccessibility="no"
         android:src="@drawable/ic_check"
         app:tint="@color/record"
         android:visibility="gone" />

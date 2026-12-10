@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
-<meta name="description" content="TakeOne privacy policy — on-device audio, crash diagnostics, ads, billing and backup scope.">
+<meta name="description" content="TakeOne privacy policy — on-device audio, crash diagnostics, AdMob consent & personalized/non-personalized ads, and backup scope.">
 <title>TakeOne — Privacy Policy</title>
 <style>
   :root {
@@ -25,7 +25,7 @@
     line-height: 1.65;
     -webkit-font-smoothing: antialiased;
   }
-  .wrap { max-width: 880px; margin: 0 auto; padding: 48px 20px 96px; }
+  .wrap { max-width: 760px; margin: 0 auto; padding: 48px 20px 96px; }
   .brand { display: flex; align-items: center; gap: 14px; margin-bottom: 36px;
     text-decoration: none; color: var(--text); }
   .mark { width: 46px; height: 46px; border-radius: 12px;
@@ -41,7 +41,7 @@
     border: 1px solid var(--line); border-radius: 16px;
     padding: 28px 26px; box-shadow: 0 24px 64px rgba(0,0,0,.45); }
   h1 { font-size: 30px; letter-spacing: -0.02em; margin-bottom: 6px; }
-  .updated { color: var(--text-2); font-size: 13px; margin-bottom: 22px;
+  .updated { color: var(--text-2); font-size: 14px; margin-bottom: 22px;
     padding-bottom: 18px; border-bottom: 1px solid var(--line); }
   h2 { font-size: 19px; margin: 26px 0 10px; letter-spacing: -0.01em; }
   p { color: #d7dbe2; margin-bottom: 12px; }
@@ -51,14 +51,15 @@
   .callout { background: var(--panel-2); border: 1px solid var(--line);
     border-left: 3px solid var(--accent); border-radius: 10px;
     padding: 12px 14px; margin: 14px 0; font-size: 14px; }
-  a { color: #ff6a62; text-decoration: none; }
+  a { color: #ff6a62; text-decoration: underline; text-underline-offset: 3px; }
   a:hover { text-decoration: underline; }
   .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     background: var(--panel-2); padding: 1px 6px; border-radius: 6px;
     font-size: 0.92em; color: #ffd7d4; }
-  footer { margin-top: 28px; color: var(--text-2); font-size: 13px;
-    padding-top: 18px; border-top: 1px solid var(--line); display:flex;
-    justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+  footer { margin-top: 28px; color: var(--text-2); font-size: 14px;
+    padding-top: 14px; border-top: 1px solid var(--line); display:flex;
+    align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+  footer a, .contact-link { display: inline-flex; align-items: center; min-width: 44px; min-height: 44px; padding: 0 6px; }
   @media (max-width: 560px) {
     h1 { font-size: 24px; }
     .card { padding: 22px 18px; }
@@ -69,7 +70,7 @@
 <body>
 <div class="wrap">
 
-  <a class="brand" href="./">
+  <a class="brand" href="https://github.com/drankit2029-sys/App" target="_blank" rel="noopener noreferrer">
     <span class="mark" aria-hidden="true">
       <svg viewBox="0 0 24 24"><path d="M4 10v4M8 7v10M12 4v16M16 8v8M20 11v2"/></svg>
     </span>
@@ -78,24 +79,26 @@
 
   <div class="card">
     <h1>Privacy Policy</h1>
-    <p class="updated">Last updated: 15 November 2026 · Applies to the TakeOne app for Android.</p>
+    <p class="updated">Last updated: 8 December 2026 · Applies to the TakeOne app for Android.</p>
 
     <p><strong>Short version:</strong> Your audio never leaves your device. TakeOne does
     not have accounts, servers, or analytics SDKs that upload recordings, scripts,
     or file metadata. Crash diagnostics stay on the device unless <em>you</em> choose
-    to share them. The app shows ads only in the free tier; Pro customers see no ads.</p>
+    to share them. TakeOne is free and ad-supported via Google AdMob, with consent management and personalized/non-personalized ad controls.</p>
 
     <h2>1. Audio, scripts and files</h2>
     <ul>
       <li><strong>Recordings, edits and exports never leave your device.</strong> All
         processing — recording, DSP, time stretch/pitch, noise removal, compression,
         normalization, conversion and export — runs locally.</li>
-      <li>Records are stored only in the app's private storage (scoped storage on
-        Android 10+). Uninstalling the app removes them, exactly like any other file
-        your device deletes.</li>
+      <li>Recordings are stored only in the app's private storage (scoped storage on
+        Android 10+). Deleting a take moves it to a hidden local Trash folder (so you
+        can undo right after) and automatically removes it permanently on the next app
+        launch after 7 days (or immediately if you clear app storage or uninstall,
+        which removes all takes and Trash).</li>
       <li><strong>Teleprompter scripts</strong> you write are stored locally and are never
         uploaded, backed up to Google Auto Backup, or transmitted anywhere.</li>
-      <li><strong>Exports</strong> (m4a/mp3/wav/flac/opus/amr/wav32) are saved to the folder
+      <li><strong>Exports</strong> (M4A, WAV16/WAV24/WAV32, FLAC, Opus &amp; AMR (Android 8.0+)) are saved to the folder
         you pick via the system file picker, or shared through the app you choose.
         TakeOne does not receive copies of exported files.</li>
       <li><strong>Auto Backup:</strong> TakeOne excludes all take files and library metadata
@@ -110,89 +113,84 @@
         between takes. You can revoke the permission at any time in system settings.</li>
       <li><strong>Storage / SAF</strong> — used for importing files you explicitly pick,
         and for saving or sharing files you explicitly ask to export.</li>
+      <li><strong>Bluetooth (optional, <span class="mono">BLUETOOTH_CONNECT</span>)</strong> — used only to detect and route external Bluetooth microphones when granted.</li>
+      <li><strong>Notifications (optional, <span class="mono">POST_NOTIFICATIONS</span>)</strong> — used to display active recording and background conversion progress.</li>
       <li>No camera, no precise location, no contacts, no SMS, no call logs, no
         accessibility services, no background location — ever.</li>
     </ul>
 
-    <h2>3. Advertising</h2>
-    <p>TakeOne contains ads provided by Google AdMob; ad requests are mediated by
-    Google on your behalf. Ads are <strong>never</strong> shown while recording or
-    while audio plays.</p>
+    <h2>3. Advertising, Consent &amp; Personalization Choices</h2>
+    <p>TakeOne is 100% free and supported by ads served by <strong>Google AdMob</strong>
+    (Google LLC). All ad audio is muted globally, and ads are <strong>never</strong> shown
+    while recording, editing in Studio, or playing audio.</p>
     <ul>
-      <li><strong>EEA / UK / Switzerland</strong> — a Google-certified consent form
-        (UMP) is shown on first run; ads are personalised only with your consent,
-        otherwise they are non-personalised.</li>
-      <li><strong>Other regions</strong> — Google may use your device's advertising ID
-        to serve and measure ads. You can reset or limit ad tracking in
+      <li><strong>EEA / UK / Switzerland &amp; US state privacy regions</strong> — a
+        Google-certified User Messaging Platform (UMP) consent form is presented where
+        required. Personalized ads are served only with your consent (or when not opted
+        out under applicable US state law); otherwise non-personalized or limited ads are
+        served. You can review, change, or withdraw your consent at any time inside the app
+        under <em>Privacy &amp; Data → Privacy &amp; ad choices</em>.</li>
+      <li><strong>All other regions</strong> — you can reset, limit, or delete
+        your device's advertising ID at any time in Android
         <em>Settings → Privacy → Ads</em>.</li>
-      <li><strong>Pro customers</strong> see no ads at all once entitled. (Free tier
-        shows one post-action interstitial per completed save/export/share and one
-        banner/card at most.)</li>
+      <li><strong>Data processed by Google AdMob SDK</strong> — to serve, measure,
+        analyze ad performance, and prevent fraud on ads, Google's Mobile Ads SDK may collect
+        and transmit your device's Advertising ID / App Set ID, approximate location inferred
+        from your IP address, ad interaction events, and SDK crash/performance diagnostics
+        over encrypted HTTPS. TakeOne itself bundles no separate third-party analytics SDK,
+        operates no ad servers, and does not read your advertising ID.</li>
     </ul>
     <div class="callout">
-      Google's ad technology may also process device data (such as the advertising
-      identifier) to personalise, measure and report ads. See Google's
+      Learn more about how Google uses data in advertising in Google's
       <a href="https://policies.google.com/technologies/ads" rel="noopener noreferrer">Ads Privacy</a>
-      and your system's advertising settings to limit that.
+      and <a href="https://policies.google.com/privacy" rel="noopener noreferrer">Privacy Policy</a>, and <a href="https://policies.google.com/technologies/partner-sites" rel="noopener noreferrer">How Google uses information from sites or apps that use our services</a>.
     </div>
 
-    <h2>4. In-app purchases and billing</h2>
-    <ul>
-      <li>TakeOne Pro is a subscription/one-time purchase processed by <strong>Google Play
-        Billing</strong>. TakeOne's servers never see your payment method; Google
-        handles payment and entitlement resolution.</li>
-      <li>The app stores only an “entitled” flag (and the SKU) in local preferences to
-        remember Pro status; it is re-checked against Google Play whenever the app
-        can reach it. It is never uploaded elsewhere.</li>
-      <li>No free-tier trial abuse: trial eligibility is managed by Google Play on a
-        per-Google-account basis.</li>
-    </ul>
-
-    <h2>5. Diagnostics and crash logs</h2>
+    <h2>4. Diagnostics and crash logs</h2>
     <ul>
       <li>Crash stack traces and a small set of “breadcrumbs” are kept <strong>on your
         device</strong>. They are never uploaded automatically.</li>
-      <li>If a crash happens, the app may offer to share the log; the share sheet
-        always shows you the full contents first, paths are redacted, and breadcrumbs
-        are capped at 64 KB and overwritten on the next crash.</li>
-      <li>You may export-or-delete crash data from the app at any time.</li>
+      <li>If a crash happens, the app asks for your confirmation before opening the
+        Android share sheet with a path-redacted text copy of the log; breadcrumbs
+        are capped at 64 KB and crash logs are overwritten on the next crash.</li>
+      <li>You can share or dismiss the crash prompt when shown; crash logs also expire automatically after 7 days or when you clear app storage / uninstall TakeOne.</li>
     </ul>
 
-    <h2>6. Data practices in one table</h2>
+    <h2>5. Data practices at a glance</h2>
     <ul>
       <li><strong>Uploaded audio / recordings:</strong> never.</li>
       <li><strong>Analytics SDKs (Firebase, Mixpanel, Amplitude…):</strong> none bundled.</li>
       <li><strong>Crash reporting SDKs:</strong> none; crash logs are on-device only.</li>
-      <li><strong>Advertising:</strong> Google AdMob (ads only in free tier), with UMP consent.</li>
-      <li><strong>Billing:</strong> Google Play Billing only.</li>
+      <li><strong>Advertising:</strong> Google AdMob with Google UMP consent management (EEA/UK/CH &amp; US states), automatically serving personalized, non-personalized, or limited ads per user consent.</li>
+      <li><strong>In-app purchases / billing:</strong> none (all studio features are free).</li>
       <li><strong>Android Auto Backup:</strong> all take files, library DB and scripts excluded.</li>
     </ul>
 
-    <h2>7. Children</h2>
+    <h2>6. Children</h2>
     <p>TakeOne is not directed at children. No content is targeted at users under 13
     (or under the applicable age of consent).</p>
 
-    <h2>8. Your choices</h2>
+    <h2>7. Your choices</h2>
     <ul>
       <li>Revoke mic permission any time: <span class="mono">Settings → Apps → TakeOne → Permissions</span>.</li>
-      <li>Reset ad ID / limit ad personalization: <span class="mono">Settings → Privacy → Ads</span>.</li>
-      <li>Delete everything: uninstall the app or clear its storage in system settings —
-        takes, scripts, preferences and crash logs are deleted.</li>
+      <li>Change or withdraw ad consent (in regulated regions): <span class="mono">TakeOne → Privacy &amp; Data → Privacy &amp; ad choices</span>, or reset/limit ad tracking in Android <span class="mono">Settings → Privacy → Ads</span>.</li>
+      <li>Delete individual takes or everything: deleting a take moves it to a hidden
+        local Trash folder and automatically removes it permanently on the next app
+        launch after 7 days (or immediately if you clear app storage or uninstall). To
+        delete everything immediately, uninstall the app or clear its storage in system
+        settings — all takes, Trash, scripts, preferences and crash logs are deleted.</li>
     </ul>
 
-    <h2>9. Changes and contact</h2>
+    <h2>8. Changes and contact</h2>
     <p>If this policy changes, the “Last updated” date at the top of this page changes
     too, and significant changes will be announced in the app's release notes.</p>
-    <p>TakeOne is developed by <strong>Nexdert</strong>
-      (<a href="mailto:Noxedus2008@gmail.com">Noxedus2008@gmail.com</a>).
-      Developer contact and support: <strong>Noxedus2008@gmail.com</strong>.</p>
-    <p>Questions about this policy or your data? Contact:
-      <a href="mailto:Noxedus2008@gmail.com">Noxedus2008@gmail.com</a></p>
+    <p>TakeOne is developed by <strong>Nexdert</strong>. Questions about this policy or your data? Contact developer support:</p>
+    <p><a class="contact-link" href="mailto:Noxedus2008@gmail.com">Noxedus2008@gmail.com</a></p>
   </div>
 
   <footer>
     <span>© 2026 Nexdert</span>
-    <span><a href="https://github.com/drankit2029-sys/App">GitHub</a></span>
+    <span><a href="https://github.com/drankit2029-sys/App" target="_blank" rel="noopener noreferrer">GitHub</a></span>
   </footer>
 </div>
 </body>

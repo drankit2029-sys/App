@@ -3,7 +3,14 @@ package com.takeone.studio;
 import android.annotation.SuppressLint;
 import android.content.Context;
 import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.os.Bundle;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.accessibility.AccessibilityEvent;
+import android.view.accessibility.AccessibilityNodeInfo;
+
+import androidx.core.view.ViewCompat;
 
 /**
  * Interactive canvas for the 6-band parametric EQ. All six bands have a
@@ -21,14 +28,23 @@ final class ParametricEqView extends EqCurveView {
             null, "b2g", "b3g", "b4g", "b5g", null};
 
     private final ParametricEq6BandProcessor scratch;
+    private final Paint cutLabel = new Paint(Paint.ANTI_ALIAS_FLAG);
     private int active = -1;
+    private int focusedBand = 0;
+    private boolean keyboardEditMode = false;
 
     ParametricEqView(Context ctx, DspChain.EffectSlot slot, Runnable onMutated) {
         super(ctx, slot, 18f, onMutated);
+        cutLabel.setColor(0xFF0B0D10);
+        cutLabel.setTextAlign(Paint.Align.CENTER);
+        cutLabel.setTextSize(9 * density);
         AudioProcessor p = FxRackChain.createProcessor("eq6");
         scratch = (ParametricEq6BandProcessor) p;
         scratch.prepare(DspChain.SAMPLE_RATE, 2);
         syncFromSlot();
+        setFocusable(true);
+        setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
+        updateAccessibilityDescription();
     }
 
     @Override
@@ -68,22 +84,27 @@ final class ParametricEqView extends EqCurveView {
                 if (gn == null) continue;
                 y = yForDb(gn.getCurrentRaw() / 100f, h);
             }
+            boolean keyFocused = isFocused() && i == focusedBand;
             if (i == active) {
                 handle.setColor(0xFF4EA1FF);
+            } else if (keyFocused) {
+                handle.setColor(keyboardEditMode ? 0xFFFFB347 : 0xFF4EA1FF);
             } else if (cut) {
                 handle.setColor(0xFFFFB020);
             } else {
                 handle.setColor(0xFFF2F4F7);
             }
             float radius = cut ? 8 * density : 7 * density;
+            if (keyFocused) {
+                focusRing.setStrokeWidth(Math.max(2f, 2f * density));
+                focusRing.setColor(keyboardEditMode ? 0xFFFFB347 : 0xFF4EA1FF);
+                canvas.drawCircle(x, y, radius + 3 * density, focusRing);
+            }
             canvas.drawCircle(x, y, radius, handle);
             canvas.drawCircle(x, y, 3 * density, grid);
             if (cut) {
                 String num = i == 0 ? "1" : "6";
-                label.setColor(0xFF0B0D10);
-                label.setTextAlign(android.graphics.Paint.Align.CENTER);
-                label.setTextSize(9 * density);
-                canvas.drawText(num, x, y + 3 * density, label);
+                canvas.drawText(num, x, y + 3 * density, cutLabel);
             }
         }
     }
@@ -181,5 +202,262 @@ final class ParametricEqView extends EqCurveView {
     /** Number of draggable band handles exposed by the canvas (six). */
     static int bandCount() {
         return FREQ_IDS.length;
+    }
+
+    private void updateAccessibilityDescription() {
+        syncFromSlot();
+        int idx = active >= 0 && active < FREQ_IDS.length
+                ? active
+                : Math.max(0, Math.min(FREQ_IDS.length - 1, focusedBand));
+        focusedBand = idx;
+        FxParameter fq = param(FREQ_IDS[idx]);
+        int hz = fq != null ? fq.getCurrentRaw() : 0;
+        String gainId = GAIN_IDS[idx];
+        if (gainId != null) {
+            FxParameter gn = param(gainId);
+            float gainDb = gn != null ? gn.getCurrentRaw() / 100f : 0f;
+            setContentDescription(getContext().getString(
+                    R.string.a11y_parametric_eq_band,
+                    idx + 1, FREQ_IDS.length, hz, gainDb));
+        } else {
+            String kind = getContext().getString(
+                    idx == 0 ? R.string.a11y_eq_low_cut : R.string.a11y_eq_high_cut);
+            setContentDescription(getContext().getString(
+                    R.string.a11y_parametric_eq_cut_band,
+                    idx + 1, FREQ_IDS.length, kind, hz));
+        }
+    }
+
+    private void stepFocusedBand(int direction) {
+        syncFromSlot();
+        focusedBand = Math.max(0, Math.min(FREQ_IDS.length - 1, focusedBand));
+        String gainId = GAIN_IDS[focusedBand];
+        if (gainId != null) {
+            FxParameter gn = param(gainId);
+            if (gn != null) {
+                gn.setCurrentRaw(gn.clampRaw(gn.getCurrentRaw() + direction * 150));
+            }
+        } else {
+            FxParameter fq = param(FREQ_IDS[focusedBand]);
+            if (fq != null) {
+                int cur = fq.getCurrentRaw();
+                int stepHz = Math.max(10, Math.round(cur * 0.10f));
+                fq.setCurrentRaw(fq.clampRaw(cur + direction * stepHz));
+            }
+        }
+        commitActive(focusedBand);
+        updateAccessibilityDescription();
+        invalidate();
+    }
+
+    private boolean stepFocusedBandFreq(double factor) {
+        syncFromSlot();
+        focusedBand = Math.max(0, Math.min(FREQ_IDS.length - 1, focusedBand));
+        if (GAIN_IDS[focusedBand] == null) return false;
+        FxParameter fq = param(FREQ_IDS[focusedBand]);
+        if (fq == null) return false;
+        int cur = fq.getCurrentRaw();
+        int next = fq.clampRaw((int) Math.round(cur * factor));
+        if (next == cur) {
+            int delta = factor >= 1.0 ? 1 : -1;
+            next = fq.clampRaw(cur + delta);
+        }
+        if (next == cur) return false;
+        fq.setCurrentRaw(next);
+        commitActive(focusedBand);
+        updateAccessibilityDescription();
+        invalidate();
+        return true;
+    }
+
+    @Override
+    protected boolean isKeyboardEditMode() {
+        return keyboardEditMode;
+    }
+
+    @Override
+    protected void onFocusChanged(boolean gainFocus, int direction,
+                                  android.graphics.Rect previouslyFocusedRect) {
+        super.onFocusChanged(gainFocus, direction, previouslyFocusedRect);
+        if (!gainFocus) {
+            keyboardEditMode = false;
+            ViewCompat.setStateDescription(this, getContext().getString(R.string.a11y_graph_mode_nav));
+        }
+        invalidate();
+    }
+
+    @Override
+    public void onInitializeAccessibilityNodeInfo(AccessibilityNodeInfo info) {
+        super.onInitializeAccessibilityNodeInfo(info);
+        updateAccessibilityDescription();
+        info.setContentDescription(getContentDescription());
+        info.setClassName(android.widget.SeekBar.class.getName());
+        info.addAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD);
+        info.addAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD);
+        if (focusedBand > 0) {
+            info.addAction(new AccessibilityNodeInfo.AccessibilityAction(
+                    R.id.a11y_action_prev_band,
+                    getContext().getString(R.string.a11y_action_prev_band)));
+        }
+        if (focusedBand < FREQ_IDS.length - 1) {
+            info.addAction(new AccessibilityNodeInfo.AccessibilityAction(
+                    R.id.a11y_action_next_band,
+                    getContext().getString(R.string.a11y_action_next_band)));
+        }
+        if (focusedBand >= 0 && focusedBand < GAIN_IDS.length && GAIN_IDS[focusedBand] != null) {
+            info.addAction(new AccessibilityNodeInfo.AccessibilityAction(
+                    R.id.a11y_action_freq_down,
+                    getContext().getString(R.string.a11y_action_freq_down)));
+            info.addAction(new AccessibilityNodeInfo.AccessibilityAction(
+                    R.id.a11y_action_freq_up,
+                    getContext().getString(R.string.a11y_action_freq_up)));
+        }
+    }
+
+    @Override
+    public boolean performAccessibilityAction(int action, Bundle arguments) {
+        if (action == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) {
+            stepFocusedBand(1);
+            sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED);
+            return true;
+        }
+        if (action == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD) {
+            stepFocusedBand(-1);
+            sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED);
+            return true;
+        }
+        if (action == R.id.a11y_action_prev_band) {
+            if (focusedBand <= 0) return false;
+            focusedBand--;
+            updateAccessibilityDescription();
+            invalidate();
+            sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED);
+            announceForAccessibility(getContentDescription());
+            return true;
+        }
+        if (action == R.id.a11y_action_next_band) {
+            if (focusedBand >= FREQ_IDS.length - 1) return false;
+            focusedBand++;
+            updateAccessibilityDescription();
+            invalidate();
+            sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED);
+            announceForAccessibility(getContentDescription());
+            return true;
+        }
+        if (action == R.id.a11y_action_freq_down) {
+            if (!stepFocusedBandFreq(1.0 / 1.15)) return false;
+            sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED);
+            announceForAccessibility(getContentDescription());
+            return true;
+        }
+        if (action == R.id.a11y_action_freq_up) {
+            if (!stepFocusedBandFreq(1.15)) return false;
+            sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED);
+            announceForAccessibility(getContentDescription());
+            return true;
+        }
+        return super.performAccessibilityAction(action, arguments);
+    }
+
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_DPAD_CENTER:
+            case KeyEvent.KEYCODE_ENTER:
+            case KeyEvent.KEYCODE_NUMPAD_ENTER: {
+                keyboardEditMode = !keyboardEditMode;
+                String modeDesc = getContext().getString(keyboardEditMode
+                        ? R.string.a11y_graph_mode_edit : R.string.a11y_graph_mode_nav);
+                ViewCompat.setStateDescription(this, modeDesc);
+                announceForAccessibility(modeDesc);
+                sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED);
+                invalidate();
+                return true;
+            }
+            case KeyEvent.KEYCODE_ESCAPE:
+                if (keyboardEditMode) {
+                    keyboardEditMode = false;
+                    String navDesc = getContext().getString(R.string.a11y_graph_mode_nav);
+                    ViewCompat.setStateDescription(this, navDesc);
+                    announceForAccessibility(navDesc);
+                    invalidate();
+                    return true;
+                }
+                return false;
+            case KeyEvent.KEYCODE_LEFT_BRACKET:
+                if (focusedBand >= 0 && focusedBand < GAIN_IDS.length
+                        && GAIN_IDS[focusedBand] != null) {
+                    if (stepFocusedBandFreq(1.0 / 1.15)) {
+                        sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED);
+                        announceForAccessibility(getContentDescription());
+                    }
+                    return true;
+                }
+                return super.onKeyDown(keyCode, event);
+            case KeyEvent.KEYCODE_RIGHT_BRACKET:
+                if (focusedBand >= 0 && focusedBand < GAIN_IDS.length
+                        && GAIN_IDS[focusedBand] != null) {
+                    if (stepFocusedBandFreq(1.15)) {
+                        sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED);
+                        announceForAccessibility(getContentDescription());
+                    }
+                    return true;
+                }
+                return super.onKeyDown(keyCode, event);
+            case KeyEvent.KEYCODE_DPAD_LEFT:
+                if (event != null && event.isShiftPressed()
+                        && focusedBand >= 0 && focusedBand < GAIN_IDS.length
+                        && GAIN_IDS[focusedBand] != null) {
+                    if (stepFocusedBandFreq(1.0 / 1.15)) {
+                        sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED);
+                        announceForAccessibility(getContentDescription());
+                    }
+                    return true;
+                }
+                if (focusedBand <= 0) return super.onKeyDown(keyCode, event);
+                focusedBand--;
+                updateAccessibilityDescription();
+                sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED);
+                invalidate();
+                return true;
+            case KeyEvent.KEYCODE_DPAD_RIGHT:
+                if (event != null && event.isShiftPressed()
+                        && focusedBand >= 0 && focusedBand < GAIN_IDS.length
+                        && GAIN_IDS[focusedBand] != null) {
+                    if (stepFocusedBandFreq(1.15)) {
+                        sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED);
+                        announceForAccessibility(getContentDescription());
+                    }
+                    return true;
+                }
+                if (focusedBand >= FREQ_IDS.length - 1) return super.onKeyDown(keyCode, event);
+                focusedBand++;
+                updateAccessibilityDescription();
+                sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED);
+                invalidate();
+                return true;
+            case KeyEvent.KEYCODE_DPAD_UP:
+                if (!keyboardEditMode) return super.onKeyDown(keyCode, event);
+                stepFocusedBand(1);
+                sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED);
+                return true;
+            case KeyEvent.KEYCODE_DPAD_DOWN:
+                if (!keyboardEditMode) return super.onKeyDown(keyCode, event);
+                stepFocusedBand(-1);
+                sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED);
+                return true;
+            case KeyEvent.KEYCODE_PLUS:
+            case KeyEvent.KEYCODE_NUMPAD_ADD:
+                stepFocusedBand(1);
+                sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED);
+                return true;
+            case KeyEvent.KEYCODE_MINUS:
+            case KeyEvent.KEYCODE_NUMPAD_SUBTRACT:
+                stepFocusedBand(-1);
+                sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED);
+                return true;
+            default:
+                return super.onKeyDown(keyCode, event);
+        }
     }
 }

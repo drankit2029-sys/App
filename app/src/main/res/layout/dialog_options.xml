@@ -3,7 +3,7 @@
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:background="@drawable/bg_modal"
-    android:elevation="16dp"
+    android:elevation="20dp"
     android:orientation="vertical"
     android:padding="@dimen/dialog_pad">
 
@@ -26,20 +26,52 @@
         android:textSize="13sp"
         android:visibility="gone" />
 
-    <ScrollView
-        android:id="@+id/optScroll"
+    <FrameLayout
+        android:id="@+id/optScrollWrap"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="14dp"
-        android:layout_weight="1"
-        android:fadeScrollbars="false">
+        android:layout_marginTop="10dp"
+        android:layout_weight="1">
 
-        <LinearLayout
-            android:id="@+id/dialogOptions"
+        <ScrollView
+            android:id="@+id/optScroll"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:orientation="vertical" />
-    </ScrollView>
+            android:clipToPadding="false"
+            android:fadeScrollbars="false">
+
+            <LinearLayout
+                android:id="@+id/dialogOptions"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:clipToPadding="false"
+                android:orientation="vertical"
+                android:paddingTop="8dp"
+                android:paddingBottom="14dp" />
+        </ScrollView>
+
+        <View
+            android:id="@+id/optScrollFadeTop"
+            android:layout_width="match_parent"
+            android:layout_height="18dp"
+            android:layout_gravity="top"
+            android:alpha="0"
+            android:background="@drawable/bg_modal_fade_top"
+            android:clickable="false"
+            android:focusable="false"
+            android:importantForAccessibility="no" />
+
+        <View
+            android:id="@+id/optScrollFadeBottom"
+            android:layout_width="match_parent"
+            android:layout_height="18dp"
+            android:layout_gravity="bottom"
+            android:alpha="0"
+            android:background="@drawable/bg_modal_fade_bottom"
+            android:clickable="false"
+            android:focusable="false"
+            android:importantForAccessibility="no" />
+    </FrameLayout>
 
     <LinearLayout
         android:id="@+id/optHorizontalRow"
@@ -53,7 +85,9 @@
     <TextView
         android:id="@+id/dialogCancel"
         android:layout_width="wrap_content"
-        android:layout_height="40dp"
+        android:layout_height="48dp"
+        android:minHeight="48dp"
+        android:minWidth="48dp"
         android:layout_gravity="center_horizontal"
         android:layout_marginTop="8dp"
         android:clickable="true"
@@ -63,6 +97,7 @@
         android:paddingLeft="24dp"
         android:paddingRight="24dp"
         android:textColor="@color/text_hint"
-        android:textSize="13sp" />
+        android:textSize="13sp"
+        android:foreground="@drawable/ripple_pill_20" />
 
 </LinearLayout>

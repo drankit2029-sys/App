@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Subtle atmospheric radial orb behind the Studio empty state emblem. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="oval">
+    <gradient
+        android:type="radial"
+        android:gradientRadius="50%p"
+        android:startColor="#26FF3B30"
+        android:centerColor="#0FFF3B30"
+        android:endColor="#0008090C" />
+</shape>
