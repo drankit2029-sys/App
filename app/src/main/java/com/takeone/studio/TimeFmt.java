@@ -16,6 +16,6 @@ public final class TimeFmt {
         long cs = (ms % 1000) / 10;
         long s = (ms / 1000) % 60;
         long m = (ms / 60000);
-        return String.format(Locale.US, "%02d:%02d.%02d", m, s, cs);
+        return String.format(Locale.getDefault(), "%02d:%02d.%02d", m, s, cs);
     }
 }

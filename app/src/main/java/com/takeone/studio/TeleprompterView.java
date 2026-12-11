@@ -36,6 +36,7 @@ public class TeleprompterView extends View {
 
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint maskPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint focusRingPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final android.graphics.Xfermode dstInXfermode =
             new PorterDuffXfermode(PorterDuff.Mode.DST_IN);
     private String[] windowScratch;
@@ -90,6 +91,8 @@ public class TeleprompterView extends View {
         textPaint.setTextAlign(Paint.Align.CENTER);
         textPaint.setSubpixelText(true);
         textPaint.setLinearText(true);
+        focusRingPaint.setStyle(Paint.Style.STROKE);
+        focusRingPaint.setColor(0xFF4EA1FF);
         setWillNotDraw(false);
         // Without this the view never receives touch events for dragging.
         setClickable(true);
@@ -556,6 +559,7 @@ public class TeleprompterView extends View {
         float drawBaseline;
         int drawCount;
         if (segments.isEmpty()) {
+            drawFocusRing(canvas, w, h);
             return;
         }
         if (totalLinesFits(count)) {
@@ -650,6 +654,23 @@ public class TeleprompterView extends View {
         maskPaint.setXfermode(null);
         canvas.restoreToCount(layer);
         canvas.restoreToCount(save);
+        drawFocusRing(canvas, w, h);
+    }
+
+    @Override
+    protected void onFocusChanged(boolean gainFocus, int direction,
+                                  android.graphics.Rect previouslyFocusedRect) {
+        super.onFocusChanged(gainFocus, direction, previouslyFocusedRect);
+        invalidate();
+    }
+
+    private void drawFocusRing(Canvas canvas, int w, int h) {
+        if (!isFocused()) return;
+        float stroke = Math.max(2f, 2f * getResources().getDisplayMetrics().density);
+        focusRingPaint.setStrokeWidth(stroke);
+        focusRingPaint.setColor(0xFF4EA1FF);
+        float inset = stroke * 0.5f;
+        canvas.drawRect(inset, inset, w - inset, h - inset, focusRingPaint);
     }
 
     /**

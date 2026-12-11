@@ -87,13 +87,15 @@ public final class CrashLog {
     /** Idempotent. Call first in every process entry point. */
     public static synchronized void install(Context ctx) {
         if (installed) return;
-        installed = true;
+        if (ctx == null) return;
         final Context app;
         try {
             app = ctx.getApplicationContext();
         } catch (Exception e) {
             return;
         }
+        if (app == null) return;
+        installed = true;
         expireOldCrash(app, DEFAULT_MAX_AGE_MS);
         breadcrumb(app, "process start");
         final Thread.UncaughtExceptionHandler prev =
@@ -155,6 +157,20 @@ public final class CrashLog {
                 }
             }
         });
+    }
+
+    /**
+     * Synchronously append one marker line to disk on the caller's thread
+     * (for background threads around native codec boundaries) so a native
+     * crash always leaves a durable breadcrumb on disk.
+     */
+    static void breadcrumbSync(Context ctx, String msg) {
+        if (ctx == null || msg == null) return;
+        try {
+            Context app = ctx.getApplicationContext();
+            if (app == null) return;
+            writeBreadcrumbLine(app, stamp() + " " + msg + "\n");
+        } catch (Throwable ignored) {}
     }
 
     /** Append one marker line off the main thread in FIFO order. */

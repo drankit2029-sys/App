@@ -14,14 +14,30 @@ import java.util.Locale;
  */
 public final class Dsp {
 
+    public static final int MIN_SAMPLE_RATE = 8_000;
+    public static final int MAX_SAMPLE_RATE = 384_000;
+
     private Dsp() {}
 
     public static String sanitize(String name) {
         if (name == null) return "Take";
-        String s = name.replaceAll("[\\\\/:*?\"<>|]", "_").trim();
-        s = s.replaceAll("\\s+", " ").trim();
+        String s = name.replaceAll("[\\x00-\\x1F\\x7F]", "")
+                .replaceAll("[\\\\/:*?\"<>|]", "_")
+                .replaceAll("\\s+", " ")
+                .trim();
+        while (s.startsWith(".") || s.startsWith(" ")) {
+            s = s.substring(1);
+        }
+        while (s.endsWith(".") || s.endsWith(" ")) {
+            s = s.substring(0, s.length() - 1);
+        }
+        if (s.length() > 60) {
+            s = s.substring(0, 60).trim();
+            while (s.endsWith(".") || s.endsWith(" ")) {
+                s = s.substring(0, s.length() - 1);
+            }
+        }
         if (s.isEmpty()) s = "Take";
-        if (s.length() > 60) s = s.substring(0, 60).trim();
         return s;
     }
 
@@ -249,13 +265,14 @@ public final class Dsp {
                 if (audioFormat != -1) break;
             }
             long step = 8 + size + (size & 1L);
-            if (step <= 8) break;
+            if (step < 8 || pos + step <= pos) break;
             pos += step;
             scanned += step;
             if (audioFormat != -1 && dataStart != -1) break;
         }
-        if (audioFormat == -1 || ch < 1 || sr <= 0 || bits <= 0
-                || dataStart < 0) {
+        if (audioFormat == -1 || ch < 1
+                || sr < MIN_SAMPLE_RATE || sr > MAX_SAMPLE_RATE
+                || bits <= 0 || dataStart < 0) {
             throw new IllegalStateException("bad wav header");
         }
         return new WavHeader(audioFormat, ch, sr, bits, dataStart, dataBytes);
@@ -470,7 +487,9 @@ public final class Dsp {
         private long outFrames;
 
         public Resampler(int srcRate, int dstRate, int channels) {
-            if (srcRate <= 0 || dstRate <= 0 || channels < 1) {
+            if (srcRate < MIN_SAMPLE_RATE || srcRate > MAX_SAMPLE_RATE
+                    || dstRate < MIN_SAMPLE_RATE || dstRate > MAX_SAMPLE_RATE
+                    || channels < 1) {
                 throw new IllegalArgumentException("bad resample geometry");
             }
             this.srcRate = srcRate;
@@ -532,8 +551,13 @@ public final class Dsp {
             double step = (double) srcRate / dstRate;
             long base = inFrames;
             double span = (base + streamFrames - 1) - nextPos;
-            int estFrames = span >= 0 ? (int) Math.floor(span / step) + 2 : 1;
-            float[] out = new float[Math.max(4, estFrames) * ch];
+            long estFramesLong = span >= 0 ? (long) Math.floor(span / step) + 2L : 1L;
+            long maxFrames = 16_000_000L / Math.max(1, ch);
+            if (estFramesLong < 0L || estFramesLong > maxFrames) {
+                throw new IllegalArgumentException("resample output buffer exceeds limit");
+            }
+            int estFrames = (int) Math.max(4L, estFramesLong);
+            float[] out = new float[estFrames * ch];
             int outPos = 0;
             while (true) {
                 long i0 = (long) Math.floor(nextPos) - base;
@@ -924,7 +948,7 @@ public final class Dsp {
         double a0 = 1.0 + alpha;
         double b0 = (1.0 - alpha) / a0;
         double b1 = (-2.0 * Math.cos(w0)) / a0;
-        double b2 = (1.0 - alpha) / a0;
+        double b2 = (1.0 + alpha) / a0;
         double a1 = (-2.0 * Math.cos(w0)) / a0;
         double a2 = (1.0 - alpha) / a0;
         return new float[]{(float) b0, (float) b1, (float) b2,

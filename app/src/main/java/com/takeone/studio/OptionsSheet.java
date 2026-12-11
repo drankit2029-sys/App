@@ -1,5 +1,6 @@
 package com.takeone.studio;
 
+import android.app.Activity;
 import android.app.Dialog;
 import android.content.Context;
 import android.graphics.Color;
@@ -26,7 +27,9 @@ import android.widget.TextView;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.core.content.ContextCompat;
+import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowInsetsCompat;
 
 import java.lang.ref.WeakReference;
 import java.util.List;
@@ -98,6 +101,7 @@ public final class OptionsSheet {
 
     static void applyButtonRole(@Nullable View v) {
         if (v != null) {
+            v.setFocusable(true);
             ViewCompat.setAccessibilityDelegate(v, BUTTON_ROLE_DELEGATE);
         }
     }
@@ -106,19 +110,6 @@ public final class OptionsSheet {
         if (v != null) {
             ViewCompat.setAccessibilityDelegate(v, RADIO_ROLE_DELEGATE);
         }
-    }
-
-    /**
-     * Enforces at most two words on stylized top popup titles so banners
-     * stay scannable at a glance.
-     */
-    static String compactTwoWords(String text) {
-        if (text == null) return "";
-        String clean = text.trim().replaceAll("\\s+", " ");
-        if (clean.isEmpty()) return "";
-        String[] parts = clean.split(" ");
-        if (parts.length <= 2) return clean;
-        return parts[0] + " " + parts[1];
     }
 
     public static final class Item {
@@ -225,8 +216,8 @@ public final class OptionsSheet {
         showOptions(ctx, title, null, items);
     }
 
-    public static void showOptions(Context ctx, String title, String subtitle,
-                                   List<Item> items) {
+    public static Dialog showOptions(Context ctx, String title, String subtitle,
+                                     List<Item> items) {
         Dialog dialog = new Dialog(ctx, R.style.TakeOneCenterDialog);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         View root = LayoutInflater.from(ctx).inflate(R.layout.dialog_options, null);
@@ -341,6 +332,7 @@ public final class OptionsSheet {
 
         styleAsWideCentered(dialog);
         dialog.show();
+        return dialog;
     }
 
     /**
@@ -400,6 +392,7 @@ public final class OptionsSheet {
                 btn.setTextColor(0xFFF2F4F7);
             }
             applyButtonRole(btn);
+            btn.setFocusable(true);
             PressAnim.applyWithRipple(btn, R.drawable.ripple_rounded_16);
             btn.setOnClickListener(v -> {
                 dialog.dismiss();
@@ -423,10 +416,10 @@ public final class OptionsSheet {
      *   right pane = save formats), matching the 2-pane Studio UI so all
      *   options fit cleanly without overflowing.
      */
-    public static void showRecordingSettings(Context ctx, String title,
-                                             String presetLabel, String presetHint,
-                                             String formatLabel, SettingsState state,
-                                             String doneLabel) {
+    public static Dialog showRecordingSettings(Context ctx, String title,
+                                               String presetLabel, String presetHint,
+                                               String formatLabel, SettingsState state,
+                                               String doneLabel) {
         Dialog dialog = new Dialog(ctx, R.style.TakeOneCenterDialog);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
 
@@ -604,6 +597,7 @@ public final class OptionsSheet {
             cell.setPadding(hPad, vPadCell, hPad, vPadCell);
             cell.setMinimumHeight(dp(ctx, 48));
             cell.setSelected(c.checked);
+            cell.setFocusable(true);
             applyRadioRole(cell);
 
             TextView name = new TextView(ctx);
@@ -652,6 +646,7 @@ public final class OptionsSheet {
         done.setGravity(Gravity.CENTER);
         done.setBackgroundResource(R.drawable.bg_btn_primary);
         done.setMinHeight(dp(ctx, 48));
+        done.setFocusable(true);
         applyButtonRole(done);
         int vPad = dp(ctx, isLand ? 9 : 12);
         done.setPadding(dp(ctx, 16), vPad, dp(ctx, 16), vPad);
@@ -669,6 +664,7 @@ public final class OptionsSheet {
                 formatHintView, false);
         styleAsWideCentered(dialog);
         dialog.show();
+        return dialog;
     }
 
     private static TextView sectionLabel(Context ctx, String text, int topMarginDp) {
@@ -850,14 +846,20 @@ public final class OptionsSheet {
         save.setOnClickListener(v -> {
             String text = input.getText().toString().trim();
             if (text.isEmpty()) {
-                error.setText(ctx.getString(R.string.rename_empty_error));
+                String errMsg = ctx.getString(R.string.rename_empty_error);
+                boolean wasVisible = error.getVisibility() == View.VISIBLE;
+                error.setText(errMsg);
                 error.setVisibility(View.VISIBLE);
+                if (wasVisible) error.announceForAccessibility(errMsg);
                 shake(input);
                 return;
             }
             if (!allowSame && text.equals(initial != null ? initial.trim() : "")) {
-                error.setText(ctx.getString(R.string.rename_same_error));
+                String errMsg = ctx.getString(R.string.rename_same_error);
+                boolean wasVisible = error.getVisibility() == View.VISIBLE;
+                error.setText(errMsg);
                 error.setVisibility(View.VISIBLE);
+                if (wasVisible) error.announceForAccessibility(errMsg);
                 shake(input);
                 return;
             }
@@ -884,16 +886,16 @@ public final class OptionsSheet {
 
     // ---- confirm delete modal ----
 
-    public static void showConfirm(Context ctx, String title, String message,
-                                   String confirmLabel, boolean danger,
-                                   Runnable onConfirm) {
-        showConfirm(ctx, title, message, confirmLabel,
+    public static Dialog showConfirm(Context ctx, String title, String message,
+                                     String confirmLabel, boolean danger,
+                                     Runnable onConfirm) {
+        return showConfirm(ctx, title, message, confirmLabel,
                 danger ? R.drawable.ic_trash : R.drawable.ic_check, danger, onConfirm);
     }
 
-    public static void showConfirm(Context ctx, String title, String message,
-                                   String confirmLabel, int iconRes,
-                                   boolean danger, Runnable onConfirm) {
+    public static Dialog showConfirm(Context ctx, String title, String message,
+                                     String confirmLabel, int iconRes,
+                                     boolean danger, Runnable onConfirm) {
         Dialog dialog = new Dialog(ctx, R.style.TakeOneCenterDialog);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         View root = LayoutInflater.from(ctx).inflate(R.layout.dialog_confirm, null);
@@ -941,6 +943,7 @@ public final class OptionsSheet {
         styleAsCentered(dialog);
         dialog.show();
         if (iconBg != null) PressAnim.pop(iconBg);
+        return dialog;
     }
 
     /** Non-compact modal with a scrollable body for long text. */
@@ -969,11 +972,11 @@ public final class OptionsSheet {
      * Shows the Privacy &amp; Data info dialog with Google UMP's regional
      * privacy-options entry point when required.
      */
-    public static void showInfo(Context ctx, String title, String body,
-                                String linkLabel, String linkUrl,
-                                boolean showPrivacyOptions,
-                                String privacyOptionsLabel,
-                                java.util.function.Consumer<TextView> onPrivacyOptions) {
+    public static Dialog showInfo(Context ctx, String title, String body,
+                                  String linkLabel, String linkUrl,
+                                  boolean showPrivacyOptions,
+                                  String privacyOptionsLabel,
+                                  java.util.function.Consumer<TextView> onPrivacyOptions) {
         Dialog dialog = new Dialog(ctx, R.style.TakeOneCenterDialog);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         View root = LayoutInflater.from(ctx).inflate(R.layout.dialog_privacy, null);
@@ -1031,6 +1034,7 @@ public final class OptionsSheet {
         okBtn.setOnClickListener(v -> dialog.dismiss());
         styleAsCentered(dialog);
         dialog.show();
+        return dialog;
     }
 
     // ---- permission rationale / permanently-denied / restriction modal ----
@@ -1583,11 +1587,16 @@ public final class OptionsSheet {
         icon.setColorFilter(success ? 0xFF4ADE80 : 0xFFFF3B30);
 
         ((TextView) root.findViewById(R.id.resultTitle))
-                .setText(compactTwoWords(title));
+                .setText(title != null ? title : "");
         TextView msg = root.findViewById(R.id.resultMessage);
         if (msg != null) {
-            msg.setText("");
-            msg.setVisibility(View.GONE);
+            if (message != null && !message.trim().isEmpty()) {
+                msg.setText(message);
+                msg.setVisibility(View.VISIBLE);
+            } else {
+                msg.setText("");
+                msg.setVisibility(View.GONE);
+            }
         }
         TextView ok = root.findViewById(R.id.resultOk);
         if (ok != null) {
@@ -1693,6 +1702,7 @@ public final class OptionsSheet {
         TextView titleView = root.findViewById(R.id.resultTitle);
         if (titleView != null) {
             titleView.setMaxWidth(Integer.MAX_VALUE);
+            titleView.setMaxLines(3);
             titleView.setText(title != null && !title.trim().isEmpty()
                     ? title.trim() : ctx.getString(R.string.err_generic_title));
             if (titleView.getParent() instanceof View) {
@@ -1731,13 +1741,13 @@ public final class OptionsSheet {
         return dialog;
     }
 
-    /** Lightweight, non-blocking 2-word confirmation banner at the top. */
+    /** Lightweight, non-blocking confirmation banner at the top. */
     public static void showTopPopup(Context ctx, String title, String ignoredMessage) {
-        showResult(ctx, true, compactTwoWords(title), null, null);
+        showResult(ctx, true, title, null, null);
     }
 
-    public static void showTopPopup(Context ctx, String twoWordTitle) {
-        showResult(ctx, true, compactTwoWords(twoWordTitle), null, null);
+    public static void showTopPopup(Context ctx, String title) {
+        showResult(ctx, true, title, null, null);
     }
 
     // ---- helpers ----
@@ -1761,7 +1771,21 @@ public final class OptionsSheet {
         lp.height = WindowManager.LayoutParams.WRAP_CONTENT;
         lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
         lp.x = 0;
-        lp.y = dp(ctx, 84);
+        int yOffset = dp(ctx, 84);
+        Activity activity = PaneModalHelper.resolveActivity(ctx);
+        if (activity != null && activity.getWindow() != null) {
+            View activityDecor = activity.getWindow().getDecorView();
+            if (activityDecor != null) {
+                WindowInsetsCompat rootInsets = ViewCompat.getRootWindowInsets(activityDecor);
+                if (rootInsets != null) {
+                    Insets safeInsets = rootInsets.getInsets(
+                            WindowInsetsCompat.Type.systemBars()
+                                    | WindowInsetsCompat.Type.displayCutout());
+                    yOffset = safeInsets.top + dp(ctx, 56);
+                }
+            }
+        }
+        lp.y = yOffset;
         w.setAttributes(lp);
         View decor = w.getDecorView();
         if (decor != null) decor.setPadding(0, 0, 0, 0);

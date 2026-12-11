@@ -85,6 +85,7 @@ public class MainActivity extends AppCompatActivity {
     private boolean twoPane;
     private int activeLayoutBucket = -1;
     private static Bundle pendingStudioReopenArgs = null;
+    private static Bundle pendingStudioReopenState = null;
     private static boolean pendingStudioReopen = false;
 
     @android.annotation.SuppressLint("ClickableViewAccessibility")
@@ -115,6 +116,7 @@ public class MainActivity extends AppCompatActivity {
         if (config.screenHeightDp >= 560) bucket |= 1 << 4;
         if (config.screenWidthDp >= 360) bucket |= 1 << 5;
         if (config.screenHeightDp >= 520) bucket |= 1 << 6;
+        if (config.orientation == Configuration.ORIENTATION_LANDSCAPE) bucket |= 1 << 7;
         return bucket;
     }
 
@@ -246,10 +248,13 @@ public class MainActivity extends AppCompatActivity {
             // Fresh activity launch must never inherit a stale static recreate flag.
             pendingStudioReopen = false;
             pendingStudioReopenArgs = null;
+            pendingStudioReopenState = null;
         } else if (pendingStudioReopen) {
             Bundle reopenArgs = pendingStudioReopenArgs;
+            Bundle reopenState = pendingStudioReopenState;
             pendingStudioReopen = false;
             pendingStudioReopenArgs = null;
+            pendingStudioReopenState = null;
             if (twoPane && getSupportFragmentManager().findFragmentByTag("LIB") == null) {
                 getSupportFragmentManager().beginTransaction()
                         .replace(R.id.container, new LibraryFragment(), "LIB")
@@ -257,6 +262,7 @@ public class MainActivity extends AppCompatActivity {
             }
             StudioFragment restored = new StudioFragment();
             if (reopenArgs != null) restored.setArguments(reopenArgs);
+            if (reopenState != null) restored.setPendingTransitionState(reopenState);
             inStudio = true;
             showStudio(restored);
         }
@@ -502,6 +508,7 @@ public class MainActivity extends AppCompatActivity {
         if (!isChangingConfigurations()) {
             pendingStudioReopen = false;
             pendingStudioReopenArgs = null;
+            pendingStudioReopenState = null;
         }
         OptionsSheet.dismissTopPopupIfShowing();
         PaneModalHelper.dismissAllForActivity(this);
@@ -1387,7 +1394,7 @@ public class MainActivity extends AppCompatActivity {
     private void promptRecovery(int index, List<RecordingEngine.Unfinished> all) {
         if (isFinishing() || isDestroyed() || index >= all.size()) return;
         RecordingEngine.Unfinished u = all.get(index);
-        String dur = String.format(Locale.US, "%02d:%02d",
+        String dur = String.format(Locale.getDefault(), "%02d:%02d",
                 (u.durationMs / 60000), (u.durationMs / 1000) % 60);
         final android.content.Context appCtx = getApplicationContext();
         try {
@@ -1469,9 +1476,12 @@ public class MainActivity extends AppCompatActivity {
         }
         if (stu != null && stu.getId() != expectedStuContainer) {
             Bundle args = stu.getArguments() != null ? new Bundle(stu.getArguments()) : new Bundle();
+            Bundle transitionState = stu instanceof StudioFragment
+                    ? ((StudioFragment) stu).captureTransitionState() : null;
             fm.beginTransaction().remove(stu).commitNowAllowingStateLoss();
             StudioFragment moved = new StudioFragment();
             moved.setArguments(args);
+            if (transitionState != null) moved.setPendingTransitionState(transitionState);
             inStudio = true;
             showStudio(moved);
         } else if (stu != null) {
@@ -1491,6 +1501,8 @@ public class MainActivity extends AppCompatActivity {
                     pendingStudioReopen = true;
                     pendingStudioReopenArgs = stu.getArguments() != null
                             ? new Bundle(stu.getArguments()) : new Bundle();
+                    pendingStudioReopenState = stu instanceof StudioFragment
+                            ? ((StudioFragment) stu).captureTransitionState() : null;
                     getSupportFragmentManager().beginTransaction()
                             .remove(stu)
                             .commitNowAllowingStateLoss();

@@ -128,3 +128,35 @@ TAKEONE v1.3.0 (versionCode 4) — RELEASE PACKAGE & REMAINING ITEMS
    - TrialAndBillingManager: absent (0 DEX refs), NO BILLING, 0 test AdMob IDs
    - Bridge fixes:        task-2 layout edits per job instruction + 1 LabelFor placeholder fix (see job_034_done.json)
    - Secret Hygiene:      vm_secrets_shredded: true
+
+
+7. AUTOMATED BUILD & VERIFICATION SUMMARY (verified CI job_037 signed production build)
+   - Job / Timestamp:     job_037 — 2026-12-10T19:28:32Z
+   - Unit Tests:          617/617 PASS (0 failures, 2 skipped); androidTest compiles
+   - Lint:                lintRelease PASS (0 errors; Accessibility=0, HardcodedText=0, SetTextI18n=0; see job_037_lint_summary.txt)
+   - Release Guards:      verifyReleaseAdMobIds, verifyReleaseSigning, verifyNoBillingPermission PASS natively after clean
+   - Release AAB:         TakeOne-v1.3.0-vc4-release.aab (7,006,958 bytes)
+                          SHA-256: 33a855aace3d6dc44929a59b79214d15ecc43d2f6fec053180a5899a92d15bfa
+   - Release APK:         TakeOne-v1.3.0-vc4-release.apk (4,553,177 bytes)
+                          SHA-256: f707217dcb33817c910acc2ff50182e447857af3e1b9715108e1434d4c7f0a65
+   - ProGuard Mapping:    mapping.txt (37,915,222 bytes)
+   - Signing Cert SHA-256: 89:18:1E:EF:15:95:A5:10:AD:74:3D:3C:90:24:72:55:E8:B8:E7:39:02:C1:15:B1:C4:EA:26:AB:4E:42:61:B6
+   - TrialAndBillingManager: absent (0 DEX refs), NO BILLING, 0 test AdMob IDs
+   - Bridge fixes:        3 compile fixes + 4 lint fixes (see job_037_done.json)
+   - Secret Hygiene:      vm_secrets_shredded: true
+
+
+8. AUTOMATED BUILD & VERIFICATION SUMMARY (verified CI job_038 signed production build)
+   - Job / Timestamp:     job_038 — 2026-12-11T09:17:23Z
+   - Unit Tests:          618/618 PASS (0 failures, 0 errors, 2 skipped); androidTest compiles
+   - Lint:                lintRelease PASS (0 errors, 347 warnings; Accessibility/content-desc/clickable/labelFor/HardcodedText/SetTextI18n/CutPasteId/ApplySharedPref all 0)
+   - Release Guards:      verifyReleaseAdMobIds, verifyReleaseSigning, verifyNoBillingPermission PASS natively after clean
+   - Release AAB:         TakeOne-v1.3.0-vc4-release.aab (7,006,925 bytes)
+                          SHA-256: 4e4b038cd99a16dea639552838f4cb01b69a3e0a714291df1e6a04ed0fe456f1
+   - Release APK:         TakeOne-v1.3.0-vc4-release.apk (4,553,197 bytes)
+                          SHA-256: 3bfcef10911053ab6a9ac60548233742f7099dd4e60286487c17da6784284ef4
+   - ProGuard Mapping:    mapping.txt (37,914,859 bytes)
+   - Signing Cert SHA-256: 89:18:1E:EF:15:95:A5:10:AD:74:3D:3C:90:24:72:55:E8:B8:E7:39:02:C1:15:B1:C4:EA:26:AB:4E:42:61:B6
+   - TrialAndBillingManager: absent (0 DEX refs), NO BILLING, 0 test AdMob IDs
+   - ScriptImporter:      content://-only locked (file:// rejected, test added)
+   - Secret Hygiene:      vm_secrets_shredded: true

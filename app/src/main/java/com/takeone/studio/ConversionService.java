@@ -67,6 +67,7 @@ public class ConversionService extends Service {
     private Thread worker;
     private volatile boolean workerAlive;
     private static volatile boolean running;
+    private volatile boolean instanceDestroyed = false;
     /**
      * Process-wide lock ensuring that if ConversionService is destroyed and
      * recreated while a previous worker thread is still unwinding a codec
@@ -149,13 +150,13 @@ public class ConversionService extends Service {
         IO_EXEC.execute(() -> {
             try {
                 CrashLog.install(app);
-                if (!running) return;
+                if (instanceDestroyed) return;
                 for (ConversionJob job : ConversionJobs.sweep(app)) {
                     enqueueIfNeeded(job.jobId);
                 }
             } finally {
                 pendingSweeps.decrementAndGet();
-                if (running) {
+                if (!instanceDestroyed) {
                     handler.post(this::pump);
                 }
             }
@@ -246,7 +247,7 @@ public class ConversionService extends Service {
             pendingSweeps.incrementAndGet();
             IO_EXEC.execute(() -> {
                 try {
-                    if (!running) return;
+                    if (instanceDestroyed) return;
                     for (ConversionJob job : ConversionJobs.sweep(app)) {
                         enqueueIfNeeded(job.jobId);
                     }
@@ -255,7 +256,7 @@ public class ConversionService extends Service {
                     }
                 } finally {
                     pendingSweeps.decrementAndGet();
-                    if (running) {
+                    if (!instanceDestroyed) {
                         handler.post(this::pump);
                     }
                 }
@@ -268,8 +269,10 @@ public class ConversionService extends Service {
 
     @Override
     public void onDestroy() {
+        instanceDestroyed = true;
         running = false;
         workerAlive = false;
+        handler.removeCallbacksAndMessages(null);
         Thread w;
         synchronized (this) {
             w = worker;
@@ -282,13 +285,7 @@ public class ConversionService extends Service {
         // leave a resumable QUEUED job rather than a RUNNING sidecar that no
         // worker will ever touch again.
         ConversionJob job = current;
-        if (job != null && !job.cancelled
-                && ConversionJob.RUNNING.equals(job.state)) {
-            job.state = ConversionJob.QUEUED;
-            job.updatedAt = System.currentTimeMillis();
-            final ConversionJob toPersist = job;
-            IO_EXEC.execute(toPersist::write);
-        }
+        requeueAndPersistOnTeardown(job, false, false);
         if (!serviceTimedOut && (job != null || !queue.isEmpty())) {
             // Service died with work still pending: make sure a watchdog pass
             // brings it back even if the user never reopens the app. An FGS
@@ -307,14 +304,7 @@ public class ConversionService extends Service {
     @Override
     public void onTaskRemoved(Intent rootIntent) {
         ConversionJob job = current;
-        if (job != null && !job.cancelled
-                && ConversionJob.RUNNING.equals(job.state)) {
-            job.paused = false;
-            job.state = ConversionJob.QUEUED;
-            job.updatedAt = System.currentTimeMillis();
-            final ConversionJob toPersist = job;
-            IO_EXEC.execute(toPersist::write);
-        }
+        requeueAndPersistOnTeardown(job, true, false);
         if (!serviceTimedOut) {
             ConversionWatchdog.arm(this);
         }
@@ -356,6 +346,7 @@ public class ConversionService extends Service {
     // ---- worker ----
 
     private synchronized void pump() {
+        if (instanceDestroyed) return;
         // An FGS budget timeout is deliberate and must not be retried in
         // a loop: the runtime reclaimed us. Check before startFg() so a
         // timed-out service is never re-promoted to foreground without a worker.
@@ -433,15 +424,7 @@ public class ConversionService extends Service {
         // launch resumes everything intact.
         serviceTimedOut = true;
         ConversionJob job = current;
-        if (job != null && !job.cancelled
-                && ConversionJob.RUNNING.equals(job.state)) {
-            job.paused = false;
-            job.pausedForBudget = true;
-            job.state = ConversionJob.QUEUED;
-            job.updatedAt = System.currentTimeMillis();
-            final ConversionJob toPersist = job;
-            IO_EXEC.execute(toPersist::write);
-        }
+        requeueAndPersistOnTeardown(job, true, true);
         onRecordingStateChanged();
         Thread w;
         synchronized (this) {
@@ -456,6 +439,44 @@ public class ConversionService extends Service {
         ConversionWatchdog.retry(this);
         HardwareApiManager.get().stopForegroundCompat(this, true);
         stopSelf();
+    }
+
+    /**
+     * Re-queues an in-flight job under {@link ConversionJobs}'s monitor if it
+     * is still active and RUNNING, then persists its sidecar on a short-lived
+     * non-daemon thread joined for up to 300 ms so process teardown reliably
+     * flushes the JSON without triggering StrictMode disk-on-main-thread.
+     */
+    private static void requeueAndPersistOnTeardown(ConversionJob job,
+                                                    boolean clearPaused,
+                                                    boolean pausedForBudget) {
+        if (job == null) return;
+        ConversionJob toPersist = null;
+        synchronized (ConversionJobs.class) {
+            if (ConversionJobs.get(job.jobId) == job && !job.cancelled
+                    && ConversionJob.RUNNING.equals(job.state)) {
+                if (clearPaused) {
+                    job.paused = false;
+                }
+                if (pausedForBudget) {
+                    job.pausedForBudget = true;
+                }
+                job.state = ConversionJob.QUEUED;
+                job.updatedAt = System.currentTimeMillis();
+                toPersist = job;
+            }
+        }
+        if (toPersist != null) {
+            final ConversionJob persistTarget = toPersist;
+            Thread flush = new Thread(persistTarget::write, "takeone-conv-flush");
+            flush.setDaemon(false);
+            flush.start();
+            try {
+                flush.join(300L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
     }
 
     /** Monitor that parks conversion while the microphone is capturing. */
@@ -1078,17 +1099,24 @@ public class ConversionService extends Service {
                 return false;
             }
             CrashLog.breadcrumb(app, "convert worker THREW: " + t);
-            android.util.Log.w("ConversionService",
-                    "convert worker threw", t);
+            if (BuildConfig.DEBUG) {
+                android.util.Log.w("ConversionService",
+                        "convert worker threw", t);
+            } else {
+                android.util.Log.w("ConversionService",
+                        "convert worker threw (" + t.getClass().getSimpleName() + ")");
+            }
             ConversionJobs.markFailed(job, String.valueOf(t));
             // Keep the raw and re-arm its pending marker so the next launch
             // offers the usual continue/discard recovery for the take.
-            try {
-                RecordingEngine.writePendingMarker(raw, job.title,
-                        job.channels);
-            } catch (Exception markerError) {
-                CrashLog.breadcrumb(app,
-                        "pending re-arm failed: " + markerError);
+            if (raw != null && raw.exists()) {
+                try {
+                    RecordingEngine.writePendingMarker(raw, job.title,
+                            job.channels);
+                } catch (Exception markerError) {
+                    CrashLog.breadcrumb(app,
+                            "pending re-arm failed: " + markerError);
+                }
             }
             postDoneNotif(app, false, false, job.title, null,
                     app.getString(R.string.convert_failed_msg, job.title));

@@ -128,7 +128,7 @@ public final class TakeSaver {
         File idRaw = identityRaw != null ? identityRaw : audioSource;
         long dur = Math.max(durationOf(audioSource), 1000);
         SaveFormat eff = save.effective(preset);
-        CrashLog.breadcrumb(ctx, "convert start " + eff.id);
+        CrashLog.breadcrumbSync(ctx, "convert start " + eff.id);
         File part = ConversionJob.partFor(idRaw);
         // noinspection ResultOfMethodCallIgnored
         part.delete();
@@ -213,12 +213,12 @@ public final class TakeSaver {
             // the save format for no reason. Catch Throwable, not Exception:
             // native codec failures throw Error, which must not bypass the
             // cleanup and breadcrumb below.
-            CrashLog.breadcrumb(ctx, "convert end " + eff.id + " (failed)");
+            CrashLog.breadcrumbSync(ctx, "convert end " + eff.id + " (failed)");
             if (t instanceof Error) throw (Error) t;
             if (t instanceof Exception) throw (Exception) t;
             throw new IllegalStateException(t);
         }
-        CrashLog.breadcrumb(ctx, "convert end " + eff.id);
+        CrashLog.breadcrumbSync(ctx, "convert end " + eff.id);
         return new Result(fin, eff.badge, dur, title);
     }
 

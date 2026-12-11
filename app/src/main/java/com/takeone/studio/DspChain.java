@@ -3,6 +3,8 @@ package com.takeone.studio;
 import android.content.Context;
 import android.content.SharedPreferences;
 
+import androidx.annotation.StringRes;
+
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -47,175 +49,230 @@ public final class DspChain {
     public enum EffectType {
         NOISE_SUPPRESSION("noise", "Noise Suppression Pro",
                 "Learned-profile spectral denoiser: analyze a noise-only selection, then apply",
-                "Intensity", 0, 100, 5, 50, "%"),
+                "Intensity", R.string.fx_type_noise_title, R.string.fx_type_noise_desc, R.string.fx_type_noise_param,
+                0, 100, 5, 50, "%"),
         DE_ESSER("deess", "De-Esser Pro",
                 "4th-order split/broadband sibilance control",
-                "Reduction", 0, 100, 5, 45, "%"),
+                "Reduction", R.string.fx_type_deess_title, R.string.fx_type_deess_desc, R.string.fx_type_deess_param,
+                0, 100, 5, 45, "%"),
         COMPRESSOR("comp", "Compressor Pro",
                 "Soft-knee leveler with ratio, attack, release and knee",
-                "Compression", 0, 100, 5, 40, "%"),
+                "Compression", R.string.fx_type_comp_title, R.string.fx_type_comp_desc, R.string.fx_type_comp_param,
+                0, 100, 5, 40, "%"),
         LOW_CUT_HPF("hpf", "Low-Cut Filter Pro",
                 "Butterworth rumble & plosive filter, 12/24 dB per octave",
-                "Cutoff", 40, 160, 10, 80, " Hz"),
+                "Cutoff", R.string.fx_type_hpf_title, R.string.fx_type_hpf_desc, R.string.fx_type_hpf_param,
+                40, 160, 10, 80, " Hz"),
         VOCAL_PRESENCE("presence", "Vocal Presence & Air",
                 "Clarity boost in the 3.5 kHz articulation band",
-                "Presence", 0, 100, 5, 45, "%"),
+                "Presence", R.string.fx_type_presence_title, R.string.fx_type_presence_desc, R.string.fx_type_presence_param,
+                0, 100, 5, 45, "%"),
         WARMTH_BODY("warmth", "Warmth & Chest Body",
                 "Rich low-mid contour around 180 Hz for thin mics",
-                "Warmth", 0, 100, 5, 40, "%"),
+                "Warmth", R.string.fx_type_warmth_title, R.string.fx_type_warmth_desc, R.string.fx_type_warmth_param,
+                0, 100, 5, 40, "%"),
         ROOM_GATE("gate", "Room Gate Pro",
                 "Hysteresis expander with hold and musical release",
-                "Threshold", 0, 100, 5, 40, "%"),
+                "Threshold", R.string.fx_type_gate_title, R.string.fx_type_gate_desc, R.string.fx_type_gate_param,
+                0, 100, 5, 40, "%"),
         BRICKWALL_LIMITER("limiter", "Brickwall Limiter Pro",
                 "True-peak ceiling, drive and programme release",
-                "Drive", 0, 100, 5, 50, "%"),
+                "Drive", R.string.fx_type_limiter_title, R.string.fx_type_limiter_desc, R.string.fx_type_limiter_param,
+                0, 100, 5, 50, "%"),
 
         // ---- Stage 3 EQ & filter suite (ids match the processor ids) ----
         PARAMETRIC_EQ6("eq6", "6-Band Parametric EQ",
                 "Console EQ: low/high cut plus four musical bell/shelf bands",
-                "Output Gain", -1800, 1800, 50, 0, " dB"),
+                "Output Gain", R.string.fx_type_eq6_title, R.string.fx_type_eq6_desc, R.string.fx_type_eq6_param,
+                -1800, 1800, 50, 0, " dB"),
         GRAPHIC_EQ("geq", "Graphic EQ",
                 "10-band ISO or 31-band 1/3-octave sliders",
-                "Output Gain", -1800, 1800, 50, 0, " dB"),
+                "Output Gain", R.string.fx_type_geq_title, R.string.fx_type_geq_desc, R.string.fx_type_geq_param,
+                -1800, 1800, 50, 0, " dB"),
         FILTER_CURVE_EQ("fcurve", "Filter Curve EQ",
                 "Draw an arbitrary response curve; linear-phase FIR match",
-                "Output Gain", -1800, 1800, 50, 0, " dB"),
+                "Output Gain", R.string.fx_type_fcurve_title, R.string.fx_type_fcurve_desc, R.string.fx_type_fcurve_param,
+                -1800, 1800, 50, 0, " dB"),
         BASS_TREBLE("basstreble", "Bass & Treble",
                 "Classic 250 Hz / 3.5 kHz tone stack with volume",
-                "Bass (250 Hz)", -3000, 3000, 100, 0, " dB"),
+                "Bass (250 Hz)", R.string.fx_type_basstreble_title, R.string.fx_type_basstreble_desc, R.string.fx_type_basstreble_param,
+                -3000, 3000, 100, 0, " dB"),
         HIGH_PASS_FILTER("highpass", "High-Pass Filter",
                 "Rumble & plosive removal, 6-48 dB/oct Butterworth",
-                "Cutoff", 20, 20000, 10, 80, " Hz"),
+                "Cutoff", R.string.fx_type_highpass_title, R.string.fx_type_highpass_desc, R.string.fx_type_highpass_param,
+                20, 20000, 10, 80, " Hz"),
         LOW_PASS_FILTER("lowpass", "Low-Pass Filter",
                 "Hiss & harshness taming, 6-48 dB/oct Butterworth",
-                "Cutoff", 20, 20000, 10, 12000, " Hz"),
+                "Cutoff", R.string.fx_type_lowpass_title, R.string.fx_type_lowpass_desc, R.string.fx_type_lowpass_param,
+                20, 20000, 10, 12000, " Hz"),
         NOTCH_FILTER("notch", "Notch Filter",
                 "Surgical null for mains hum and resonances",
-                "Center Freq", 20, 20000, 10, 60, " Hz"),
+                "Center Freq", R.string.fx_type_notch_title, R.string.fx_type_notch_desc, R.string.fx_type_notch_param,
+                20, 20000, 10, 60, " Hz"),
         SHELF_FILTER("shelf", "Shelf Filter",
                 "Broad high/low tonal shelf with adjustable slope",
-                "Shelf Gain", -2400, 2400, 10, 0, " dB"),
+                "Shelf Gain", R.string.fx_type_shelf_title, R.string.fx_type_shelf_desc, R.string.fx_type_shelf_param,
+                -2400, 2400, 10, 0, " dB"),
         CLASSIC_FILTERS("classic", "Classic Filters",
                 "Butterworth / Chebyshev I / Chebyshev II / Bessel",
-                "Cutoff", 20, 20000, 10, 1000, " Hz"),
+                "Cutoff", R.string.fx_type_classic_title, R.string.fx_type_classic_desc, R.string.fx_type_classic_param,
+                20, 20000, 10, 1000, " Hz"),
 
         // ---- Stage 4 dynamics & leveling suite ----
         AMPLIFY("amplify", "Amplify",
                 "Two-pass gain with an automatic non-clipping peak scan",
-                "Amplification", -5000, 5000, 100, 0, " dB"),
+                "Amplification", R.string.fx_type_amplify_title, R.string.fx_type_amplify_desc, R.string.fx_type_amplify_param,
+                -5000, 5000, 100, 0, " dB"),
         NORMALIZE("normalize", "Normalize",
                 "Peak or RMS normalization with DC-offset removal",
-                "Target Peak", -6000, 0, 100, -100, " dB"),
+                "Target Peak", R.string.fx_type_normalize_title, R.string.fx_type_normalize_desc, R.string.fx_type_normalize_param,
+                -6000, 0, 100, -100, " dB"),
         LOUDNESS_NORMALIZATION("loudness", "Loudness Normalization",
                 "EBU R128 K-weighted LUFS normalization with true-peak ceiling",
-                "Target Loudness", -7000, 0, 100, -1600, " dB"),
+                "Target Loudness", R.string.fx_type_loudness_title, R.string.fx_type_loudness_desc, R.string.fx_type_loudness_param,
+                -7000, 0, 100, -1600, " dB"),
         DYNAMIC_COMPRESSOR("dyncomp", "Compressor",
                 "Soft-knee dynamics compressor with noise-floor freeze",
-                "Threshold", -6000, -100, 100, -1800, " dB"),
+                "Threshold", R.string.fx_type_dyncomp_title, R.string.fx_type_dyncomp_desc, R.string.fx_type_dyncomp_param,
+                -6000, -100, 100, -1800, " dB"),
         MULTIBAND_COMPRESSOR("mbcomp", "Multiband Compressor",
                 "3-band Linkwitz-Riley vocal leveler",
-                "Overall Amount", 0, 100, 1, 65, "%"),
+                "Overall Amount", R.string.fx_type_mbcomp_title, R.string.fx_type_mbcomp_desc, R.string.fx_type_mbcomp_param,
+                0, 100, 1, 65, "%"),
         BRICKWALL_LIMITER_STAGE4("bricklim", "Brickwall Limiter",
                 "3 ms look-ahead limiter with soft/hard ceiling",
-                "Ceiling", -1500, -5, 5, -30, " dB"),
+                "Ceiling", R.string.fx_type_bricklim_title, R.string.fx_type_bricklim_desc, R.string.fx_type_bricklim_param,
+                -1500, -5, 5, -30, " dB"),
         NOISE_GATE_EXPANDER("gateexp", "Gate / Expander",
                 "Hysteresis gate and downward expander with sidechain HPF",
-                "Threshold", -9600, -600, 100, -4200, " dB"),
+                "Threshold", R.string.fx_type_gateexp_title, R.string.fx_type_gateexp_desc, R.string.fx_type_gateexp_param,
+                -9600, -600, 100, -4200, " dB"),
         DEESSER_SPLIT("deesssplit", "De-Esser (Split Band)",
                 "Relative sibilance detection across the 3.5-12 kHz band",
-                "Threshold", -4800, 0, 100, -1800, " dB"),
+                "Threshold", R.string.fx_type_deesssplit_title, R.string.fx_type_deesssplit_desc, R.string.fx_type_deesssplit_param,
+                -4800, 0, 100, -1800, " dB"),
         AUTO_DUCK("autoduck", "Auto Duck",
                 "Speech-triggered ducking envelope with pause bridging",
-                "Duck Amount", -3600, 0, 100, -1200, " dB"),
+                "Duck Amount", R.string.fx_type_autoduck_title, R.string.fx_type_autoduck_desc, R.string.fx_type_autoduck_param,
+                -3600, 0, 100, -1200, " dB"),
 
         // ---- Stage 5 restoration suite ----
         SPECTRAL_NOISE_REDUCTION("specnr", "Spectral Noise Reduction",
                 "STFT spectral subtraction against a learned noise profile",
-                "Noise Reduction", 0, 4800, 100, 1800, " dB"),
+                "Noise Reduction", R.string.fx_type_specnr_title, R.string.fx_type_specnr_desc, R.string.fx_type_specnr_param,
+                0, 4800, 100, 1800, " dB"),
         CLICK_REMOVAL("declick", "Click Removal",
                 "Detects and repairs isolated digital clicks and pops",
-                "Threshold", 1, 900, 1, 200, ""),
+                "Threshold", R.string.fx_type_declick_title, R.string.fx_type_declick_desc, R.string.fx_type_declick_param,
+                1, 900, 1, 200, ""),
         CLIP_FIX("clipfix", "Clip Fix",
                 "Cubic-spline de-clipper with headroom attenuation",
-                "Clipping Threshold", 80, 100, 1, 95, "%"),
+                "Clipping Threshold", R.string.fx_type_clipfix_title, R.string.fx_type_clipfix_desc, R.string.fx_type_clipfix_param,
+                80, 100, 1, 95, "%"),
         REPAIR("repair", "Repair",
                 "LPC short-glitch interpolator for dropouts and damage",
-                "Prediction Order", 8, 32, 1, 16, ""),
+                "Prediction Order", R.string.fx_type_repair_title, R.string.fx_type_repair_desc, R.string.fx_type_repair_param,
+                8, 32, 1, 16, ""),
         DE_HUM("dehum", "De-Hum",
                 "Notch cascade at the mains frequency and its harmonics",
-                "Base Frequency", 45, 65, 1, 50, " Hz"),
+                "Base Frequency", R.string.fx_type_dehum_title, R.string.fx_type_dehum_desc, R.string.fx_type_dehum_param,
+                45, 65, 1, 50, " Hz"),
         PLOSIVE_SUPPRESSOR("plosive", "Plosive & Breath Suppressor",
                 "Dynamic sub-140 Hz plosive tamer with breath attenuation",
-                "Plosive Cut Sensitivity", 0, 100, 1, 60, "%"),
+                "Plosive Cut Sensitivity", R.string.fx_type_plosive_title, R.string.fx_type_plosive_desc, R.string.fx_type_plosive_param,
+                0, 100, 1, 60, "%"),
 
         // ---- Stage 6 spatial, distortion & modulation suite ----
         FREEVERB_REVERB("reverb", "Studio Reverb",
                 "Freeverb-style stereo reverb with damping and width",
-                "Room Size", 0, 100, 1, 55, "%"),
+                "Room Size", R.string.fx_type_reverb_title, R.string.fx_type_reverb_desc, R.string.fx_type_reverb_param,
+                0, 100, 1, 55, "%"),
         MULTI_DELAY("multidelay", "Multi-Echo Delay",
                 "Regular, bouncing-ball or reverse multi-tap echo",
-                "Delay Time", 10, 3000, 10, 280, " ms"),
+                "Delay Time", R.string.fx_type_multidelay_title, R.string.fx_type_multidelay_desc, R.string.fx_type_multidelay_param,
+                10, 3000, 10, 280, " ms"),
         ECHO("echo", "Echo",
                 "Simple feedback echo with adjustable decay",
-                "Delay Time", 1000, 500000, 1000, 40000, " ms"),
+                "Delay Time", R.string.fx_type_echo_title, R.string.fx_type_echo_desc, R.string.fx_type_echo_param,
+                1000, 500000, 1000, 40000, " ms"),
         STEREO_IMAGING("stereoimg", "Stereo Imaging",
                 "Pan, mid/side width and phase controls",
-                "Pan (L ↔ R)", -100, 100, 1, 0, "%"),
+                "Pan (L ↔ R)", R.string.fx_type_stereoimg_title, R.string.fx_type_stereoimg_desc, R.string.fx_type_stereoimg_param,
+                -100, 100, 1, 0, "%"),
         DISTORTION("distort", "Distortion",
                 "11-mode waveshaper with oversampling and tone control",
-                "Drive", 0, 100, 1, 45, "%"),
+                "Drive", R.string.fx_type_distort_title, R.string.fx_type_distort_desc, R.string.fx_type_distort_param,
+                0, 100, 1, 45, "%"),
         PHASER("phaser", "Phaser",
                 "Multi-stage all-pass phaser with LFO and feedback",
-                "Dry/Wet", 0, 100, 1, 50, "%"),
+                "Dry/Wet", R.string.fx_type_phaser_title, R.string.fx_type_phaser_desc, R.string.fx_type_phaser_param,
+                0, 100, 1, 50, "%"),
         CHORUS_FLANGER("chorus", "Chorus & Flanger",
                 "Modulated delay with cubic Hermite fractional reads",
-                "Wet/Dry Mix", 0, 100, 1, 50, "%"),
+                "Wet/Dry Mix", R.string.fx_type_chorus_title, R.string.fx_type_chorus_desc, R.string.fx_type_chorus_param,
+                0, 100, 1, 50, "%"),
         TREMOLO("tremolo", "Tremolo",
                 "Amplitude modulation with five LFO waveforms",
-                "Depth", 0, 100, 1, 50, "%"),
+                "Depth", R.string.fx_type_tremolo_title, R.string.fx_type_tremolo_desc, R.string.fx_type_tremolo_param,
+                0, 100, 1, 50, "%"),
         WAHWAH("wah", "Wahwah",
                 "Swept resonant band-pass with envelope auto-wah",
-                "Depth", 0, 100, 1, 70, "%"),
+                "Depth", R.string.fx_type_wah_title, R.string.fx_type_wah_desc, R.string.fx_type_wah_param,
+                0, 100, 1, 70, "%"),
         VOCODER("vocoder", "Vocoder",
                 "Band-filterbank vocoder with an internal carrier",
-                "Carrier Pitch", 50, 400, 1, 110, " Hz"),
+                "Carrier Pitch", R.string.fx_type_vocoder_title, R.string.fx_type_vocoder_desc, R.string.fx_type_vocoder_param,
+                50, 400, 1, 110, " Hz"),
 
         // ---- Stage 7 time, utility, generator & analyzer suite ----
         CHANGE_PITCH("changepitch", "Change Pitch",
                 "WSOLA pitch shift that keeps the tempo",
-                "Semitones", -2400, 2400, 50, 0, ""),
+                "Semitones", R.string.fx_type_changepitch_title, R.string.fx_type_changepitch_desc, R.string.fx_type_changepitch_param,
+                -2400, 2400, 50, 0, ""),
         CHANGE_TEMPO("tempo", "Change Tempo",
                 "WSOLA time stretch without changing the pitch",
-                "Percent Change", -7500, 30000, 100, 0, "%"),
+                "Percent Change", R.string.fx_type_tempo_title, R.string.fx_type_tempo_desc, R.string.fx_type_tempo_param,
+                -7500, 30000, 100, 0, "%"),
         CHANGE_SPEED_AND_PITCH("speedpitch", "Change Speed and Pitch",
                 "Varispeed resampler: duration and pitch change together",
-                "Speed Multiplier", 25, 400, 5, 100, "x"),
+                "Speed Multiplier", R.string.fx_type_speedpitch_title, R.string.fx_type_speedpitch_desc, R.string.fx_type_speedpitch_param,
+                25, 400, 5, 100, "x"),
         SLIDING_STRETCH("slidestretch", "Sliding Stretch",
                 "Continuous tempo and pitch ramp across the region",
-                "Initial Tempo Change", -7500, 30000, 100, 0, "%"),
+                "Initial Tempo Change", R.string.fx_type_slidestretch_title, R.string.fx_type_slidestretch_desc, R.string.fx_type_slidestretch_param,
+                -7500, 30000, 100, 0, "%"),
         PAULSTRETCH("paulstretch", "Paulstretch",
                 "Extreme random-phase ambient time stretch",
-                "Stretch Factor", 150, 10000, 50, 800, "x"),
+                "Stretch Factor", R.string.fx_type_paulstretch_title, R.string.fx_type_paulstretch_desc, R.string.fx_type_paulstretch_param,
+                150, 10000, 50, 800, "x"),
         FADE("fade", "Fade",
                 "Fade in, fade out, studio fade or custom curve",
-                "Length", 1, 100, 1, 20, "%"),
+                "Length", R.string.fx_type_fade_title, R.string.fx_type_fade_desc, R.string.fx_type_fade_param,
+                1, 100, 1, 20, "%"),
         TIMELINE_UTILITY("timeline", "Timeline Utility",
                 "Invert polarity, reverse the region or repeat it",
-                "Number of Repeats", 1, 50, 1, 2, ""),
+                "Number of Repeats", R.string.fx_type_timeline_title, R.string.fx_type_timeline_desc, R.string.fx_type_timeline_param,
+                1, 50, 1, 2, ""),
         TRUNCATE_SILENCE("truncsil", "Truncate Silence",
                 "Automatic pause shortener with truncate or compress",
-                "Threshold", -8000, -2000, 100, -4000, " dB"),
+                "Threshold", R.string.fx_type_truncsil_title, R.string.fx_type_truncsil_desc, R.string.fx_type_truncsil_param,
+                -8000, -2000, 100, -4000, " dB"),
         SPECTRAL_EDIT("spectraledit", "Spectral Edit",
                 "Parametric, shelf or notch EQ applied in the STFT domain",
-                "Gain", -3600, 2400, 100, 0, " dB"),
+                "Gain", R.string.fx_type_spectraledit_title, R.string.fx_type_spectraledit_desc, R.string.fx_type_spectraledit_param,
+                -3600, 2400, 100, 0, " dB"),
         AUDIO_GENERATOR("generator", "Audio Generator",
                 "Tone, chirp, noise, rhythm or DTMF generator",
-                "Amplitude", 0, 100, 1, 50, "%");
+                "Amplitude", R.string.fx_type_generator_title, R.string.fx_type_generator_desc, R.string.fx_type_generator_param,
+                0, 100, 1, 50, "%");
 
         public final String id;
         public final String title;
         public final String description;
         public final String paramLabel;
+        @StringRes public final int titleRes;
+        @StringRes public final int descriptionRes;
+        @StringRes public final int paramLabelRes;
         public final int minVal;
         public final int maxVal;
         public final int stepVal;
@@ -223,17 +280,49 @@ public final class DspChain {
         public final String unit;
 
         EffectType(String id, String title, String description,
-                   String paramLabel, int minVal, int maxVal, int stepVal,
+                   String paramLabel, @StringRes int titleRes,
+                   @StringRes int descriptionRes, @StringRes int paramLabelRes,
+                   int minVal, int maxVal, int stepVal,
                    int defaultVal, String unit) {
             this.id = id;
             this.title = title;
             this.description = description;
             this.paramLabel = paramLabel;
+            this.titleRes = titleRes;
+            this.descriptionRes = descriptionRes;
+            this.paramLabelRes = paramLabelRes;
             this.minVal = minVal;
             this.maxVal = maxVal;
             this.stepVal = stepVal;
             this.defaultVal = defaultVal;
             this.unit = unit;
+        }
+
+        public String localizedTitle(Context ctx) {
+            if (ctx != null && titleRes != 0) {
+                try {
+                    return ctx.getString(titleRes);
+                } catch (Exception ignored) {}
+            }
+            return title;
+        }
+
+        public String localizedDescription(Context ctx) {
+            if (ctx != null && descriptionRes != 0) {
+                try {
+                    return ctx.getString(descriptionRes);
+                } catch (Exception ignored) {}
+            }
+            return description;
+        }
+
+        public String localizedParamLabel(Context ctx) {
+            if (ctx != null && paramLabelRes != 0) {
+                try {
+                    return ctx.getString(paramLabelRes);
+                } catch (Exception ignored) {}
+            }
+            return paramLabel;
         }
 
         /**
@@ -305,20 +394,49 @@ public final class DspChain {
 
     /** Premade templates of effects and their settings for the Presets dropdown. */
     public enum Preset {
-        CUSTOM("custom", "Custom Rack"),
-        VOICE_POLISH("voice_polish", "Voice Polish (Default Pro)"),
-        PODCAST_BROADCAST("podcast", "Podcast Broadcast Master"),
-        NOISY_ROOM("noisy_room", "Noisy Room Cleanup"),
-        WARM_VOCAL("warm_vocal", "Warm Studio Vocal"),
-        CRISP_CLARITY("crisp", "Crisp Articulation"),
-        CLEAR_ALL("clear", "Flat / No Effects");
+        CUSTOM("custom", "Custom Rack",
+                R.string.fx_preset_custom_rack, R.string.fx_preset_custom_short),
+        VOICE_POLISH("voice_polish", "Voice Polish (Default Pro)",
+                R.string.fx_preset_voice_polish, R.string.fx_preset_voice_polish_short),
+        PODCAST_BROADCAST("podcast", "Podcast Broadcast Master",
+                R.string.fx_preset_podcast_broadcast, R.string.fx_preset_podcast_broadcast_short),
+        NOISY_ROOM("noisy_room", "Noisy Room Cleanup",
+                R.string.fx_preset_noisy_room, R.string.fx_preset_noisy_room_short),
+        WARM_VOCAL("warm_vocal", "Warm Studio Vocal",
+                R.string.fx_preset_warm_vocal, R.string.fx_preset_warm_vocal_short),
+        CRISP_CLARITY("crisp", "Crisp Articulation",
+                R.string.fx_preset_crisp_clarity, R.string.fx_preset_crisp_clarity_short),
+        CLEAR_ALL("clear", "Flat / No Effects",
+                R.string.fx_preset_clear_all, R.string.fx_preset_clear_all_short);
 
         public final String id;
         public final String title;
+        @StringRes public final int titleRes;
+        @StringRes public final int shortTitleRes;
 
-        Preset(String id, String title) {
+        Preset(String id, String title, @StringRes int titleRes, @StringRes int shortTitleRes) {
             this.id = id;
             this.title = title;
+            this.titleRes = titleRes;
+            this.shortTitleRes = shortTitleRes;
+        }
+
+        public String localizedTitle(Context ctx) {
+            if (ctx != null && titleRes != 0) {
+                try {
+                    return ctx.getString(titleRes);
+                } catch (Exception ignored) {}
+            }
+            return title;
+        }
+
+        public String localizedShortTitle(Context ctx) {
+            if (ctx != null && shortTitleRes != 0) {
+                try {
+                    return ctx.getString(shortTitleRes);
+                } catch (Exception ignored) {}
+            }
+            return localizedTitle(ctx);
         }
     }
 
@@ -836,6 +954,26 @@ public final class DspChain {
                 return "FX • Polish";
             }
             return "FX • Custom";
+        }
+
+        public String badgeSummary(Context ctx) {
+            if (ctx == null) return badgeSummary();
+            if (!isActive() || mode == MODE_OFF) return ctx.getString(R.string.fx_badge_off);
+            boolean anyStage3Active = false;
+            for (EffectSlot s : slots) {
+                if (s != null && s.enabled && s.type != null
+                        && !s.type.isLegacyStage()) {
+                    anyStage3Active = true;
+                    break;
+                }
+            }
+            if (!anyStage3Active && (mode == MODE_NOISE_SUPPRESSION
+                    || (hpfEnabled && hpfCutoffHz == 80
+                    && noisePct == 50 && deEssPct == 45 && compPct == 40
+                    && presencePct == 0 && warmthPct == 0 && gatePct == 0 && limiterPct == 0))) {
+                return ctx.getString(R.string.fx_badge_polish);
+            }
+            return ctx.getString(R.string.fx_badge_custom);
         }
 
         public static Config voicePolish() {
@@ -1422,33 +1560,39 @@ public final class DspChain {
 
     /** The first enabled processor that renders its region offline. */
     public AudioProcessor findOfflineProcessor() {
-        for (AudioProcessor p : rack.processors()) {
-            if (!p.isEnabled()) continue;
-            if (!p.isOfflineOnly()) continue;
-            if (!p.isAudible() || p.getWetDryMix() <= 0.001f) continue;
-            return p;
+        synchronized (rack) {
+            for (AudioProcessor p : rack.processors()) {
+                if (!p.isEnabled()) continue;
+                if (!p.isOfflineOnly()) continue;
+                if (!p.isAudible() || p.getWetDryMix() <= 0.001f) continue;
+                return p;
+            }
+            return null;
         }
-        return null;
     }
 
     /** Every enabled processor that renders its region offline, in order. */
     public java.util.List<AudioProcessor> offlineProcessors() {
-        java.util.List<AudioProcessor> out = new java.util.ArrayList<>();
-        for (AudioProcessor p : rack.processors()) {
-            if (!p.isEnabled() || !p.isOfflineOnly()
-                    || !p.isAudible() || p.getWetDryMix() <= 0.001f) continue;
-            out.add(p);
+        synchronized (rack) {
+            java.util.List<AudioProcessor> out = new java.util.ArrayList<>();
+            for (AudioProcessor p : rack.processors()) {
+                if (!p.isEnabled() || !p.isOfflineOnly()
+                        || !p.isAudible() || p.getWetDryMix() <= 0.001f) continue;
+                out.add(p);
+            }
+            return out;
         }
-        return out;
     }
 
     /** True when the rack still has processors that run in place. */
     public boolean hasInPlaceProcessors() {
-        for (AudioProcessor p : rack.processors()) {
-            if (!p.isEnabled() || p.isOfflineOnly()) continue;
-            if (p.isAudible()) return true;
+        synchronized (rack) {
+            for (AudioProcessor p : rack.processors()) {
+                if (!p.isEnabled() || p.isOfflineOnly()) continue;
+                if (p.isAudible()) return true;
+            }
+            return false;
         }
-        return false;
     }
 
     /**
@@ -1456,8 +1600,10 @@ public final class DspChain {
      * in place over a region that an offline effect already rewrote.
      */
     public void clearOfflineProcessors() {
-        for (AudioProcessor p : rack.processors()) {
-            if (p.isOfflineOnly()) p.setEnabled(false);
+        synchronized (rack) {
+            for (AudioProcessor p : rack.processors()) {
+                if (p.isOfflineOnly()) p.setEnabled(false);
+            }
         }
     }
 
@@ -1577,19 +1723,26 @@ public final class DspChain {
                 long frameBytes = ch * 4L;
                 try (java.io.RandomAccessFile raf =
                              new java.io.RandomAccessFile(outRegionWav, "rw")) {
-                    // Prime the chain so its reported latency is consumed here
-                    // instead of being written back as leading silence.
-                    long primeFrames = Math.min((long) lat, curFrames);
+                    // Prime the chain for the full reported latency (zero-padding
+                    // past curFrames when the region is shorter than lat) so its
+                    // latency is consumed here instead of being written back as
+                    // leading silence.
                     long primePos = 0L;
-                    while (primePos < primeFrames) {
-                        int n = (int) Math.min((long) chunk,
-                                primeFrames - primePos);
-                        raf.seek(44L + primePos * frameBytes);
-                        raf.readFully(rawBuf, 0, n * ch * 4);
-                        bb.clear();
-                        bb.limit(n * ch * 4);
-                        bb.asFloatBuffer().get(block, 0, n * ch);
-                        rack.processInPlace(block, n);
+                    while (primePos < lat) {
+                        int n = (int) Math.min((long) chunk, (long) lat - primePos);
+                        int fromFile = (int) Math.max(0L,
+                                Math.min((long) n, curFrames - primePos));
+                        if (fromFile > 0) {
+                            raf.seek(44L + primePos * frameBytes);
+                            raf.readFully(rawBuf, 0, fromFile * ch * 4);
+                            bb.clear();
+                            bb.limit(fromFile * ch * 4);
+                            bb.asFloatBuffer().get(block, 0, fromFile * ch);
+                        }
+                        if (fromFile < n) {
+                            java.util.Arrays.fill(block, fromFile * ch, n * ch, 0f);
+                        }
+                        processInPlace(block, n);
                         primePos += n;
                     }
 
@@ -1608,7 +1761,7 @@ public final class DspChain {
                         }
                         java.util.Arrays.fill(block, fromFile * ch,
                                 n * ch, 0f);
-                        rack.processInPlace(block, n);
+                        processInPlace(block, n);
                         bb.clear();
                         bb.asFloatBuffer().put(block, 0, n * ch);
                         raf.seek(44L + off * frameBytes);
@@ -1681,13 +1834,46 @@ public final class DspChain {
             if (offlineProcessors().isEmpty()) {
                 prepareOffline(raw, startFrame, endFrame, sampleRate, channels);
             }
+            int ch = Math.max(1, channels);
+            int lat = Math.max(0, getLatencyFrames());
             int chunk = 4096;
-            float[] block = new float[chunk * channels];
-            for (int off = 0; off < curFrames; off += chunk) {
-                int n = Math.min(chunk, curFrames - off);
-                System.arraycopy(buf, off * channels, block, 0, n * channels);
-                rack.processInPlace(block, n);
-                System.arraycopy(block, 0, buf, off * channels, n * channels);
+            float[] block = new float[chunk * ch];
+            if (lat > 0) {
+                int primePos = 0;
+                while (primePos < lat) {
+                    int n = Math.min(chunk, lat - primePos);
+                    int fromBuf = Math.max(0, Math.min(n, curFrames - primePos));
+                    if (fromBuf > 0) {
+                        System.arraycopy(buf, primePos * ch, block, 0, fromBuf * ch);
+                    }
+                    if (fromBuf < n) {
+                        java.util.Arrays.fill(block, fromBuf * ch, n * ch, 0f);
+                    }
+                    processInPlace(block, n);
+                    primePos += n;
+                }
+                int off = 0;
+                while (off < curFrames) {
+                    int n = Math.min(chunk, curFrames - off);
+                    int inStart = off + lat;
+                    int fromBuf = Math.max(0, Math.min(n, curFrames - inStart));
+                    if (fromBuf > 0) {
+                        System.arraycopy(buf, inStart * ch, block, 0, fromBuf * ch);
+                    }
+                    if (fromBuf < n) {
+                        java.util.Arrays.fill(block, fromBuf * ch, n * ch, 0f);
+                    }
+                    processInPlace(block, n);
+                    System.arraycopy(block, 0, buf, off * ch, n * ch);
+                    off += n;
+                }
+            } else {
+                for (int off = 0; off < curFrames; off += chunk) {
+                    int n = Math.min(chunk, curFrames - off);
+                    System.arraycopy(buf, off * ch, block, 0, n * ch);
+                    processInPlace(block, n);
+                    System.arraycopy(block, 0, buf, off * ch, n * ch);
+                }
             }
         }
         return buf;

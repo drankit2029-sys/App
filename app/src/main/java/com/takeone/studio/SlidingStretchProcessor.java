@@ -22,9 +22,9 @@ final class SlidingStretchProcessor extends AudioProcessor {
     private final FxParameter finalTempo = addParameter(FxParameter.floatParam(
             "slide_final", "Final Tempo Change", "%", -75f, 300f, 0f));
     private final FxParameter initialPitch = addParameter(FxParameter.floatParam(
-            "slide_pitchinit", "Initial Pitch Shift", " st", -24f, 24f, 0f));
+            "slide_pitchinit", "Initial Pitch Shift", " st", R.string.fx_unit_semitones, -24f, 24f, 0f));
     private final FxParameter finalPitch = addParameter(FxParameter.floatParam(
-            "slide_pitchfinal", "Final Pitch Shift", " st", -24f, 24f, 0f));
+            "slide_pitchfinal", "Final Pitch Shift", " st", R.string.fx_unit_semitones, -24f, 24f, 0f));
 
     private int sampleRate = DspChain.SAMPLE_RATE;
 

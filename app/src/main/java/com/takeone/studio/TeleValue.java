@@ -4,8 +4,11 @@ import android.app.AlertDialog;
 import android.app.Dialog;
 import android.content.Context;
 import android.util.AttributeSet;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Paint;
 import android.graphics.Rect;
+import android.graphics.RectF;
 import android.graphics.Region;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
@@ -13,6 +16,7 @@ import android.graphics.drawable.InsetDrawable;
 import android.os.Build;
 import android.os.Bundle;
 import android.text.InputType;
+import android.text.method.DigitsKeyListener;
 import android.util.ArrayMap;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -22,15 +26,18 @@ import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.View;
 import android.view.ViewConfiguration;
+import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.RequiresApi;
 import androidx.core.content.ContextCompat;
+import androidx.core.view.ViewCompat;
 import androidx.core.view.accessibility.AccessibilityNodeInfoCompat;
 
 import java.text.DecimalFormatSymbols;
@@ -89,6 +96,7 @@ public class TeleValue extends LinearLayout {
     }
 
     private int valueScale = 1;
+    private boolean keyboardEditMode = false;
     private StepRule stepRule;
     private ValueFormatter valueFormatter;
 
@@ -128,22 +136,26 @@ public class TeleValue extends LinearLayout {
     }
 
     private String formatNumberPart(int v) {
+        Locale loc = Locale.getDefault();
         if (valueScale <= 1) {
-            return String.valueOf(v);
+            return String.format(loc, "%d", v);
         }
         if (v % valueScale == 0) {
-            return String.valueOf(v / valueScale);
+            return String.format(loc, "%d", v / valueScale);
         }
         double d = v / (double) valueScale;
-        Locale loc = Locale.getDefault();
-        String sep = String.valueOf(DecimalFormatSymbols.getInstance(loc).getDecimalSeparator());
+        DecimalFormatSymbols dfs = DecimalFormatSymbols.getInstance(loc);
+        String sep = String.valueOf(dfs.getDecimalSeparator());
+        String zero = String.valueOf(dfs.getZeroDigit());
         if (Math.abs((long) v) >= 10L * valueScale) {
             String s = String.format(loc, "%.1f", d);
-            if (s.endsWith(sep + "0")) s = s.substring(0, s.length() - 2);
+            if (s.endsWith(sep + zero) || s.endsWith(sep + "0")) {
+                s = s.substring(0, s.length() - sep.length() - 1);
+            }
             return s;
         }
         String s = String.format(loc, "%.2f", d);
-        while (s.contains(sep) && (s.endsWith("0") || s.endsWith(sep))) {
+        while (s.contains(sep) && (s.endsWith(zero) || s.endsWith("0") || s.endsWith(sep))) {
             if (s.endsWith(sep)) {
                 s = s.substring(0, s.length() - 1);
                 break;
@@ -183,6 +195,56 @@ public class TeleValue extends LinearLayout {
     private long lastTapAt = -DOUBLE_TAP_MS - 1;
     private boolean compact;
     private Dialog keyboardDialog;
+    private EditText keyboardDialogInput;
+    private String stateKey;
+
+    public void setStateKey(String key) {
+        this.stateKey = key;
+    }
+
+    public String getStateKey() {
+        return stateKey;
+    }
+
+    public boolean isKeyboardDialogOpen() {
+        return keyboardDialog != null && keyboardDialog.isShowing();
+    }
+
+    public String getKeyboardDialogDraft() {
+        if (keyboardDialog != null && keyboardDialog.isShowing() && keyboardDialogInput != null) {
+            CharSequence text = keyboardDialogInput.getText();
+            return text != null ? text.toString() : "";
+        }
+        return null;
+    }
+
+    private static String buildAllowedNumericChars(boolean decimal, boolean signed) {
+        DecimalFormatSymbols dfs = DecimalFormatSymbols.getInstance(Locale.getDefault());
+        StringBuilder sb = new StringBuilder("0123456789");
+        char zero = dfs.getZeroDigit();
+        if (zero != '0') {
+            for (int i = 0; i < 10; i++) {
+                sb.append((char) (zero + i));
+            }
+        }
+        if (decimal) {
+            sb.append(".,");
+            char decSep = dfs.getDecimalSeparator();
+            if (decSep != '.' && decSep != ',') {
+                sb.append(decSep);
+            }
+        }
+        if (signed) {
+            sb.append('-');
+            char minusSign = dfs.getMinusSign();
+            if (minusSign != '-') {
+                sb.append(minusSign);
+            }
+        }
+        return sb.toString();
+    }
+    private final Paint focusRingPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final RectF focusRingRect = new RectF();
 
     public TeleValue(Context context) {
         this(context, null);
@@ -198,6 +260,8 @@ public class TeleValue extends LinearLayout {
         setOrientation(VERTICAL);
         setGravity(Gravity.CENTER_HORIZONTAL);
         setFocusable(true);
+        setWillNotDraw(false);
+        focusRingPaint.setStyle(Paint.Style.STROKE);
 
         caption = new TextView(ctx);
         caption.setTextSize(8.5f);
@@ -603,6 +667,15 @@ public class TeleValue extends LinearLayout {
 
     /** Overridable presentation hook so gesture routing is unit-testable. */
     protected void showKeyboardInput() {
+        showKeyboardInputInternal(null);
+    }
+
+    /** Opens the keyboard input dialog pre-populated with a saved draft string. */
+    public void showKeyboardInputWithDraft(String draft) {
+        showKeyboardInputInternal(draft);
+    }
+
+    private void showKeyboardInputInternal(String initialDraft) {
         final Context ctx = getContext();
         if (ctx == null) return;
         if (keyboardDialog != null && keyboardDialog.isShowing()) return;
@@ -610,15 +683,22 @@ public class TeleValue extends LinearLayout {
             final Dialog d = new Dialog(ctx, R.style.TakeOneCenterDialog);
             keyboardDialog = d;
             d.setOnDismissListener(dd -> {
-                if (keyboardDialog == d) keyboardDialog = null;
+                if (keyboardDialog == d) {
+                    keyboardDialog = null;
+                    keyboardDialogInput = null;
+                }
             });
             d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+
+            ScrollView scroll = new ScrollView(ctx);
+            scroll.setFillViewport(true);
+            scroll.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
+            scroll.setBackgroundResource(R.drawable.bg_modal);
+            HardwareApiManager.get().setElevationCompat(scroll, dp(ctx, 16));
 
             int pad = dp(ctx, 20);
             LinearLayout box = new LinearLayout(ctx);
             box.setOrientation(LinearLayout.VERTICAL);
-            box.setBackgroundResource(R.drawable.bg_modal);
-            HardwareApiManager.get().setElevationCompat(box, dp(ctx, 16));
             box.setPadding(pad, pad, pad, pad);
 
             String titleText = captionTitle();
@@ -672,16 +752,33 @@ public class TeleValue extends LinearLayout {
             // Signed keyboards appear only for ranges that can go negative
             // (e.g. a -24..+24 dB trim), so every existing positive-only
             // control keeps its familiar keypad.
+            boolean signed = min < 0;
+            boolean decimal = valueScale > 1;
             int inputType = InputType.TYPE_CLASS_NUMBER;
-            if (min < 0) {
+            if (signed) {
                 inputType |= InputType.TYPE_NUMBER_FLAG_SIGNED;
             }
-            if (valueScale > 1) {
+            if (decimal) {
                 inputType |= InputType.TYPE_NUMBER_FLAG_DECIMAL;
             }
             input.setInputType(inputType);
-            input.setText(formatNumberPart(value));
-            input.setSelectAllOnFocus(true);
+            char localeZero = DecimalFormatSymbols.getInstance(Locale.getDefault()).getZeroDigit();
+            if (decimal || localeZero != '0') {
+                input.setKeyListener(DigitsKeyListener.getInstance(
+                        buildAllowedNumericChars(decimal, signed)));
+                input.setRawInputType(inputType);
+            }
+            keyboardDialogInput = input;
+            if (initialDraft != null) {
+                input.setText(initialDraft);
+                try {
+                    input.setSelection(initialDraft.length());
+                } catch (Exception ignored) {
+                }
+            } else {
+                input.setText(formatNumberPart(value));
+                input.setSelectAllOnFocus(true);
+            }
             inputBox.addView(input, new LayoutParams(
                     LayoutParams.MATCH_PARENT, dp(ctx, 50)));
             box.addView(inputBox, ibLp);
@@ -717,12 +814,17 @@ public class TeleValue extends LinearLayout {
             row.addView(cancelBtn, half);
             row.addView(okBtn, half2);
             box.addView(row, rowLp);
+            cancelBtn.setFocusable(true);
+            okBtn.setFocusable(true);
             OptionsSheet.applyButtonRole(cancelBtn);
             OptionsSheet.applyButtonRole(okBtn);
             PressAnim.applyWithRipple(cancelBtn, R.drawable.ripple_rounded_16);
             PressAnim.applyWithRipple(okBtn, R.drawable.ripple_rounded_16);
 
-            d.setContentView(box);
+            scroll.addView(box, new ScrollView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+            d.setContentView(scroll);
             input.setImeOptions(android.view.inputmethod.EditorInfo
                     .IME_ACTION_DONE);
             input.setOnEditorActionListener((v2, actionId, ev) -> {
@@ -760,6 +862,7 @@ public class TeleValue extends LinearLayout {
             // must never mutate the value.
         } catch (Exception ignored) {
             keyboardDialog = null;
+            keyboardDialogInput = null;
         }
     }
 
@@ -884,8 +987,9 @@ public class TeleValue extends LinearLayout {
                     setLiveValue(dragStartValue + delta * s);
                     return true;
                 }
-                int delta = (int) Math.round((x - dragStartPos)
-                        / dp(getContext(), 7));
+                float dxScrub = (getLayoutDirection() == View.LAYOUT_DIRECTION_RTL)
+                        ? (dragStartPos - x) : (x - dragStartPos);
+                int delta = (int) Math.round(dxScrub / dp(getContext(), 7));
                 scrubTo(dragStartValue, delta);
                 return true;
             }
@@ -971,7 +1075,7 @@ public class TeleValue extends LinearLayout {
         int dir = delta >= 0 ? 1 : -1;
         int v = startValue;
         for (int i = 0; i < Math.abs(delta); i++) {
-            v += effectiveStep(v, dir);
+            v += dir * effectiveStep(v, dir);
         }
         setLiveValue(v);
     }
@@ -1059,32 +1163,119 @@ public class TeleValue extends LinearLayout {
     }
 
     @Override
+    protected void onFocusChanged(boolean gainFocus, int direction,
+                                  @androidx.annotation.Nullable Rect previouslyFocusedRect) {
+        super.onFocusChanged(gainFocus, direction, previouslyFocusedRect);
+        if (!gainFocus && keyboardEditMode) {
+            keyboardEditMode = false;
+            Context ctx = getContext();
+            if (ctx != null) {
+                ViewCompat.setStateDescription(this,
+                        ctx.getString(R.string.a11y_graph_mode_nav));
+            } else {
+                ViewCompat.setStateDescription(this, null);
+            }
+        }
+        invalidate();
+    }
+
+    @Override
+    protected void dispatchDraw(Canvas canvas) {
+        super.dispatchDraw(canvas);
+        if (isFocused()) {
+            float density = getResources().getDisplayMetrics().density;
+            float strokePx = keyboardEditMode ? (3f * density) : (2f * density);
+            focusRingPaint.setStrokeWidth(strokePx);
+            focusRingPaint.setColor(keyboardEditMode ? 0xFF7CC4FF : 0xFF4EA1FF);
+            float half = strokePx * 0.5f;
+            focusRingRect.set(half, half, getWidth() - half, getHeight() - half);
+            float radius = 12f * density;
+            canvas.drawRoundRect(focusRingRect, radius, radius, focusRingPaint);
+        }
+    }
+
+    @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
         if (!isEnabled()) {
             return super.onKeyDown(keyCode, event);
         }
         switch (keyCode) {
+            case KeyEvent.KEYCODE_ENTER:
+            case KeyEvent.KEYCODE_DPAD_CENTER:
+            case KeyEvent.KEYCODE_NUMPAD_ENTER: {
+                keyboardEditMode = !keyboardEditMode;
+                Context ctx = getContext();
+                if (ctx != null) {
+                    String modeDesc = ctx.getString(keyboardEditMode
+                            ? R.string.a11y_graph_mode_edit
+                            : R.string.a11y_graph_mode_nav);
+                    ViewCompat.setStateDescription(this, modeDesc);
+                    announceForAccessibility(modeDesc);
+                }
+                sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED);
+                invalidate();
+                return true;
+            }
+            case KeyEvent.KEYCODE_ESCAPE:
+                if (keyboardEditMode) {
+                    keyboardEditMode = false;
+                    Context ctx = getContext();
+                    if (ctx != null) {
+                        String navDesc = ctx.getString(R.string.a11y_graph_mode_nav);
+                        ViewCompat.setStateDescription(this, navDesc);
+                        announceForAccessibility(navDesc);
+                    }
+                    invalidate();
+                    return true;
+                }
+                return super.onKeyDown(keyCode, event);
             case KeyEvent.KEYCODE_DPAD_RIGHT:
+            case KeyEvent.KEYCODE_DPAD_LEFT:
+            case KeyEvent.KEYCODE_DPAD_UP:
+            case KeyEvent.KEYCODE_DPAD_DOWN: {
+                if (!keyboardEditMode) {
+                    return super.onKeyDown(keyCode, event);
+                }
+                boolean rtl = getLayoutDirection() == View.LAYOUT_DIRECTION_RTL;
+                boolean increment;
+                if (keyCode == KeyEvent.KEYCODE_DPAD_UP) {
+                    increment = true;
+                } else if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
+                    increment = false;
+                } else if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                    increment = !rtl;
+                } else {
+                    increment = rtl;
+                }
+                if (increment) {
+                    int s = effectiveStep(value, 1);
+                    setValue(value + s, true);
+                } else {
+                    int s = effectiveStep(value, -1);
+                    int next = value - s;
+                    if (value > min && next < min) next = min;
+                    setValue(next, true);
+                }
+                sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED);
+                return true;
+            }
             case KeyEvent.KEYCODE_PLUS:
+            case KeyEvent.KEYCODE_EQUALS:
             case KeyEvent.KEYCODE_NUMPAD_ADD: {
                 int s = effectiveStep(value, 1);
                 setValue(value + s, true);
+                sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED);
                 return true;
             }
-            case KeyEvent.KEYCODE_DPAD_LEFT:
             case KeyEvent.KEYCODE_MINUS:
             case KeyEvent.KEYCODE_NUMPAD_SUBTRACT: {
                 int s = effectiveStep(value, -1);
                 int next = value - s;
                 if (value > min && next < min) next = min;
                 setValue(next, true);
+                sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED);
                 return true;
             }
-            case KeyEvent.KEYCODE_ENTER:
-            case KeyEvent.KEYCODE_DPAD_CENTER:
-            case KeyEvent.KEYCODE_NUMPAD_ENTER:
-                showKeyboardInput();
-                return true;
             default:
                 return super.onKeyDown(keyCode, event);
         }
@@ -1092,9 +1283,20 @@ public class TeleValue extends LinearLayout {
 
     @Override
     protected void onDetachedFromWindow() {
+        keyboardEditMode = false;
         scrubbing = false;
         verticalScrubbing = false;
         movedBeyondSlop = false;
+        if (keyboardDialog != null) {
+            try {
+                if (keyboardDialog.isShowing()) {
+                    keyboardDialog.dismiss();
+                }
+            } catch (Exception ignored) {
+            }
+            keyboardDialog = null;
+            keyboardDialogInput = null;
+        }
         super.onDetachedFromWindow();
     }
 

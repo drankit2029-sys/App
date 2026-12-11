@@ -15,6 +15,9 @@ on:
       - 'gradle/**'
       - '.github/workflows/verify.yml'
 
+permissions:
+  contents: read
+
 concurrency:
   group: verify-${{ github.ref }}
   cancel-in-progress: true
@@ -22,16 +25,19 @@ concurrency:
 jobs:
   compile:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
         with:
           distribution: temurin
           java-version: '17'
           cache: gradle
       - name: Setup Android SDK packages
         run: |
-          sdkmanager --install "platforms;android-35" "build-tools;35.0.0" || true
+          sdkmanager --install "platforms;android-36" "build-tools;36.0.0"
           yes | sdkmanager --licenses || true
       - name: Compile app, unit-test and instrumentation sources
         run: |
@@ -42,20 +48,23 @@ jobs:
 
   unit-tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         shard: [0, 1, 2, 3, 4, 5]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
         with:
           distribution: temurin
           java-version: '17'
           cache: gradle
       - name: Setup Android SDK packages
         run: |
-          sdkmanager --install "platforms;android-35" "build-tools;35.0.0" || true
+          sdkmanager --install "platforms;android-36" "build-tools;36.0.0"
           yes | sdkmanager --licenses || true
       - name: Run unit-test shard ${{ matrix.shard }}
         env:
@@ -63,21 +72,22 @@ jobs:
           SHARDS: 6
         run: |
           chmod +x ./gradlew
-          FILTERS=$(python3 - <<'EOF'
+          readarray -t FILTERS < <(python3 - <<'EOF'
           import glob, hashlib, os
           shard = int(os.environ['SHARD'])
           shards = int(os.environ['SHARDS'])
-          classes = []
           for path in sorted(glob.glob('app/src/test/java/com/takeone/studio/*Test.java')):
               cls = 'com.takeone.studio.' + os.path.basename(path)[:-5]
               if int(hashlib.md5(cls.encode()).hexdigest(), 16) % shards == shard:
-                  classes.append(cls)
-          print(' '.join('--tests ' + c for c in classes))
+                  print('--tests')
+                  print(cls)
           EOF
           )
-          if [ -z "$FILTERS" ]; then FILTERS="--tests com.takeone.studio.DspTest"; fi
+          if [ "${#FILTERS[@]}" -eq 0 ]; then
+            FILTERS=(--tests com.takeone.studio.DspTest)
+          fi
           for i in 1 2 3; do
-            if eval ./gradlew testDebugUnitTest $FILTERS --stacktrace; then
+            if ./gradlew testDebugUnitTest "${FILTERS[@]}" --stacktrace; then
               echo "shard $SHARD passed on attempt $i"; exit 0
             fi
             echo "shard $SHARD failed on attempt $i; retrying"
@@ -86,25 +96,28 @@ jobs:
           exit 1
       - name: Upload shard reports
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: unit-reports-shard-${{ matrix.shard }}
           path: app/build/reports/tests/testDebugUnitTest/
           if-no-files-found: ignore
+          retention-days: 14
 
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
         with:
           distribution: temurin
           java-version: '17'
           cache: gradle
       - name: Setup Android SDK packages
         run: |
-          sdkmanager --install "platforms;android-35" "build-tools;35.0.0" || true
+          sdkmanager --install "platforms;android-36" "build-tools;36.0.0"
           yes | sdkmanager --licenses || true
       - name: Run lint
         run: |
@@ -114,8 +127,12 @@ jobs:
         if: failure()
         run: |
           python3 - <<'EOF'
-          import xml.etree.ElementTree as ET
-          t = ET.parse('app/build/reports/lint-results-debug.xml')
+          import os, sys, xml.etree.ElementTree as ET
+          path = 'app/build/reports/lint-results-debug.xml'
+          if not os.path.exists(path):
+              print(f'Lint report not found at {path}; skipping lint error summary.')
+              sys.exit(0)
+          t = ET.parse(path)
           for issue in t.getroot().iter('issue'):
               if issue.get('severity') == 'Error':
                   print(issue.get('id'), '|', issue.get('message', '')[:160])
@@ -124,27 +141,31 @@ jobs:
           EOF
       - name: Upload lint report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: lint-report
           path: |
             app/build/reports/lint-results-debug.html
             app/build/reports/lint-results-debug.xml
           if-no-files-found: ignore
+          retention-days: 14
 
   device-tests:
     if: github.event_name == 'workflow_dispatch' && inputs.device_tests
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
         with:
           distribution: temurin
           java-version: '17'
           cache: gradle
       - name: Setup Android SDK packages
         run: |
-          sdkmanager --install "platform-tools" "platforms;android-35" "build-tools;35.0.0" || true
+          sdkmanager --install "platform-tools" "platforms;android-36" "build-tools;36.0.0"
           yes | sdkmanager --licenses || true
       - name: Enable KVM
         run: |
@@ -152,7 +173,7 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
       - name: Run instrumentation tests on emulator
-        uses: reactivecircus/android-emulator-runner@v2
+        uses: reactivecircus/android-emulator-runner@8c07710601c4b0e50139034f86054e4b09abf601 # v2.33.0
         with:
           api-level: 35
           target: aosp_atd
@@ -187,8 +208,9 @@ jobs:
           EOF
       - name: Upload instrumentation reports
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: device-test-reports
           path: app/build/outputs/androidTest-results/connected/
           if-no-files-found: ignore
+          retention-days: 14

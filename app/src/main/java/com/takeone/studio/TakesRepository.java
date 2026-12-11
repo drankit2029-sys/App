@@ -531,6 +531,7 @@ public final class TakesRepository {
             rows = db.takes().allOrdered();
         } catch (Exception ignored) {}
         List<Runnable> queued;
+        final int count;
         synchronized (TakesRepository.class) {
             // A4-06: the DB load runs on the IO executor while a save or an
             // import can already have called addRecording()/addTake() on
@@ -563,8 +564,9 @@ public final class TakesRepository {
             }
             ensureNextIdAtLeast(max + 1);
             sortByTimestampDesc();
+            count = TAKES.size();
         }
-        CrashLog.breadcrumb(app, "repo rows=" + TAKES.size());
+        CrashLog.breadcrumb(app, "repo rows=" + count);
         // Sweep active conversion sidecars BEFORE reconcile() so .float32/
         // master sweeping inside reconcile() sees all active conversion jobs
         // loaded from .job sidecars on cold start.
@@ -584,7 +586,12 @@ public final class TakesRepository {
             // A poisoned disk state (truncated files, I/O errors) must never
             // take the app down on every launch: degrade to whatever loaded
             // from the database and still signal ready so the UI can open.
-            android.util.Log.w("TakesRepository", "reconcile failed", e);
+            if (BuildConfig.DEBUG) {
+                android.util.Log.w("TakesRepository", "reconcile failed", e);
+            } else {
+                android.util.Log.w("TakesRepository",
+                        "reconcile failed (" + e.getClass().getSimpleName() + ")");
+            }
             CrashLog.breadcrumb(app, "reconcile FAILED: " + e);
         }
         lastReconcile = rr;
@@ -712,16 +719,17 @@ public final class TakesRepository {
         }
         if (targetId <= 0) return false;
         synchronized (TakesRepository.class) {
-            return deleteImmediateForReplaceLocked(targetId);
+            return deleteImmediateForReplaceLocked(targetId, true);
         }
     }
 
-    private static boolean deleteImmediateForReplaceLocked(long targetId) {
+    private static boolean deleteImmediateForReplaceLocked(long targetId,
+                                                           boolean removeFloatMaster) {
         if (targetId <= 0) return false;
         for (int i = 0; i < TAKES.size(); i++) {
             if (TAKES.get(i).id == targetId) {
                 Take t = TAKES.remove(i);
-                deleteBackingFile(t);
+                deleteBackingFile(t, removeFloatMaster);
                 deleteAsync(targetId);
                 fireChanged();
                 return true;
@@ -733,7 +741,7 @@ public final class TakesRepository {
     /**
      * Replaces an existing recording in-place while preserving its unique
      * immutable ID ({@code originalId}) so all ID-linked state (32-bit float
-     * master, first-recording entitlement, etc.) remains unbroken.
+     * master, metadata, etc.) remains unbroken.
      */
     public static Take replaceRecording(long originalId,
                                         File saved,
@@ -744,9 +752,12 @@ public final class TakesRepository {
         if (targetId < 0) {
             targetId = ConversionJobs.cancelForReplace(app, targetId);
         }
+        // Preserve any companion 32-bit float master (e.g. already adopted on the
+        // inline StreamingEncoder fast path) unless the replacement itself is WAV32.
+        boolean removeFloatMaster = AudioImporter.isNativeFloatWav(saved);
         synchronized (TakesRepository.class) {
             if (targetId > 0) {
-                deleteImmediateForReplaceLocked(targetId);
+                deleteImmediateForReplaceLocked(targetId, removeFloatMaster);
             }
             long finalId = targetId > 0 ? targetId : allocateId();
             return addRecordingWithId(finalId, saved, durationMs, title, format);
@@ -832,6 +843,9 @@ public final class TakesRepository {
         try {
             File dir = oldFile.getParentFile();
             if (dir == null) return oldFile;
+            String dirCanonical = dir.getCanonicalPath();
+            String dirPrefix = dirCanonical.endsWith(File.separator)
+                    ? dirCanonical : dirCanonical + File.separator;
             String oldName = oldFile.getName();
             String ext = "";
             int dot = oldName.lastIndexOf('.');
@@ -840,12 +854,16 @@ public final class TakesRepository {
             }
             String cleanBase = RecordingEngine.sanitize(cleanTitle)
                     .replaceAll("[\\\\/:*?\"<>|]", "_")
+                    .replace("..", "_")
                     .replace(' ', '_')
                     .trim();
             if (cleanBase.isEmpty()) {
                 cleanBase = "Take_" + takeId;
             }
             File target = new File(dir, cleanBase + ext);
+            if (!target.getCanonicalPath().startsWith(dirPrefix)) {
+                return oldFile;
+            }
             if (target.getAbsolutePath().equals(oldFile.getAbsolutePath())) {
                 return oldFile;
             }
@@ -853,9 +871,15 @@ public final class TakesRepository {
             while (target.exists()
                     && !target.getAbsolutePath().equals(oldFile.getAbsolutePath())) {
                 target = new File(dir, cleanBase + " (" + suffix + ")" + ext);
+                if (!target.getCanonicalPath().startsWith(dirPrefix)) {
+                    return oldFile;
+                }
                 suffix++;
             }
             if (target.getAbsolutePath().equals(oldFile.getAbsolutePath())) {
+                return oldFile;
+            }
+            if (!target.getCanonicalPath().startsWith(dirPrefix)) {
                 return oldFile;
             }
             if (oldFile.renameTo(target)) {
@@ -1061,12 +1085,18 @@ public final class TakesRepository {
     }
 
     private static void deleteBackingFile(Take t) {
+        deleteBackingFile(t, true);
+    }
+
+    private static void deleteBackingFile(Take t, boolean removeFloatMaster) {
         if (t.filePath != null) {
             File f = new File(t.filePath);
             // noinspection ResultOfMethodCallIgnored
             f.delete();
             deletePeaksSidecar(f);
-            deleteFloatMaster(t.id, f);
+            if (removeFloatMaster) {
+                deleteFloatMaster(t.id, f);
+            }
         }
     }
 

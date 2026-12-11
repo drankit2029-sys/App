@@ -12,9 +12,11 @@ import androidx.test.core.app.ApplicationProvider;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
+import org.robolectric.Shadows;
 import org.robolectric.annotation.Config;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.OutputStreamWriter;
 import java.util.zip.ZipEntry;
@@ -22,7 +24,8 @@ import java.util.zip.ZipOutputStream;
 
 /**
  * Script import: plain text passthrough, minimal .docx extraction with
- * paragraph breaks, and graceful failure on garbage.
+ * paragraph breaks, content://-only scheme enforcement, and graceful failure
+ * on garbage.
  */
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 34)
@@ -30,6 +33,13 @@ public class ScriptImporterTest {
 
     private Context ctx() {
         return ApplicationProvider.getApplicationContext();
+    }
+
+    private Uri contentUriFor(File f) throws Exception {
+        Uri uri = Uri.parse("content://com.takeone.studio.test/" + f.getName());
+        Shadows.shadowOf(ctx().getContentResolver())
+                .registerInputStream(uri, new FileInputStream(f));
+        return uri;
     }
 
     private File scratch(String name, String content) throws Exception {
@@ -45,10 +55,19 @@ public class ScriptImporterTest {
     }
 
     @Test
+    public void fileSchemeIsRejected() throws Exception {
+        File f = scratch("blocked.txt", "hello world");
+        ScriptImporter.Result r =
+                ScriptImporter.read(ctx(), Uri.fromFile(f));
+        assertFalse(r.ok());
+        assertEquals("unsupported file source", r.error);
+    }
+
+    @Test
     public void plainTextPassesThrough() throws Exception {
         File f = scratch("script.txt", "hello world\nsecond line");
         ScriptImporter.Result r =
-                ScriptImporter.read(ctx(), Uri.fromFile(f));
+                ScriptImporter.read(ctx(), contentUriFor(f));
         assertTrue("ok=" + r.error, r.ok());
         assertFalse(r.docx);
         assertEquals("hello world\nsecond line", r.text);
@@ -59,7 +78,7 @@ public class ScriptImporterTest {
         // Shorter than the 4-byte sniff header: nothing may be lost.
         File f = scratch("tiny.txt", "hi");
         ScriptImporter.Result r =
-                ScriptImporter.read(ctx(), Uri.fromFile(f));
+                ScriptImporter.read(ctx(), contentUriFor(f));
         assertTrue("ok=" + r.error, r.ok());
         assertEquals("hi", r.text);
     }
@@ -68,17 +87,14 @@ public class ScriptImporterTest {
     public void blankFileIsNotOk() throws Exception {
         File f = scratch("blank.txt", "   \n\n  ");
         ScriptImporter.Result r =
-                ScriptImporter.read(ctx(), Uri.fromFile(f));
+                ScriptImporter.read(ctx(), contentUriFor(f));
         assertFalse(r.ok());
     }
 
     @Test
     public void missingFileFailsGracefully() {
-        File f = new File(ctx().getCacheDir(), "nope-missing.txt");
-        // noinspection ResultOfMethodCallIgnored
-        f.delete();
-        ScriptImporter.Result r =
-                ScriptImporter.read(ctx(), Uri.fromFile(f));
+        Uri missing = Uri.parse("content://com.takeone.studio.test/nope-missing.txt");
+        ScriptImporter.Result r = ScriptImporter.read(ctx(), missing);
         assertFalse(r.ok());
         assertTrue(r.error != null && !r.error.isEmpty());
     }
@@ -100,7 +116,7 @@ public class ScriptImporterTest {
             zip.close();
         }
         ScriptImporter.Result r =
-                ScriptImporter.read(ctx(), Uri.fromFile(f));
+                ScriptImporter.read(ctx(), contentUriFor(f));
         assertTrue("ok=" + r.error, r.ok());
         assertTrue(r.docx);
         assertTrue("text=" + r.text, r.text.contains("Hello world"));
@@ -127,14 +143,15 @@ public class ScriptImporterTest {
             zip.close();
         }
         ScriptImporter.Result r =
-                ScriptImporter.read(ctx(), Uri.fromFile(f));
+                ScriptImporter.read(ctx(), contentUriFor(f));
         assertTrue("ok=" + r.error, r.ok());
         assertTrue("blank paragraph collapsed: " + r.text,
                 r.text.contains("First\n\nThird"));
     }
 
     @Test
-    public void zipWithoutDocumentFailsGracefully() throws Exception {        File f = new File(ctx().getCacheDir(), "empty.docx");
+    public void zipWithoutDocumentFailsGracefully() throws Exception {
+        File f = new File(ctx().getCacheDir(), "empty.docx");
         ZipOutputStream zip = new ZipOutputStream(new FileOutputStream(f));
         try {
             zip.putNextEntry(new ZipEntry("other.txt"));
@@ -144,7 +161,7 @@ public class ScriptImporterTest {
             zip.close();
         }
         ScriptImporter.Result r =
-                ScriptImporter.read(ctx(), Uri.fromFile(f));
+                ScriptImporter.read(ctx(), contentUriFor(f));
         assertFalse(r.ok());
         assertTrue(r.docx);
     }

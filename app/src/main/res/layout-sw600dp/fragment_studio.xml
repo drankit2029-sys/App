@@ -73,6 +73,7 @@
                 android:minHeight="48dp"
                 android:gravity="center_vertical"
                 android:layout_marginTop="1dp"
+                android:background="@drawable/ripple_pill_20"
                 android:clickable="true"
                 android:ellipsize="end"
                 android:focusable="true"
@@ -208,9 +209,9 @@
         android:id="@+id/telePanel"
         android:layout_width="match_parent"
         android:layout_height="0dp"
-        android:layout_marginLeft="16dp"
+        android:layout_marginStart="16dp"
         android:layout_marginTop="10dp"
-        android:layout_marginRight="16dp"
+        android:layout_marginEnd="16dp"
         android:layout_weight="1"
         android:background="@drawable/bg_panel_studio"
         android:clipChildren="true"
@@ -225,8 +226,8 @@
             android:layout_width="match_parent"
             android:layout_height="32dp"
             android:layout_gravity="bottom"
-            android:layout_marginLeft="1dp"
-            android:layout_marginRight="1dp"
+            android:layout_marginStart="1dp"
+            android:layout_marginEnd="1dp"
             android:layout_marginBottom="1dp"
             android:background="@drawable/bg_tele_fade_bottom"
             android:clickable="false"
@@ -388,9 +389,9 @@
         android:id="@+id/fxPanel"
         android:layout_width="match_parent"
         android:layout_height="0dp"
-        android:layout_marginLeft="16dp"
+        android:layout_marginStart="16dp"
         android:layout_marginTop="10dp"
-        android:layout_marginRight="16dp"
+        android:layout_marginEnd="16dp"
         android:layout_weight="1"
         android:background="@drawable/bg_panel_studio"
         android:clipChildren="true"
@@ -591,9 +592,9 @@
         android:id="@+id/recStrip"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginLeft="16dp"
+        android:layout_marginStart="16dp"
         android:layout_marginTop="10dp"
-        android:layout_marginRight="16dp"
+        android:layout_marginEnd="16dp"
         android:background="@drawable/bg_panel_studio"
         android:gravity="center_vertical"
         android:orientation="horizontal"
@@ -661,6 +662,7 @@
 
                     <TextView
                         android:id="@+id/btnPreviewPlay"
+                        android:focusable="true"
                         android:layout_width="wrap_content"
                         android:layout_height="48dp"
                         android:background="@drawable/bg_chip"
@@ -678,6 +680,7 @@
 
                     <TextView
                         android:id="@+id/btnSelectRange"
+                        android:focusable="true"
                         android:layout_width="wrap_content"
                         android:layout_height="48dp"
                         android:layout_marginStart="6dp"
@@ -696,6 +699,7 @@
 
                     <TextView
                         android:id="@+id/btnReplaceSeg"
+                        android:focusable="true"
                         android:layout_width="wrap_content"
                         android:layout_height="48dp"
                         android:layout_marginStart="6dp"
@@ -714,6 +718,7 @@
 
                     <TextView
                         android:id="@+id/btnTrimCrop"
+                        android:focusable="true"
                         android:layout_width="wrap_content"
                         android:layout_height="48dp"
                         android:layout_marginStart="6dp"
@@ -738,6 +743,7 @@
 
                     <TextView
                         android:id="@+id/btnDspFx"
+                        android:focusable="true"
                         android:layout_width="wrap_content"
                         android:layout_height="48dp"
                         android:layout_marginStart="6dp"
@@ -756,6 +762,7 @@
 
                     <TextView
                         android:id="@+id/btnEditUndo"
+                        android:focusable="true"
                         android:contentDescription="@string/a11y_edit_undo"
                         android:layout_width="wrap_content"
                         android:layout_height="48dp"
@@ -775,6 +782,7 @@
 
                     <TextView
                         android:id="@+id/btnEditRedo"
+                        android:focusable="true"
                         android:contentDescription="@string/a11y_edit_redo"
                         android:layout_width="wrap_content"
                         android:layout_height="48dp"

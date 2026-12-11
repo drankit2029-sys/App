@@ -114,6 +114,7 @@ public class TakesAdapter extends RecyclerView.Adapter<TakesAdapter.Vh> {
     public TakesAdapter(Listener listener) {
         this.listener = listener;
         setHasStableIds(true);
+        setStateRestorationPolicy(StateRestorationPolicy.PREVENT_WHEN_EMPTY);
     }
 
     @Override
@@ -934,9 +935,11 @@ public class TakesAdapter extends RecyclerView.Adapter<TakesAdapter.Vh> {
                     h.convProgress.setProgress(t.convProgress);
                 }
             } else {
-                h.meta.setText(h.itemView.getContext().getString(
+                Context ctx = h.itemView.getContext();
+                h.meta.setText(ctx.getString(
                         R.string.take_meta_dot_fmt,
-                        Take.formatDuration(t.durationMs), t.dateLabel));
+                        Take.formatDuration(t.durationMs),
+                        Take.formatDate(ctx, t.timestamp)));
             }
             h.formatBadge.setVisibility(hasFormat ? View.VISIBLE : View.GONE);
             h.formatBadge.setText(hasFormat ? t.format : "");
@@ -1062,9 +1065,11 @@ public class TakesAdapter extends RecyclerView.Adapter<TakesAdapter.Vh> {
             h.meta.setText(h.itemView.getContext().getString(
                     R.string.conv_card_status, t.convFormat, t.convProgress));
         } else {
-            String meta = Take.formatDuration(t.durationMs)
-                    + "  •  " + t.dateLabel;
-            h.meta.setText(meta);
+            Context ctx = h.itemView.getContext();
+            h.meta.setText(ctx.getString(
+                    R.string.take_meta_dot_fmt,
+                    Take.formatDuration(t.durationMs),
+                    Take.formatDate(ctx, t.timestamp)));
         }
         h.formatBadge.setVisibility(hasFormat ? View.VISIBLE : View.GONE);
         h.formatBadge.setText(hasFormat ? t.format : "");
@@ -1174,9 +1179,11 @@ public class TakesAdapter extends RecyclerView.Adapter<TakesAdapter.Vh> {
         h.scrubber.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar s, int progress, boolean fromUser) {
-                if (fromUser && h.tracking) {
-                    long pos = t.durationMs * progress / SCRUB_MAX;
-                    h.curTime.setText(Take.formatDuration(pos));
+                if (!fromUser) return;
+                long pos = t.durationMs * progress / SCRUB_MAX;
+                h.curTime.setText(Take.formatDuration(pos));
+                if (!h.tracking) {
+                    listener.onSeek(t, pos);
                 }
             }
 
@@ -1278,9 +1285,9 @@ public class TakesAdapter extends RecyclerView.Adapter<TakesAdapter.Vh> {
         ViewGroup.LayoutParams rootLp = h.cardRoot.getLayoutParams();
         if (rootLp instanceof ViewGroup.MarginLayoutParams) {
             ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) rootLp;
-            if (mlp.leftMargin != marginH || mlp.rightMargin != marginH) {
-                mlp.leftMargin = marginH;
-                mlp.rightMargin = marginH;
+            if (mlp.getMarginStart() != marginH || mlp.getMarginEnd() != marginH) {
+                mlp.setMarginStart(marginH);
+                mlp.setMarginEnd(marginH);
                 h.cardRoot.setLayoutParams(mlp);
             }
         }

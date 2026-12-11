@@ -4,6 +4,7 @@ import android.media.MediaCodec;
 import android.media.MediaFormat;
 import android.media.MediaMuxer;
 import android.os.SystemClock;
+import android.util.Log;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -167,6 +168,7 @@ public final class StreamingEncoder {
         if (!failed) {
             failed = true;
             failure = why;
+            stopRequested = true;
         }
     }
 
@@ -266,8 +268,8 @@ public final class StreamingEncoder {
                                     .CodecProfileLevel.AACObjectLC);
                     break;
             }
-        } catch (Exception e) {
-            fail(e.toString());
+        } catch (Throwable t) {
+            fail(t.toString());
         }
     }
 
@@ -315,8 +317,9 @@ public final class StreamingEncoder {
                 java.nio.ShortBuffer sb = w24 ? null : ByteBuffer.wrap(out)
                         .order(ByteOrder.LITTLE_ENDIAN).asShortBuffer();
                 long done = 0;
-                while (!stopRequested) {
+                while (!stopRequested && !failed) {
                     long avail = availableFrames();
+                    if (failed) break;
                     framesSeen = Math.max(framesSeen, avail);
                     if (done >= avail) {
                         if (finishing) break;
@@ -344,7 +347,7 @@ public final class StreamingEncoder {
                     done += want;
                     framesEncoded = done;
                 }
-                if (stopRequested && !finishing) return;
+                if ((stopRequested && !finishing) || failed) return;
                 w.seek(0);
                 w.write(w24 ? Dsp.wav24Header(channels, sampleRate,
                                 done * channels * 3L)
@@ -371,8 +374,9 @@ public final class StreamingEncoder {
      */
     private void pumpWav32() {
         long done = 0;
-        while (!stopRequested) {
+        while (!stopRequested && !failed) {
             long avail = availableFrames();
+            if (failed) break;
             framesSeen = Math.max(framesSeen, avail);
             done = avail;
             framesEncoded = done;
@@ -431,6 +435,7 @@ public final class StreamingEncoder {
         byte[] in = new byte[pumpFrames * channels * 4];
         java.nio.FloatBuffer fb = ByteBuffer.wrap(in)
                 .order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
+        boolean loopCompleted = false;
         try {
             long done = 0;
             boolean inEos = false;
@@ -440,6 +445,7 @@ public final class StreamingEncoder {
                 if (stopRequested && !finishing) return;
                 if (!inEos) {
                     long avail = availableFrames();
+                    if (failed) break;
                     framesSeen = Math.max(framesSeen, avail);
                     long left = avail - done;
                     if (left <= 0) {
@@ -502,7 +508,7 @@ public final class StreamingEncoder {
                     outEos = true;
                 }
             }
-            finishedOk = !failed && mux.samples > 0;
+            loopCompleted = true;
         } finally {
             try {
                 r.close();
@@ -513,15 +519,21 @@ public final class StreamingEncoder {
             try {
                 enc.release();
             } catch (Exception ignored) {}
-            try {
-                if (mux.started && mux.samples > 0) muxer.stop();
-            } catch (Exception ignored) {}
+            if (mux.started && mux.samples > 0) {
+                try {
+                    muxer.stop();
+                } catch (Throwable t) {
+                    finishedOk = false;
+                    fail("muxer.stop: " + t);
+                }
+            }
             try {
                 muxer.release();
             } catch (Exception ignored) {}
         }
-        if (finishedOk && partFile.length() < 1024) {
-            finishedOk = false;
+        finishedOk = loopCompleted && !failed && mux.samples > 0
+                && partFile.length() >= 1024;
+        if (loopCompleted && !finishedOk && !failed) {
             fail("encode failed");
         }
     }
@@ -618,6 +630,7 @@ public final class StreamingEncoder {
                     if (stopRequested && !finishing) return;
                     if (!inEos) {
                         long avail = availableFrames();
+                        if (failed) break;
                         framesSeen = Math.max(framesSeen, avail);
                         long left = avail - done;
                         if (left <= 0) {
@@ -703,6 +716,8 @@ public final class StreamingEncoder {
                 } catch (Exception ignored) {}
             }
             out.flush();
+            out.close();
+            out = null;
             // STREAMINFO total_samples stays 0 on a streaming encode; patch it
             // now that every frame has been fed.
             try {
@@ -712,13 +727,18 @@ public final class StreamingEncoder {
                 } finally {
                     rr.close();
                 }
-            } catch (Exception ignored) {}
+            } catch (Exception e) {
+                Log.w("StreamingEncoder",
+                        "Failed to patch FLAC STREAMINFO totalSamples", e);
+            }
             ok = wroteInfo && partFile.length() > 1024;
             finishedOk = !failed && ok;
         } finally {
-            try {
-                out.close();
-            } catch (Exception ignored) {}
+            if (out != null) {
+                try {
+                    out.close();
+                } catch (Exception ignored) {}
+            }
             try {
                 enc.stop();
             } catch (Exception ignored) {}
@@ -836,6 +856,7 @@ public final class StreamingEncoder {
         long fed = 0;
         long nextOutPtsUs = 0L;
         boolean tailFlushed = false;
+        boolean loopCompleted = false;
         try {
             boolean inEos = false;
             boolean outEos = false;
@@ -843,6 +864,7 @@ public final class StreamingEncoder {
             while (!outEos) {
                 if (stopRequested && !finishing) return;
                 long avail = availableFrames();
+                if (failed) break;
                 framesSeen = Math.max(framesSeen, avail);
                 if (!inEos) {
                     boolean canRead = readAbs < avail;
@@ -1010,7 +1032,7 @@ public final class StreamingEncoder {
                     }
                 }
             }
-            finishedOk = !failed && samplesWritten > 0;
+            loopCompleted = true;
         } finally {
             try {
                 r.close();
@@ -1021,15 +1043,21 @@ public final class StreamingEncoder {
             try {
                 enc.release();
             } catch (Exception ignored) {}
-            try {
-                if (muxStarted && samplesWritten > 0) muxer.stop();
-            } catch (Exception ignored) {}
+            if (muxStarted && samplesWritten > 0) {
+                try {
+                    muxer.stop();
+                } catch (Throwable t) {
+                    finishedOk = false;
+                    fail("muxer.stop: " + t);
+                }
+            }
             try {
                 muxer.release();
             } catch (Exception ignored) {}
         }
-        if (finishedOk && partFile.length() < 512) {
-            finishedOk = false;
+        finishedOk = loopCompleted && !failed && samplesWritten > 0
+                && partFile.length() >= 512;
+        if (loopCompleted && !finishedOk && !failed) {
             fail("amr encode failed");
         }
     }

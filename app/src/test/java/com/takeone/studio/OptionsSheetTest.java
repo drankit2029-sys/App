@@ -94,11 +94,11 @@ public class OptionsSheetTest {
     }
 
     @Test
-    public void resultCompactsTitleToTwoWords() {
+    public void resultKeepsFullTitle() {
         Activity a = activity();
         OptionsSheet.showResult(a, true, "Unsupported audio format", null);
         Dialog d = latest();
-        assertEquals("Unsupported audio",
+        assertEquals("Unsupported audio format",
                 ((TextView) d.findViewById(R.id.resultTitle)).getText()
                         .toString());
         d.dismiss();

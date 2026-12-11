@@ -8,12 +8,14 @@ import android.util.DisplayMetrics;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewParent;
-import android.view.ViewTreeObserver;
 import android.view.Window;
 import android.view.WindowManager;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowInsetsCompat;
 
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
@@ -330,12 +332,15 @@ public final class PaneModalHelper {
         Context ctx = dialog.getContext();
         int screenWidth = resolveWindowWidth(ctx, activity);
         int screenHeight = resolveWindowHeight(ctx, activity);
+        Insets safeInsets = resolveSafeInsets(activity, w);
+        int safeWidth = Math.max(1, screenWidth - safeInsets.left - safeInsets.right);
 
         int marginTotalPx = dp(ctx, wide ? SINGLE_WIDE_MARGIN_TOTAL_DP : SINGLE_STD_MARGIN_TOTAL_DP);
         int maxWidthPx = dp(ctx, wide ? SINGLE_WIDE_MAX_WIDTH_DP : SINGLE_STD_MAX_WIDTH_DP);
-        int dialogWidth = Math.max(1, Math.min(screenWidth - marginTotalPx, maxWidthPx));
+        int dialogWidth = Math.max(1, Math.min(safeWidth - marginTotalPx, maxWidthPx));
+        int safeOffsetX = (safeInsets.left - safeInsets.right) / 2;
 
-        applyWindowLayoutAndMaxHeight(w, dialogWidth, 0, screenHeight);
+        applyWindowLayoutAndMaxHeight(w, dialogWidth, safeOffsetX, screenHeight);
     }
 
     private static void applyPaneCentering(@NonNull Dialog dialog,
@@ -352,6 +357,9 @@ public final class PaneModalHelper {
             return;
         }
 
+        Insets safeInsets = resolveSafeInsets(activity, w);
+        int safeWindowWidth = Math.max(1, windowWidth - safeInsets.left - safeInsets.right);
+
         int preferredMarginPx = dp(ctx, TWO_PANE_MARGIN_TOTAL_DP);
         int minMarginPx = dp(ctx, TWO_PANE_MIN_MARGIN_TOTAL_DP);
         int maxWidthPx = dp(ctx, wide ? TWO_PANE_WIDE_MAX_WIDTH_DP : TWO_PANE_STD_MAX_WIDTH_DP);
@@ -361,7 +369,7 @@ public final class PaneModalHelper {
 
         int preferredWidth = Math.min(Math.max(1, paneWidth - preferredMarginPx), maxWidthPx);
         int dialogWidth = Math.max(preferredWidth, comfortableFloorPx);
-        dialogWidth = Math.max(1, Math.min(dialogWidth, windowWidth - minMarginPx));
+        dialogWidth = Math.max(1, Math.min(dialogWidth, safeWindowWidth - minMarginPx));
 
         int[] paneLoc = new int[2];
         pane.getLocationInWindow(paneLoc);
@@ -371,8 +379,8 @@ public final class PaneModalHelper {
 
         int edgeMarginPx = minMarginPx / 2;
         int baseLeft = (windowWidth - dialogWidth) / 2;
-        int minLeft = edgeMarginPx;
-        int maxLeft = Math.max(minLeft, windowWidth - dialogWidth - edgeMarginPx);
+        int minLeft = safeInsets.left + edgeMarginPx;
+        int maxLeft = Math.max(minLeft, windowWidth - safeInsets.right - dialogWidth - edgeMarginPx);
         int clampedLeft = Math.max(minLeft, Math.min(maxLeft, baseLeft + rawDx));
 
         applyWindowLayoutAndMaxHeight(w, dialogWidth, clampedLeft - baseLeft, windowHeight);
@@ -395,34 +403,61 @@ public final class PaneModalHelper {
         View decor = w.getDecorView();
         if (decor != null) {
             decor.setPadding(0, 0, 0, 0);
-            if (screenHeight > 0) {
-                final int maxHeightPx = Math.max(1, Math.round(screenHeight * MAX_HEIGHT_FRACTION));
-                clampHeightIfNeeded(w, decor, dialogWidth, maxHeightPx);
-            }
+            clampHeightIfNeeded(w, decor, dialogWidth, screenHeight);
         }
     }
 
     private static void clampHeightIfNeeded(@NonNull final Window w,
                                             @NonNull final View decor,
                                             final int dialogWidth,
-                                            final int maxHeightPx) {
-        ViewTreeObserver vto = decor.getViewTreeObserver();
-        if (vto == null || !vto.isAlive()) return;
-        vto.addOnGlobalLayoutListener(new ViewTreeObserver.OnGlobalLayoutListener() {
-            @Override
-            public void onGlobalLayout() {
-                ViewTreeObserver current = decor.getViewTreeObserver();
-                if (current != null && current.isAlive()) {
-                    current.removeOnGlobalLayoutListener(this);
-                }
-                if (decor.getHeight() > maxHeightPx) {
-                    WindowManager.LayoutParams lp = w.getAttributes();
-                    if (lp != null && lp.height != maxHeightPx) {
-                        w.setLayout(dialogWidth, maxHeightPx);
-                    }
-                }
+                                            final int screenHeight) {
+        ViewCompat.setOnApplyWindowInsetsListener(decor, (v, insets) -> {
+            Insets safeBars = insets.getInsets(
+                    WindowInsetsCompat.Type.systemBars()
+                            | WindowInsetsCompat.Type.displayCutout());
+            Insets ime = insets.getInsets(WindowInsetsCompat.Type.ime());
+            int hostHeight = screenHeight > 0
+                    ? screenHeight
+                    : v.getResources().getDisplayMetrics().heightPixels;
+            int availableHeight = Math.max(1,
+                    hostHeight - safeBars.top - Math.max(safeBars.bottom, ime.bottom));
+            int maxCap = Math.max(1, Math.round(availableHeight * 0.92f));
+            v.measure(
+                    View.MeasureSpec.makeMeasureSpec(dialogWidth, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+            int desiredHeight = v.getMeasuredHeight();
+            int clampedHeight = desiredHeight > 0
+                    ? Math.min(desiredHeight, maxCap)
+                    : maxCap;
+            int targetHeight = (desiredHeight > 0 && desiredHeight <= maxCap)
+                    ? WindowManager.LayoutParams.WRAP_CONTENT
+                    : clampedHeight;
+            WindowManager.LayoutParams lp = w.getAttributes();
+            if (lp != null && lp.height != targetHeight) {
+                w.setLayout(dialogWidth, targetHeight);
             }
+            return insets;
         });
+        decor.post(() -> ViewCompat.requestApplyInsets(decor));
+    }
+
+    @NonNull
+    private static Insets resolveSafeInsets(@Nullable Activity activity,
+                                            @Nullable Window fallbackWindow) {
+        View decorView = (activity != null && activity.getWindow() != null)
+                ? activity.getWindow().getDecorView() : null;
+        if (decorView == null && fallbackWindow != null) {
+            decorView = fallbackWindow.getDecorView();
+        }
+        if (decorView != null) {
+            WindowInsetsCompat rootInsets = ViewCompat.getRootWindowInsets(decorView);
+            if (rootInsets != null) {
+                return rootInsets.getInsets(
+                        WindowInsetsCompat.Type.systemBars()
+                                | WindowInsetsCompat.Type.displayCutout());
+            }
+        }
+        return Insets.NONE;
     }
 
     private static int resolveWindowWidth(@NonNull Context ctx, @Nullable Activity activity) {

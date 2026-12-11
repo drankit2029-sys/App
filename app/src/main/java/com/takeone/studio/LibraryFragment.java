@@ -68,6 +68,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
+import java.text.Collator;
 import java.util.Locale;
 import java.util.Set;
 
@@ -199,6 +200,7 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
     private Filter[] chipFilters;
 
     private String query = "";
+    private String rawQuery = "";
     private Filter filter = Filter.ALL;
     private Sort sort = Sort.NEWEST;
     private List<Take> visible = new ArrayList<>();
@@ -234,28 +236,80 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
     private long simBase = 0;
     private long simStartedAt = 0;
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private final Handler completionHandler = new Handler(Looper.getMainLooper());
+    private Dialog activeEditProgressDialog;
+    private Dialog activeConvertingShareDialog;
+    private ConversionJobs.Listener activeConvertingShareListener;
+    private Dialog activeRenameDialog;
+    private boolean dismissingForDestroy = false;
+    private Dialog activeTransientModal;
+    private boolean sortDialogOpen = false;
+    private boolean exportDialogOpen = false;
+    private long exportDialogTakeId = -1L;
+    private boolean exportDialogBulk = false;
+    private boolean privacyDialogOpen = false;
+    private long convShareTakeId = -1L;
+    private long deleteConfirmTakeId = -1L;
+    private boolean deleteConfirmBulk = false;
+    private long cancelConvTakeId = -1L;
+    private long pendingRenameTakeId = -1L;
+    private String pendingRenameDraft;
+    private long restoredExpandedId = -1L;
+    private long restoredPlayingId = -1L;
+    private boolean restoredPlayPaused = false;
+    private long restoredPlayPosMs = 0L;
+    private boolean wasPlayingBeforeBackground = false;
 
     private BroadcastReceiver convReceiver;
 
     private long lastBackPress = 0;
 
+    private static final String STATE_PENDING_EXPORT_TAKE_IDS = "pending_export_take_ids";
     private ActivityResultLauncher<Uri> openTreeLauncher;
     private ActivityResultLauncher<String[]> openImportLauncher;
     private List<Take> pendingExportTakes;
+    private long[] pendingExportTakeIds;
 
     @Override
     public void onCreate(@Nullable Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (savedInstanceState != null) {
+            pendingExportTakeIds = savedInstanceState.getLongArray(STATE_PENDING_EXPORT_TAKE_IDS);
+            restoredExpandedId = savedInstanceState.getLong("lib_expanded_id", -1L);
+            restoredPlayingId = savedInstanceState.getLong("lib_playing_id", -1L);
+            restoredPlayPaused = savedInstanceState.getBoolean("lib_play_paused", false);
+            restoredPlayPosMs = savedInstanceState.getLong("lib_play_pos_ms", 0L);
+            pendingRenameTakeId = savedInstanceState.getLong("lib_rename_id", -1L);
+            pendingRenameDraft = savedInstanceState.getString("lib_rename_draft", null);
+            sortDialogOpen = savedInstanceState.getBoolean("lib_sort_dialog_open", false);
+            exportDialogOpen = savedInstanceState.getBoolean("lib_export_dialog_open", false);
+            exportDialogTakeId = savedInstanceState.getLong("lib_export_take_id", -1L);
+            exportDialogBulk = savedInstanceState.getBoolean("lib_export_bulk", false);
+            privacyDialogOpen = savedInstanceState.getBoolean("lib_privacy_dialog_open", false);
+            convShareTakeId = savedInstanceState.getLong("lib_conv_share_take_id", -1L);
+            deleteConfirmTakeId = savedInstanceState.getLong("lib_delete_confirm_take_id", -1L);
+            deleteConfirmBulk = savedInstanceState.getBoolean("lib_delete_confirm_bulk", false);
+            cancelConvTakeId = savedInstanceState.getLong("lib_cancel_conv_take_id", -1L);
+        }
         openTreeLauncher = registerForActivityResult(
                 new ActivityResultContracts.OpenDocumentTree(), uri -> {
                     List<Take> takes = pendingExportTakes;
+                    long[] savedIds = pendingExportTakeIds;
                     pendingExportTakes = null;
-                    if (uri == null || takes == null || takes.isEmpty()) return;
-                    try {
-                        requireContext().getContentResolver().takePersistableUriPermission(
-                                uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
-                                        | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
-                    } catch (Exception ignored) {}
+                    pendingExportTakeIds = null;
+                    if (uri == null) return;
+                    if (takes == null && savedIds != null && savedIds.length > 0) {
+                        Set<Long> idSet = new HashSet<>(savedIds.length);
+                        for (long id : savedIds) idSet.add(id);
+                        List<Take> resolved = new ArrayList<>();
+                        for (Take t : TakesRepository.all()) {
+                            if (t != null && idSet.contains(t.id) && t.hasFile()) {
+                                resolved.add(t);
+                            }
+                        }
+                        takes = resolved;
+                    }
+                    if (takes == null || takes.isEmpty()) return;
                     exportTakesToFolder(takes, uri);
                 });
         openImportLauncher = registerForActivityResult(
@@ -340,6 +394,21 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         }
 
         adapter = new TakesAdapter(this);
+        if (savedInstanceState != null) {
+            restoredExpandedId = savedInstanceState.getLong("lib_expanded_id", restoredExpandedId);
+            if (restoredPlayingId == -1L) {
+                restoredPlayingId = savedInstanceState.getLong("lib_playing_id", -1L);
+                restoredPlayPaused = savedInstanceState.getBoolean("lib_play_paused", false);
+                restoredPlayPosMs = savedInstanceState.getLong("lib_play_pos_ms", 0L);
+            }
+            if (pendingRenameTakeId == -1L) {
+                pendingRenameTakeId = savedInstanceState.getLong("lib_rename_id", -1L);
+                pendingRenameDraft = savedInstanceState.getString("lib_rename_draft", null);
+            }
+        }
+        if (restoredExpandedId != -1L) {
+            adapter.setExpandedId(restoredExpandedId);
+        }
         list.setLayoutManager(new LinearLayoutManager(requireContext()));
         // Disable harsh change-flash animations while preserving smooth list behavior.
         RecyclerView.ItemAnimator itemAnimator = list.getItemAnimator();
@@ -350,21 +419,24 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         Activity host = getActivity();
         boolean isTwoPaneHost = host instanceof MainActivity && ((MainActivity) host).isTwoPane();
         if (isTwoPaneHost) {
-            list.setPadding(list.getPaddingLeft(), list.getPaddingTop(),
-                    list.getPaddingRight(), Math.round(dp(28f)));
+            list.setPaddingRelative(list.getPaddingStart(), list.getPaddingTop(),
+                    list.getPaddingEnd(), Math.round(dp(28f)));
         }
         list.setClipToPadding(false);
         imeBottomInsetPx = 0;
         ViewCompat.setOnApplyWindowInsetsListener(list, (rv, insets) -> {
             Insets sysBars = insets.getInsets(WindowInsetsCompat.Type.systemBars());
             Insets ime = insets.getInsets(WindowInsetsCompat.Type.ime());
-            int bottomInset = Math.max(sysBars.bottom, ime.bottom);
-            imeBottomInsetPx = bottomInset;
             Activity act = getActivity();
+            View root = act != null ? act.findViewById(R.id.root) : null;
+            int rootPadBottom = root != null ? root.getPaddingBottom() : 0;
+            int extraIme = Math.max(0, ime.bottom - rootPadBottom);
+            int bottomInset = Math.max(sysBars.bottom, extraIme);
+            imeBottomInsetPx = bottomInset;
             boolean twoPaneNow = act instanceof MainActivity && ((MainActivity) act).isTwoPane();
             int baseBottom = twoPaneNow ? Math.round(dp(28f)) : defaultListBottomPadPx;
-            rv.setPadding(rv.getPaddingLeft(), rv.getPaddingTop(),
-                    rv.getPaddingRight(), baseBottom + bottomInset);
+            rv.setPaddingRelative(rv.getPaddingStart(), rv.getPaddingTop(),
+                    rv.getPaddingEnd(), baseBottom + bottomInset);
             boolean imeVis = insets.isVisible(WindowInsetsCompat.Type.ime());
             if (act instanceof MainActivity) {
                 ((MainActivity) act).setImeVisible(imeVis);
@@ -379,27 +451,7 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         selCloseView = v.findViewById(R.id.selClose);
         searchToggleView.setOnClickListener(view -> toggleSearch());
         sortBtnView.setOnClickListener(this::showSortMenu);
-        infoBtnView.setOnClickListener(btn -> {
-            Activity act = getActivity();
-            if (act == null || act.isFinishing() || act.isDestroyed()) return;
-            AdMobManager ads = AdMobManager.get(act);
-            OptionsSheet.setAnchorView(getView());
-            boolean showUmpOptions = ads.isPrivacyOptionsRequired();
-            OptionsSheet.showInfo(act,
-                    getString(R.string.privacy_title),
-                    getString(R.string.privacy_body),
-                    getString(R.string.privacy_policy_link_label),
-                    getString(R.string.privacy_policy_url),
-                    showUmpOptions,
-                    getString(R.string.privacy_options),
-                    showUmpOptions ? (b -> ads.showPrivacyOptionsForm(act, ok -> {
-                        if (!ok && isAdded()) {
-                            android.widget.Toast.makeText(act,
-                                    R.string.privacy_options_unavailable,
-                                    android.widget.Toast.LENGTH_SHORT).show();
-                        }
-                    })) : null);
-        });
+        infoBtnView.setOnClickListener(btn -> showPrivacyInfoDialog());
         View importBtn = v.findViewById(R.id.importBtn);
         importBtnView = importBtn;
         if (importBtn != null) {
@@ -453,7 +505,8 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         searchInput.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int st, int c, int a) {}
             @Override public void onTextChanged(CharSequence s, int st, int b, int c) {
-                query = s.toString().trim().toLowerCase(Locale.ROOT);
+                rawQuery = s.toString();
+                query = rawQuery.trim().toLowerCase(Locale.getDefault());
                 animateSearchClear(!query.isEmpty());
                 refresh();
             }
@@ -522,13 +575,15 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
                     searchInput.setText(savedQuery);
                     searchInput.setSelection(savedQuery.length());
                 }
-                query = savedQuery.trim().toLowerCase(Locale.ROOT);
+                rawQuery = savedQuery;
+                query = savedQuery.trim().toLowerCase(Locale.getDefault());
                 if (searchClear != null) {
                     searchClear.setVisibility(query.isEmpty() ? View.GONE : View.VISIBLE);
                     searchClear.setAlpha(query.isEmpty() ? 0f : 1f);
                 }
             } else {
-                query = savedQuery.trim().toLowerCase(Locale.ROOT);
+                rawQuery = savedQuery;
+                query = savedQuery.trim().toLowerCase(Locale.getDefault());
             }
         }
 
@@ -548,7 +603,16 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         // NPE'd the whole process on the main thread.
         TakesRepository.init(requireContext());
         TakesRepository.onReady(() -> {
-            if (isAdded() && getView() != null) refresh();
+            if (isAdded() && getView() != null) {
+                if (restoredExpandedId != -1L && adapter != null && adapter.getExpandedId() == -1L) {
+                    adapter.setExpandedId(restoredExpandedId);
+                }
+                refresh();
+                restoredExpandedId = -1L;
+                maybeRestorePlayback();
+                maybeRestoreRenameDialog();
+                maybeRestoreTransientModal();
+            }
         });
     }
 
@@ -566,7 +630,10 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         super.onSaveInstanceState(outState);
         outState.putString("lib_filter", filter != null ? filter.name() : Filter.ALL.name());
         outState.putBoolean("lib_search_open", searchOpen);
-        outState.putString("lib_query", query != null ? query : "");
+        String savedRawQuery = (searchInput != null && searchInput.getText() != null)
+                ? searchInput.getText().toString()
+                : (rawQuery != null ? rawQuery : "");
+        outState.putString("lib_query", savedRawQuery);
         outState.putBoolean("lib_sel_mode", selectionMode);
         long[] ids = new long[selection.size()];
         int idx = 0;
@@ -574,6 +641,47 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
             if (id != null) ids[idx++] = id;
         }
         outState.putLongArray("lib_sel_ids", ids);
+        outState.putLong("lib_expanded_id", adapter != null ? adapter.getExpandedId() : restoredExpandedId);
+        long savePlayId = playingId != -1 ? playingId : restoredPlayingId;
+        if (savePlayId != -1L) {
+            boolean savePlayPaused = playingId != -1
+                    ? (playPaused && !wasPlayingBeforeBackground)
+                    : restoredPlayPaused;
+            long savePlayPosMs = playingId != -1
+                    ? currentPlaybackPositionMs()
+                    : restoredPlayPosMs;
+            outState.putLong("lib_playing_id", savePlayId);
+            outState.putBoolean("lib_play_paused", savePlayPaused);
+            outState.putLong("lib_play_pos_ms", Math.max(0L, savePlayPosMs));
+        }
+        if (pendingExportTakes != null && !pendingExportTakes.isEmpty()) {
+            long[] expIds = new long[pendingExportTakes.size()];
+            int expIdx = 0;
+            for (Take t : pendingExportTakes) {
+                if (t != null) expIds[expIdx++] = t.id;
+            }
+            if (expIdx < expIds.length) {
+                expIds = java.util.Arrays.copyOf(expIds, expIdx);
+            }
+            outState.putLongArray(STATE_PENDING_EXPORT_TAKE_IDS, expIds);
+        } else if (pendingExportTakeIds != null && pendingExportTakeIds.length > 0) {
+            outState.putLongArray(STATE_PENDING_EXPORT_TAKE_IDS, pendingExportTakeIds);
+        }
+        if (pendingRenameTakeId != -1L) {
+            outState.putLong("lib_rename_id", pendingRenameTakeId);
+            if (pendingRenameDraft != null) {
+                outState.putString("lib_rename_draft", pendingRenameDraft);
+            }
+        }
+        outState.putBoolean("lib_sort_dialog_open", sortDialogOpen);
+        outState.putBoolean("lib_export_dialog_open", exportDialogOpen);
+        outState.putLong("lib_export_take_id", exportDialogTakeId);
+        outState.putBoolean("lib_export_bulk", exportDialogBulk);
+        outState.putBoolean("lib_privacy_dialog_open", privacyDialogOpen);
+        outState.putLong("lib_conv_share_take_id", convShareTakeId);
+        outState.putLong("lib_delete_confirm_take_id", deleteConfirmTakeId);
+        outState.putBoolean("lib_delete_confirm_bulk", deleteConfirmBulk);
+        outState.putLong("lib_cancel_conv_take_id", cancelConvTakeId);
     }
 
     @Override
@@ -589,7 +697,10 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
             ads.bindLibraryAd(requireActivity(), libraryAdContainer,
                     selectionMode || isSearchOpen());
         }
+        wasPlayingBeforeBackground = false;
         refresh();
+        maybeRestorePlayback();
+        maybeRestoreRenameDialog();
         notifyHostBackStateChanged();
     }
 
@@ -753,6 +864,40 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
     @Override
     public void onDestroyView() {
         handler.removeCallbacksAndMessages(null);
+        if (activeEditProgressDialog != null) {
+            try {
+                activeEditProgressDialog.dismiss();
+            } catch (Exception ignored) {}
+            activeEditProgressDialog = null;
+        }
+        if (activeConvertingShareListener != null) {
+            try {
+                ConversionJobs.removeListener(activeConvertingShareListener);
+            } catch (Exception ignored) {}
+            activeConvertingShareListener = null;
+        }
+        if (activeRenameDialog != null) {
+            try {
+                activeRenameDialog.dismiss();
+            } catch (Exception ignored) {}
+            activeRenameDialog = null;
+        }
+        if (activeConvertingShareDialog != null || activeTransientModal != null) {
+            dismissingForDestroy = true;
+            if (activeConvertingShareDialog != null) {
+                try {
+                    activeConvertingShareDialog.dismiss();
+                } catch (Exception ignored) {}
+                activeConvertingShareDialog = null;
+            }
+            if (activeTransientModal != null) {
+                try {
+                    activeTransientModal.dismiss();
+                } catch (Exception ignored) {}
+                activeTransientModal = null;
+            }
+            dismissingForDestroy = false;
+        }
         structuralPending = false;
         View rootView = getView();
         if (rootView != null && rootLayoutListener != null) {
@@ -765,6 +910,11 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
             searchBarAnimator = null;
         }
         headerSwapToken++;
+        if (playingId != -1) {
+            restoredPlayingId = playingId;
+            restoredPlayPaused = playPaused && !wasPlayingBeforeBackground;
+            restoredPlayPosMs = currentPlaybackPositionMs();
+        }
         stopPlayback();
         if (getContext() != null) {
             AdMobManager.get(getContext()).onLibraryDestroyed();
@@ -910,8 +1060,8 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
                 && searchBar.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
             ViewGroup.MarginLayoutParams mlp =
                     (ViewGroup.MarginLayoutParams) searchBar.getLayoutParams();
-            mlp.leftMargin = sidePadPx;
-            mlp.rightMargin = sidePadPx;
+            mlp.setMarginStart(sidePadPx);
+            mlp.setMarginEnd(sidePadPx);
             searchBar.setLayoutParams(mlp);
         }
 
@@ -924,8 +1074,8 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
                 && libraryAdContainer.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
             ViewGroup.MarginLayoutParams mlp =
                     (ViewGroup.MarginLayoutParams) libraryAdContainer.getLayoutParams();
-            mlp.leftMargin = sidePadPx;
-            mlp.rightMargin = sidePadPx;
+            mlp.setMarginStart(sidePadPx);
+            mlp.setMarginEnd(sidePadPx);
             mlp.bottomMargin = computeLibraryAdBottomMarginPx(twoPane);
             libraryAdContainer.setLayoutParams(mlp);
         }
@@ -1249,8 +1399,230 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         }
     }
 
-    private void showSortMenu(View anchor) {
+    private void clearTransientModalFlags() {
+        sortDialogOpen = false;
+        exportDialogOpen = false;
+        exportDialogTakeId = -1L;
+        exportDialogBulk = false;
+        privacyDialogOpen = false;
+        convShareTakeId = -1L;
+        deleteConfirmTakeId = -1L;
+        deleteConfirmBulk = false;
+        cancelConvTakeId = -1L;
+    }
 
+    private void dismissActiveTransientModal() {
+        if (activeTransientModal != null) {
+            try {
+                activeTransientModal.dismiss();
+            } catch (Exception ignored) {}
+            activeTransientModal = null;
+        }
+    }
+
+    private Take findTakeForModalRestore(long takeId) {
+        Take t = TakesRepository.find(takeId);
+        if (t == null) t = findVisible(takeId);
+        if (t == null) {
+            for (Take c : convertingCards()) {
+                if (c != null && c.id == takeId) {
+                    return c;
+                }
+            }
+        }
+        return t;
+    }
+
+    private Dialog showTrackedConfirmDialog(String title, String message,
+                                            String confirmLabel, int iconRes,
+                                            boolean danger, Runnable onConfirm,
+                                            Runnable onUserDismiss) {
+        Context ctx = requireContext();
+        Dialog dialog = new Dialog(ctx, R.style.TakeOneCenterDialog);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        View root = LayoutInflater.from(ctx).inflate(R.layout.dialog_confirm, null);
+        dialog.setContentView(root);
+
+        ((TextView) root.findViewById(R.id.dialogTitle)).setText(title);
+        ((TextView) root.findViewById(R.id.dialogMessage)).setText(message);
+        ImageView icon = root.findViewById(R.id.dialogIcon);
+        icon.setImageResource(iconRes);
+        View iconBg = icon != null && icon.getParent() instanceof View
+                ? (View) icon.getParent() : null;
+
+        TextView cancel = root.findViewById(R.id.dialogCancel);
+        TextView confirm = root.findViewById(R.id.dialogConfirm);
+        cancel.setText(ctx.getString(R.string.cancel));
+        confirm.setText(confirmLabel);
+        if (danger) {
+            confirm.setBackgroundResource(R.drawable.bg_btn_primary);
+            confirm.setTextColor(0xFFFFFFFF);
+        } else {
+            confirm.setBackgroundResource(R.drawable.bg_btn_safe);
+            confirm.setTextColor(0xFFF2F4F7);
+        }
+        OptionsSheet.applyButtonRole(cancel);
+        OptionsSheet.applyButtonRole(confirm);
+        PressAnim.apply(cancel);
+        PressAnim.apply(confirm);
+
+        cancel.setOnClickListener(v -> dialog.dismiss());
+        final boolean[] settled = {false};
+        confirm.setOnClickListener(v -> {
+            if (settled[0]) return;
+            settled[0] = true;
+            Runnable finish = () -> {
+                dialog.dismiss();
+                if (onConfirm != null) onConfirm.run();
+            };
+            if (PressAnim.areAnimatorsEnabled(ctx) && v.isLaidOut()) {
+                v.postDelayed(finish, 55L);
+            } else {
+                finish.run();
+            }
+        });
+
+        activeTransientModal = dialog;
+        dialog.setOnDismissListener(d -> {
+            if (activeTransientModal == d) activeTransientModal = null;
+            if (!dismissingForDestroy && onUserDismiss != null) {
+                onUserDismiss.run();
+            }
+        });
+        OptionsSheet.setAnchorView(getView());
+        OptionsSheet.styleAsCentered(dialog);
+        dialog.show();
+        if (iconBg != null) PressAnim.pop(iconBg);
+        return dialog;
+    }
+
+    private void showPrivacyInfoDialog() {
+        Activity act = getActivity();
+        if (act == null || act.isFinishing() || act.isDestroyed() || !isAdded() || getView() == null) return;
+        dismissActiveTransientModal();
+        clearTransientModalFlags();
+        privacyDialogOpen = true;
+        AdMobManager ads = AdMobManager.get(act);
+        OptionsSheet.setAnchorView(getView());
+        boolean showUmpOptions = ads.isPrivacyOptionsRequired();
+        Dialog d = OptionsSheet.showInfo(act,
+                getString(R.string.privacy_title),
+                getString(R.string.privacy_body),
+                getString(R.string.privacy_policy_link_label),
+                getString(R.string.privacy_policy_url),
+                showUmpOptions,
+                getString(R.string.privacy_options),
+                showUmpOptions ? (b -> ads.showPrivacyOptionsForm(act, ok -> {
+                    if (!ok && isAdded()) {
+                        android.widget.Toast.makeText(act,
+                                R.string.privacy_options_unavailable,
+                                android.widget.Toast.LENGTH_SHORT).show();
+                    }
+                })) : null);
+        activeTransientModal = d;
+        d.setOnDismissListener(dialog -> {
+            if (activeTransientModal == dialog) activeTransientModal = null;
+            if (!dismissingForDestroy) {
+                privacyDialogOpen = false;
+            }
+        });
+    }
+
+    private void maybeRestoreTransientModal() {
+        if (!isAdded() || getView() == null) return;
+        if (activeTransientModal != null && activeTransientModal.isShowing()) return;
+        View root = getView();
+        if (sortDialogOpen) {
+            root.post(() -> {
+                if (!isAdded() || getView() == null || !sortDialogOpen) return;
+                if (activeTransientModal != null && activeTransientModal.isShowing()) return;
+                showSortMenu(sortBtnView);
+            });
+        } else if (exportDialogOpen) {
+            final boolean isBulk = exportDialogBulk;
+            final long takeId = exportDialogTakeId;
+            root.post(() -> {
+                if (!isAdded() || getView() == null || !exportDialogOpen) return;
+                if (activeTransientModal != null && activeTransientModal.isShowing()) return;
+                if (isBulk) {
+                    showMassExportOptions();
+                    if (activeTransientModal == null) {
+                        exportDialogOpen = false;
+                        exportDialogBulk = false;
+                    }
+                } else if (takeId != -1L) {
+                    Take t = TakesRepository.find(takeId);
+                    if (t == null) t = findVisible(takeId);
+                    if (t != null) {
+                        showSingleExportOptions(t);
+                    } else {
+                        exportDialogOpen = false;
+                        exportDialogTakeId = -1L;
+                    }
+                } else {
+                    exportDialogOpen = false;
+                }
+            });
+        } else if (privacyDialogOpen) {
+            root.post(() -> {
+                if (!isAdded() || getView() == null || !privacyDialogOpen) return;
+                if (activeTransientModal != null && activeTransientModal.isShowing()) return;
+                showPrivacyInfoDialog();
+            });
+        } else if (convShareTakeId != -1L) {
+            final long takeId = convShareTakeId;
+            root.post(() -> {
+                if (!isAdded() || getView() == null || convShareTakeId != takeId) return;
+                if (activeTransientModal != null && activeTransientModal.isShowing()) return;
+                Take t = findTakeForModalRestore(takeId);
+                if (t != null && t.converting) {
+                    showConvertingShareWarning(t);
+                } else {
+                    convShareTakeId = -1L;
+                }
+            });
+        } else if (deleteConfirmBulk) {
+            root.post(() -> {
+                if (!isAdded() || getView() == null || !deleteConfirmBulk) return;
+                if (activeTransientModal != null && activeTransientModal.isShowing()) return;
+                if (!selection.isEmpty()) {
+                    deleteSelected();
+                } else {
+                    deleteConfirmBulk = false;
+                }
+            });
+        } else if (deleteConfirmTakeId != -1L) {
+            final long takeId = deleteConfirmTakeId;
+            root.post(() -> {
+                if (!isAdded() || getView() == null || deleteConfirmTakeId != takeId) return;
+                if (activeTransientModal != null && activeTransientModal.isShowing()) return;
+                Take t = findTakeForModalRestore(takeId);
+                if (t != null && !t.converting) {
+                    onDelete(t);
+                } else {
+                    deleteConfirmTakeId = -1L;
+                }
+            });
+        } else if (cancelConvTakeId != -1L) {
+            final long takeId = cancelConvTakeId;
+            root.post(() -> {
+                if (!isAdded() || getView() == null || cancelConvTakeId != takeId) return;
+                if (activeTransientModal != null && activeTransientModal.isShowing()) return;
+                Take t = findTakeForModalRestore(takeId);
+                if (t != null && t.converting) {
+                    showCancelConversionConfirm(t);
+                } else {
+                    cancelConvTakeId = -1L;
+                }
+            });
+        }
+    }
+
+    private void showSortMenu(View anchor) {
+        if (!isAdded() || getView() == null) return;
+        dismissActiveTransientModal();
+        clearTransientModalFlags();
+        sortDialogOpen = true;
         Sort[] values = Sort.values();
         List<OptionsSheet.Item> items = new ArrayList<>();
         for (Sort s : values) {
@@ -1268,10 +1640,17 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         }
         int total = TakesRepository.all().size();
         OptionsSheet.setAnchorView(getView());
-        OptionsSheet.showOptions(requireContext(),
+        Dialog d = OptionsSheet.showOptions(requireContext(),
                 getString(R.string.sort_by),
                 getString(R.string.sort_subtitle, total),
                 items);
+        activeTransientModal = d;
+        d.setOnDismissListener(dialog -> {
+            if (activeTransientModal == dialog) activeTransientModal = null;
+            if (!dismissingForDestroy) {
+                sortDialogOpen = false;
+            }
+        });
     }
 
     private int sortIcon(Sort s) {
@@ -1442,7 +1821,14 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         Comparator<Take> cmp;
         switch (sort) {
             case OLDEST: cmp = (a, b) -> Long.compare(a.timestamp, b.timestamp); break;
-            case NAME: cmp = (a, b) -> a.title.compareToIgnoreCase(b.title); break;
+            case NAME: {
+                Collator collator = Collator.getInstance(Locale.getDefault());
+                collator.setStrength(Collator.PRIMARY);
+                cmp = (a, b) -> collator.compare(
+                        a.title != null ? a.title : "",
+                        b.title != null ? b.title : "");
+                break;
+            }
             case LONGEST: cmp = (a, b) -> Long.compare(b.durationMs, a.durationMs); break;
             case SHORTEST: cmp = (a, b) -> Long.compare(a.durationMs, b.durationMs); break;
             default: cmp = (a, b) -> Long.compare(b.timestamp, a.timestamp); break;
@@ -1456,12 +1842,14 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         out.addAll(finished);
         visible = out;
 
-        Set<Long> alive = new HashSet<>();
-        for (Take t : TakesRepository.all()) alive.add(t.id);
-        selection.retainAll(alive);
-        if (selectionMode && selection.isEmpty()) {
-            selectionMode = false;
-            setSelectionFabVisibility(false);
+        if (TakesRepository.isReady()) {
+            Set<Long> alive = new HashSet<>();
+            for (Take t : TakesRepository.all()) alive.add(t.id);
+            selection.retainAll(alive);
+            if (selectionMode && selection.isEmpty()) {
+                selectionMode = false;
+                setSelectionFabVisibility(false);
+            }
         }
 
         // A finished conversion replaces a synthetic card (negative id) with
@@ -1498,6 +1886,12 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         };
         if (!deferEmptyClear) {
             applyListState.run();
+        }
+        if (restoredPlayingId != -1L && TakesRepository.isReady() && isResumed()) {
+            maybeRestorePlayback();
+        }
+        if (pendingRenameTakeId != -1L && TakesRepository.isReady() && isResumed()) {
+            maybeRestoreRenameDialog();
         }
 
         int total = TakesRepository.all().size();
@@ -1700,7 +2094,7 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
             default: break;
         }
         if (!query.isEmpty() && (t.title == null
-                || !t.title.toLowerCase(Locale.ROOT).contains(query))) return false;
+                || !t.title.toLowerCase(Locale.getDefault()).contains(query))) return false;
         return true;
     }
 
@@ -1947,18 +2341,22 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
      * straight through AudioTrack.
      */
     private void startRawPreview(Take take) {
-        if (playingId == take.id && rawMode) {
+        startRawPreview(take, 0L, false);
+    }
+
+    private void startRawPreview(Take take, long startPosMs, boolean startPaused) {
+        if (startPosMs == 0L && !startPaused && playingId == take.id && rawMode) {
             adapter.expandDirectIfNeeded(list, take.id);
             if (playPaused) resumePlayback();
             else pausePlayback();
             return;
         }
-        if (isStudioActivelyRecording()) {
+        if (!startPaused && isStudioActivelyRecording()) {
             showCannotPlayWhileRecordingToast();
             return;
         }
         stopPlayback();
-        if (!acquirePlaybackFocus()) {
+        if (!startPaused && !acquirePlaybackFocus()) {
             snackText(getString(R.string.playback_busy));
             return;
         }
@@ -1990,11 +2388,14 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
             }
             final RawFloatPlayer readyPlayer = created;
             handler.post(() -> {
-                if (!isAdded() || gen != rawPreviewGen) {
+                if (!isAdded() || !isResumed() || gen != rawPreviewGen) {
                     if (readyPlayer != null) {
                         try {
                             readyPlayer.stop();
                         } catch (Exception ignored) {}
+                    }
+                    if (playingId == -1 && rawPlayer == null && player == null) {
+                        releasePlaybackFocus();
                     }
                     return;
                 }
@@ -2004,7 +2405,7 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
                     snackText(getString(R.string.edit_no_audio));
                     return;
                 }
-                if (isStudioActivelyRecording()) {
+                if (!startPaused && isStudioActivelyRecording()) {
                     try {
                         readyPlayer.stop();
                     } catch (Exception ignored) {}
@@ -2015,16 +2416,29 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
                 rawPlayer = readyPlayer;
                 rawMode = true;
                 playingId = id;
-                playPaused = false;
-                adapter.setProgress(list, id, 0);
-                adapter.expandDirectIfNeeded(list, id);
-                adapter.paintPlayState(list, playingId, false);
-                notifyLibraryPlaybackStarted();
-                rawPlayer.play();
-                AdMobManager.get(requireContext()).setAudioPlaybackActive(true);
-                AdMobManager.get(requireContext()).updateLibraryAdVisibility(libraryAdContainer, true);
-                handler.post(progressTick);
-                snackText(getString(R.string.conv_preview_hint, convFmt));
+                long clampedPos = Math.max(0L, Math.min(startPosMs, take.durationMs));
+                if (clampedPos > 0L) {
+                    rawPlayer.seekToMs(clampedPos);
+                }
+                if (startPaused) {
+                    playPaused = true;
+                    adapter.setProgress(list, id, clampedPos);
+                    adapter.expandDirectIfNeeded(list, id);
+                    adapter.paintPlayState(list, playingId, true);
+                } else {
+                    playPaused = false;
+                    adapter.setProgress(list, id, clampedPos);
+                    adapter.expandDirectIfNeeded(list, id);
+                    adapter.paintPlayState(list, playingId, false);
+                    notifyLibraryPlaybackStarted();
+                    rawPlayer.play();
+                    AdMobManager.get(requireContext()).setAudioPlaybackActive(true);
+                    AdMobManager.get(requireContext()).updateLibraryAdVisibility(libraryAdContainer, true);
+                    handler.post(progressTick);
+                    if (startPosMs == 0L) {
+                        snackText(getString(R.string.conv_preview_hint, convFmt));
+                    }
+                }
             });
         });
     }
@@ -2036,14 +2450,62 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         return null;
     }
 
+    private void maybeRestorePlayback() {
+        if (restoredPlayingId == -1L || !isAdded() || !isResumed() || getView() == null) return;
+        if (!TakesRepository.isReady()) return;
+        if (playingId != -1 || player != null || rawPlayer != null) {
+            restoredPlayingId = -1L;
+            return;
+        }
+        long targetId = restoredPlayingId;
+        boolean targetPaused = restoredPlayPaused;
+        long targetPosMs = restoredPlayPosMs;
+        restoredPlayingId = -1L;
+        restoredPlayPaused = false;
+        restoredPlayPosMs = 0L;
+        Take take = TakesRepository.find(targetId);
+        if (take == null) take = findVisible(targetId);
+        if (take == null) return;
+        if (take.converting) {
+            if (!targetPaused && isStudioActivelyRecording()) return;
+            startRawPreview(take, targetPosMs, targetPaused);
+            return;
+        }
+        if (!take.hasFile()) return;
+        if (!targetPaused && isStudioActivelyRecording()) return;
+        startPlayback(take, targetPosMs, targetPaused);
+    }
+
+    private long currentPlaybackPositionMs() {
+        if (playingId == -1) return 0L;
+        if (rawMode) {
+            return rawPlayer != null ? Math.max(0L, rawPlayer.positionMs()) : 0L;
+        }
+        if (simMode) {
+            return simPosition();
+        }
+        if (player != null) {
+            try {
+                return Math.max(0L, player.getCurrentPosition());
+            } catch (Exception ignored) {}
+        }
+        Take t = TakesRepository.find(playingId);
+        return t != null ? Math.max(0L, t.lastPositionMs) : 0L;
+    }
+
     private void startPlayback(Take take, long startPos) {
-        if (isStudioActivelyRecording()) {
+        startPlayback(take, startPos, false);
+    }
+
+    private void startPlayback(Take take, long startPos, boolean startPaused) {
+        if (!startPaused && isStudioActivelyRecording()) {
             showCannotPlayWhileRecordingToast();
             return;
         }
         stopPlayback();
+        wasPlayingBeforeBackground = false;
         if (take.hasFile()) {
-            if (!acquirePlaybackFocus()) {
+            if (!startPaused && !acquirePlaybackFocus()) {
                 snackText(getString(R.string.playback_busy));
                 return;
             }
@@ -2054,6 +2516,7 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
                 // Async prepare: the synchronous call blocks the UI for files
                 // on removable/slow storage (ANR).
                 p.setOnErrorListener((mp, what, extra) -> {
+                    if (player != mp || !isAdded()) return true;
                     snackText(getString(R.string.couldnt_play));
                     stopPlayback();
                     return true;
@@ -2062,6 +2525,10 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
                 final boolean[] started = {false};
                 p.setOnPreparedListener(mp -> {
                     if (player != mp) return;
+                    if (!isResumed()) {
+                        stopPlayback();
+                        return;
+                    }
                     started[0] = true;
                     if (startPos > 0) {
                         try {
@@ -2080,6 +2547,18 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
                             completePlayback(id);
                         }
                     });
+                    if (startPaused) {
+                        simMode = false;
+                        playingId = id;
+                        playPaused = true;
+                        long clampedPos = Math.max(0L, Math.min(startPos, mp.getDuration()));
+                        if (adapter != null) {
+                            adapter.setProgress(list, id, clampedPos);
+                            adapter.expandDirectIfNeeded(list, id);
+                            adapter.paintPlayState(list, playingId, true);
+                        }
+                        return;
+                    }
                     if (isStudioActivelyRecording()) {
                         stopPlayback();
                         showCannotPlayWhileRecordingToast();
@@ -2171,7 +2650,16 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
     }
 
     private void pauseForBackground() {
-        if (playingId != -1 && !playPaused) pausePlayback();
+        rawPreviewGen++;
+        if (playingId != -1 && !playPaused) {
+            wasPlayingBeforeBackground = true;
+            pausePlayback();
+        } else if (playingId == -1 && player != null) {
+            wasPlayingBeforeBackground = false;
+            stopPlayback();
+        } else {
+            wasPlayingBeforeBackground = false;
+        }
     }
 
     private void completePlayback(long id) {
@@ -2386,88 +2874,236 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
 
     @Override
     public void onRename(Take take) {
+        if (take == null || !isAdded()) return;
+        showRenameDialog(take, null);
+    }
+
+    private void maybeRestoreRenameDialog() {
+        if (pendingRenameTakeId == -1L || !isAdded() || !isResumed() || getView() == null) return;
+        if (activeRenameDialog != null && activeRenameDialog.isShowing()) return;
+        if (!TakesRepository.isReady()) return;
+        long targetId = pendingRenameTakeId;
+        String draft = pendingRenameDraft;
+        Take take = TakesRepository.find(targetId);
+        if (take == null) {
+            take = findVisible(targetId);
+        }
+        if (take == null) {
+            for (Take c : convertingCards()) {
+                if (c != null && c.id == targetId) {
+                    take = c;
+                    break;
+                }
+            }
+        }
+        if (take == null) {
+            pendingRenameTakeId = -1L;
+            pendingRenameDraft = null;
+            return;
+        }
+        showRenameDialog(take, draft);
+    }
+
+    private void showRenameDialog(Take take, @Nullable String restoredDraft) {
+        if (take == null || !isAdded()) return;
+        if (activeRenameDialog != null) {
+            try {
+                activeRenameDialog.dismiss();
+            } catch (Exception ignored) {}
+            activeRenameDialog = null;
+        }
+        final String originalTitle = take.title != null ? take.title : "";
+        final String startText = restoredDraft != null ? restoredDraft : originalTitle;
+        pendingRenameTakeId = take.id;
+        pendingRenameDraft = startText;
+
+        Context ctx = requireContext();
+        Dialog dialog = new Dialog(ctx, R.style.TakeOneCenterDialog);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        View root = LayoutInflater.from(ctx).inflate(R.layout.dialog_input, null);
+        dialog.setContentView(root);
+
+        ((TextView) root.findViewById(R.id.dialogTitle)).setText(
+                getString(R.string.rename_title));
+        EditText input = root.findViewById(R.id.dialogInput);
+        TextView error = root.findViewById(R.id.dialogError);
+        input.setText(startText);
+        input.setHint(ctx.getString(R.string.rename_hint));
+        try {
+            input.setSelection(input.getText().length());
+        } catch (Exception ignored) {}
+        input.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {}
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                if (pendingRenameTakeId == take.id) {
+                    pendingRenameDraft = s != null ? s.toString() : "";
+                }
+                if (error.getVisibility() == View.VISIBLE) {
+                    error.setVisibility(View.GONE);
+                }
+            }
+        });
+
+        TextView cancel = root.findViewById(R.id.dialogCancel);
+        TextView save = root.findViewById(R.id.dialogSave);
+        cancel.setText(ctx.getString(R.string.cancel));
+        save.setText(getString(R.string.rename_save));
+        OptionsSheet.applyButtonRole(cancel);
+        OptionsSheet.applyButtonRole(save);
+        PressAnim.apply(cancel);
+        PressAnim.apply(save);
+
+        Runnable hideIme = () -> {
+            try {
+                InputMethodManager imm = (InputMethodManager)
+                        ctx.getSystemService(Context.INPUT_METHOD_SERVICE);
+                if (imm != null && input.getWindowToken() != null) {
+                    imm.hideSoftInputFromWindow(input.getWindowToken(), 0);
+                }
+            } catch (Exception ignored) {}
+        };
+        cancel.setOnClickListener(v -> {
+            hideIme.run();
+            pendingRenameTakeId = -1L;
+            pendingRenameDraft = null;
+            if (activeRenameDialog == dialog) activeRenameDialog = null;
+            dialog.dismiss();
+        });
+        dialog.setOnCancelListener(d -> {
+            pendingRenameTakeId = -1L;
+            pendingRenameDraft = null;
+            if (activeRenameDialog == dialog) activeRenameDialog = null;
+        });
+        save.setOnClickListener(v -> {
+            String text = input.getText().toString().trim();
+            if (text.isEmpty()) {
+                String errMsg = ctx.getString(R.string.rename_empty_error);
+                boolean wasVisible = error.getVisibility() == View.VISIBLE;
+                error.setText(errMsg);
+                error.setVisibility(View.VISIBLE);
+                if (wasVisible) error.announceForAccessibility(errMsg);
+                return;
+            }
+            if (text.equals(originalTitle.trim())) {
+                String errMsg = ctx.getString(R.string.rename_same_error);
+                boolean wasVisible = error.getVisibility() == View.VISIBLE;
+                error.setText(errMsg);
+                error.setVisibility(View.VISIBLE);
+                if (wasVisible) error.announceForAccessibility(errMsg);
+                return;
+            }
+            hideIme.run();
+            pendingRenameTakeId = -1L;
+            pendingRenameDraft = null;
+            if (activeRenameDialog == dialog) activeRenameDialog = null;
+            dialog.dismiss();
+            applyTakeRename(take, text);
+        });
+
+        activeRenameDialog = dialog;
+        OptionsSheet.setAnchorView(getView());
+        OptionsSheet.styleAsCentered(dialog);
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setSoftInputMode(
+                    android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE
+                            | android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        }
+        dialog.show();
+        input.post(() -> {
+            input.requestFocus();
+            try {
+                InputMethodManager imm = (InputMethodManager)
+                        ctx.getSystemService(Context.INPUT_METHOD_SERVICE);
+                if (imm != null) imm.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT);
+            } catch (Exception ignored) {}
+        });
+    }
+
+    private void applyTakeRename(Take take, String text) {
         // A converting card can finish while this modal input is open. Capture
         // only identifiers in the dialog callback: if the job is still active
         // the helper updates it, and if it already finished the helper renames
         // the completed take instead of silently dropping the new name.
-        OptionsSheet.setAnchorView(getView());
-        OptionsSheet.showInput(requireContext(), getString(R.string.rename_title),
-                take.title, getString(R.string.rename_save), text -> {
+        try {
+            String clean = text != null ? text.trim() : "";
+            if (take.converting || take.id < 0) {
+                final String jobId = take.convJobId;
+                final long takeId = take.id;
+                final String rawPath = take.convRawPath;
+                libIoExec.execute(() -> {
+                    String applied = "";
+                    Long doneId = null;
                     try {
-                        String clean = text != null ? text.trim() : "";
-                        if (take.converting || take.id < 0) {
-                            final String jobId = take.convJobId;
-                            final long takeId = take.id;
-                            final String rawPath = take.convRawPath;
-                            libIoExec.execute(() -> {
-                                String applied = "";
-                                Long doneId = null;
-                                try {
-                                    applied = ConversionJobs.renameConvertingOrCompleted(
-                                            jobId, takeId, rawPath, clean);
-                                    if (!applied.isEmpty()) {
-                                        doneId = ConversionJobs.completedTakeIdForRaw(rawPath);
-                                    }
-                                } catch (Exception ignored) {
-                                    applied = "";
-                                }
-                                final String finalApplied = applied;
-                                final Long finalDoneId = doneId;
-                                handler.post(() -> {
-                                    if (!isAdded()) return;
-                                    if (finalApplied.isEmpty()) {
-                                        OptionsSheet.setAnchorView(getView());
-                                        OptionsSheet.showResult(requireContext(), false,
-                                                getString(R.string.rename_failed_title),
-                                                getString(R.string.rename_failed_msg));
-                                        return;
-                                    }
-                                    notifyTakeRenamed(takeId, finalApplied);
-                                    if (finalDoneId != null && finalDoneId > 0) {
-                                        notifyTakeRenamed(finalDoneId, finalApplied);
-                                    }
-                                    refreshImmediate();
-                                    OptionsSheet.setAnchorView(getView());
-                                    OptionsSheet.showTopPopup(requireContext(),
-                                            getString(R.string.library_take_renamed));
-                                });
-                            });
+                        applied = ConversionJobs.renameConvertingOrCompleted(
+                                jobId, takeId, rawPath, clean);
+                        if (!applied.isEmpty()) {
+                            doneId = ConversionJobs.completedTakeIdForRaw(rawPath);
+                        }
+                    } catch (Exception ignored) {
+                        applied = "";
+                    }
+                    final String finalApplied = applied;
+                    final Long finalDoneId = doneId;
+                    handler.post(() -> {
+                        if (!isAdded()) return;
+                        if (finalApplied.isEmpty()) {
+                            OptionsSheet.setAnchorView(getView());
+                            OptionsSheet.showResult(requireContext(), false,
+                                    getString(R.string.rename_failed_title),
+                                    getString(R.string.rename_failed_msg));
                             return;
                         }
-                        final long takeId = take.id;
-                        libIoExec.execute(() -> {
-                            boolean ok = true;
-                            try {
-                                TakesRepository.rename(takeId, clean);
-                            } catch (Exception e) {
-                                ok = false;
-                            }
-                            final boolean success = ok;
-                            handler.post(() -> {
-                                if (!isAdded()) return;
-                                if (success) {
-                                    if (!clean.isEmpty()) {
-                                        notifyTakeRenamed(takeId, clean);
-                                    }
-                                    refresh();
-                                    OptionsSheet.setAnchorView(getView());
-                                    OptionsSheet.showTopPopup(requireContext(),
-                                            getString(R.string.library_take_renamed));
-                                } else {
-                                    OptionsSheet.setAnchorView(getView());
-                                    OptionsSheet.showResult(requireContext(), false,
-                                            getString(R.string.rename_failed_title),
-                                            getString(R.string.rename_failed_msg));
-                                }
-                            });
-                        });
-                    } catch (Exception e) {
+                        notifyTakeRenamed(takeId, finalApplied);
+                        if (finalDoneId != null && finalDoneId > 0) {
+                            notifyTakeRenamed(finalDoneId, finalApplied);
+                        }
+                        refreshImmediate();
+                        OptionsSheet.setAnchorView(getView());
+                        OptionsSheet.showTopPopup(requireContext(),
+                                getString(R.string.library_take_renamed));
+                    });
+                });
+                return;
+            }
+            final long takeId = take.id;
+            libIoExec.execute(() -> {
+                boolean ok = true;
+                try {
+                    TakesRepository.rename(takeId, clean);
+                } catch (Exception e) {
+                    ok = false;
+                }
+                final boolean success = ok;
+                handler.post(() -> {
+                    if (!isAdded()) return;
+                    if (success) {
+                        if (!clean.isEmpty()) {
+                            notifyTakeRenamed(takeId, clean);
+                        }
+                        refresh();
+                        OptionsSheet.setAnchorView(getView());
+                        OptionsSheet.showTopPopup(requireContext(),
+                                getString(R.string.library_take_renamed));
+                    } else {
                         OptionsSheet.setAnchorView(getView());
                         OptionsSheet.showResult(requireContext(), false,
                                 getString(R.string.rename_failed_title),
                                 getString(R.string.rename_failed_msg));
                     }
                 });
+            });
+        } catch (Exception e) {
+            OptionsSheet.setAnchorView(getView());
+            OptionsSheet.showResult(requireContext(), false,
+                    getString(R.string.rename_failed_title),
+                    getString(R.string.rename_failed_msg));
+        }
     }
 
     @Override
@@ -2490,9 +3126,24 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
      * stands and where to watch it.
      */
     private void showConvertingShareWarning(Take take) {
-        if (!isAdded()) return;
+        if (!isAdded() || take == null) return;
+        if (activeConvertingShareListener != null) {
+            try {
+                ConversionJobs.removeListener(activeConvertingShareListener);
+            } catch (Exception ignored) {}
+            activeConvertingShareListener = null;
+        }
+        if (activeConvertingShareDialog != null) {
+            try {
+                activeConvertingShareDialog.dismiss();
+            } catch (Exception ignored) {}
+            activeConvertingShareDialog = null;
+        }
+        dismissActiveTransientModal();
+        clearTransientModalFlags();
+        convShareTakeId = take.id;
         ConversionJob job = ConversionJobs.forTakeId(take.id);
-        File raw = new File(take.convRawPath);
+        File raw = take.convRawPath != null ? new File(take.convRawPath) : null;
         Dialog dialog = new Dialog(requireContext(),
                 R.style.TakeOneCenterDialog);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
@@ -2524,6 +3175,9 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
                 }
             } catch (Exception ignored) {}
         };
+        activeConvertingShareDialog = dialog;
+        activeTransientModal = dialog;
+        activeConvertingShareListener = progressPaint;
         ConversionJobs.addListener(progressPaint);
         LinearLayout buttons = new LinearLayout(requireContext());
         buttons.setOrientation(LinearLayout.HORIZONTAL);
@@ -2535,10 +3189,16 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
             try {
                 ConversionJobs.removeListener(progressPaint);
             } catch (Exception ignored) {}
+            if (activeConvertingShareListener == progressPaint) {
+                activeConvertingShareListener = null;
+            }
             try {
                 dialog.dismiss();
             } catch (Exception ignored) {}
-            if (!raw.exists()) {
+            if (activeConvertingShareDialog == dialog) {
+                activeConvertingShareDialog = null;
+            }
+            if (raw == null || !raw.exists()) {
                 snackText(getString(R.string.edit_no_audio));
                 return;
             }
@@ -2552,6 +3212,7 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
             // Conversions pin to the top of the library with all filters
             // cleared so every active job is visible.
             query = "";
+            rawQuery = "";
             try {
                 if (searchInput != null) searchInput.setText("");
             } catch (Exception ignored) {}
@@ -2574,6 +3235,18 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
             try {
                 ConversionJobs.removeListener(progressPaint);
             } catch (Exception ignored) {}
+            if (activeConvertingShareListener == progressPaint) {
+                activeConvertingShareListener = null;
+            }
+            if (activeConvertingShareDialog == d) {
+                activeConvertingShareDialog = null;
+            }
+            if (activeTransientModal == d) {
+                activeTransientModal = null;
+            }
+            if (!dismissingForDestroy) {
+                convShareTakeId = -1L;
+            }
         });
         OptionsSheet.setAnchorView(getView());
         OptionsSheet.styleAsCentered(dialog);
@@ -2627,7 +3300,9 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
                     snackText(getString(R.string.edit_no_audio));
                     return;
                 }
-                Take wav = new Take(take.id, take.title + " (WAV)",
+                Take wav = new Take(take.id,
+                        getString(R.string.share_raw_wav_title_fmt,
+                                androidx.core.text.BidiFormatter.getInstance().unicodeWrap(take.title)),
                         take.durationMs, System.currentTimeMillis(),
                         take.sizeLabel, "WAV", false, copy.getAbsolutePath());
                 shareFiles(singleton(wav));
@@ -2665,16 +3340,31 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
 
     /** Singular export: Share or Export to another folder (folder picker). */
     private void showSingleExportOptions(Take take) {
+        if (take == null || !isAdded() || getView() == null) return;
+        dismissActiveTransientModal();
+        clearTransientModalFlags();
+        exportDialogOpen = true;
+        exportDialogTakeId = take.id;
+        exportDialogBulk = false;
         List<OptionsSheet.Item> items = new ArrayList<>();
         items.add(OptionsSheet.Item.of(R.drawable.ic_share,
                 getString(R.string.export_share), () -> shareFiles(singleton(take))));
         items.add(OptionsSheet.Item.of(R.drawable.ic_folder,
                 getString(R.string.export_save), () -> launchFolderPicker(singleton(take))));
         OptionsSheet.setAnchorView(getView());
-        OptionsSheet.showOptions(requireContext(), getString(R.string.action_export),
+        Dialog d = OptionsSheet.showOptions(requireContext(), getString(R.string.action_export),
                 take.title + "\n" + getString(R.string.export_current_location,
                         currentTakesDirLabel()),
                 items);
+        activeTransientModal = d;
+        d.setOnDismissListener(dialog -> {
+            if (activeTransientModal == dialog) activeTransientModal = null;
+            if (!dismissingForDestroy) {
+                exportDialogOpen = false;
+                exportDialogTakeId = -1L;
+                exportDialogBulk = false;
+            }
+        });
     }
 
     @Override
@@ -2753,8 +3443,8 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
             final boolean alreadyFloat = AudioImporter.isNativeFloatWav(floatSrc);
             final boolean showProgress = !alreadyFloat
                     || (floatSrc != null && floatSrc.length() > 16L * 1024L * 1024L);
-            handler.post(() -> {
-                if (!isAdded()) {
+            completionHandler.post(() -> {
+                if (!isAdded() || getView() == null) {
                     openingEdit = false;
                     return;
                 }
@@ -2765,9 +3455,21 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
                 final ProgressBar bar;
                 final TextView msg;
                 if (showProgress) {
+                    if (activeEditProgressDialog != null) {
+                        try {
+                            activeEditProgressDialog.dismiss();
+                        } catch (Exception ignored) {}
+                        activeEditProgressDialog = null;
+                    }
                     progress = showDeterminateProgress(
                             alreadyFloat ? getString(R.string.library_opening_editor_title) : getString(R.string.importing_title),
                             alreadyFloat ? getString(R.string.library_preparing_audio_pct, 0) : getString(R.string.importing_msg, 0));
+                    activeEditProgressDialog = progress;
+                    progress.setOnDismissListener(d -> {
+                        if (activeEditProgressDialog == d) {
+                            activeEditProgressDialog = null;
+                        }
+                    });
                     ProgressBar b;
                     TextView m;
                     try {
@@ -2778,6 +3480,9 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
                         try {
                             progress.dismiss();
                         } catch (Exception ignored) {}
+                        if (activeEditProgressDialog == progress) {
+                            activeEditProgressDialog = null;
+                        }
                         return;
                     }
                     bar = b;
@@ -2828,8 +3533,8 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
                         // and recordings are blocked.
                         EditLink.save(appCtx, sourceId, sourceTitle,
                                 session.getAbsolutePath());
-                    } catch (Exception e) {
-                        fail = e.getMessage();
+                    } catch (Throwable e) {
+                        fail = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
                         if (session != null && session.exists()) {
                             // noinspection ResultOfMethodCallIgnored
                             session.delete();
@@ -2839,14 +3544,30 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
                     }
                     final File done = session;
                     final String failure = fail;
-                    handler.post(() -> {
+                    completionHandler.post(() -> {
                         openingEdit = false;
                         if (progress != null) {
                             try {
                                 progress.dismiss();
                             } catch (Exception ignored) {}
+                            if (activeEditProgressDialog == progress) {
+                                activeEditProgressDialog = null;
+                            }
                         }
-                        if (!isAdded()) return;
+                        if (!isAdded()) {
+                            if (done != null && failure == null) {
+                                libIoExec.execute(() -> {
+                                    try {
+                                        RecordingEngine eng = RecordingEngine.get();
+                                        if (done.equals(eng.rawFile)) {
+                                            eng.abortAndDelete();
+                                            EditLink.clear(appCtx);
+                                        }
+                                    } catch (Exception ignored) {}
+                                });
+                            }
+                            return;
+                        }
                         if (done != null && failure == null) {
                             try {
                                 ((MainActivity) requireActivity())
@@ -2892,25 +3613,36 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
     }
 
     @Override
-    public void onDelete(Take take) {        if (take.converting) {
+    public void onDelete(Take take) {
+        if (take == null || !isAdded() || getView() == null) return;
+        if (take.converting) {
             showCancelConversionConfirm(take);
             return;
         }
-        OptionsSheet.setAnchorView(getView());
-        OptionsSheet.showConfirm(requireContext(),
+        dismissActiveTransientModal();
+        clearTransientModalFlags();
+        deleteConfirmTakeId = take.id;
+        showTrackedConfirmDialog(
                 getString(R.string.delete_one_title),
                 getString(R.string.delete_one_msg, take.title),
                 getString(R.string.delete_confirm),
                 R.drawable.ic_trash, true,
-                () -> performDeleteSingle(take));
+                () -> performDeleteSingle(take),
+                () -> {
+                    deleteConfirmTakeId = -1L;
+                    deleteConfirmBulk = false;
+                });
     }
 
     /** Delete on a converting card means cancel the conversion. */
     private void showCancelConversionConfirm(Take take) {
+        if (take == null || !isAdded() || getView() == null) return;
         ConversionJob job = ConversionJobs.forTakeId(take.id);
         String target = take.convFormat != null ? take.convFormat : "";
-        OptionsSheet.setAnchorView(getView());
-        OptionsSheet.showConfirm(requireContext(),
+        dismissActiveTransientModal();
+        clearTransientModalFlags();
+        cancelConvTakeId = take.id;
+        showTrackedConfirmDialog(
                 getString(R.string.conv_cancel_title),
                 getString(R.string.conv_cancel_msg, take.title, target),
                 getString(R.string.delete_confirm),
@@ -2969,7 +3701,8 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
                         OptionsSheet.showTopPopup(requireContext(),
                                 getString(R.string.library_conversion_cancelled));
                     }
-                });
+                },
+                () -> cancelConvTakeId = -1L);
     }
 
     private void performDeleteSingle(Take take) {
@@ -3008,10 +3741,12 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
     }
 
     private void deleteSelected() {
-        if (selection.isEmpty()) return;
+        if (selection.isEmpty() || !isAdded() || getView() == null) return;
         final int n = selection.size();
-        OptionsSheet.setAnchorView(getView());
-        OptionsSheet.showConfirm(requireContext(),
+        dismissActiveTransientModal();
+        clearTransientModalFlags();
+        deleteConfirmBulk = true;
+        showTrackedConfirmDialog(
                 getString(R.string.delete_many_title, n),
                 getString(R.string.delete_many_msg),
                 getString(R.string.delete_confirm),
@@ -3046,6 +3781,10 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
                             }
                         });
                     });
+                },
+                () -> {
+                    deleteConfirmTakeId = -1L;
+                    deleteConfirmBulk = false;
                 });
     }
 
@@ -3099,11 +3838,17 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
     }
 
     private void showMassExportOptions() {
+        if (!isAdded() || getView() == null) return;
         List<Take> files = new ArrayList<>();
         for (Take t : TakesRepository.all()) {
             if (selection.contains(t.id) && t.hasFile()) files.add(t);
         }
         if (files.isEmpty()) return;
+        dismissActiveTransientModal();
+        clearTransientModalFlags();
+        exportDialogOpen = true;
+        exportDialogTakeId = -1L;
+        exportDialogBulk = true;
         final int n = files.size();
         List<OptionsSheet.Item> items = new ArrayList<>();
         items.add(OptionsSheet.Item.of(R.drawable.ic_share,
@@ -3112,11 +3857,20 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
                 getString(R.string.export_save_multi, n),
                 () -> launchFolderPicker(files)));
         OptionsSheet.setAnchorView(getView());
-        OptionsSheet.showOptions(requireContext(), getString(R.string.action_export),
+        Dialog d = OptionsSheet.showOptions(requireContext(), getString(R.string.action_export),
                 getString(R.string.export_subtitle, n) + "\n"
                         + getString(R.string.export_current_location,
                         currentTakesDirLabel()),
                 items);
+        activeTransientModal = d;
+        d.setOnDismissListener(dialog -> {
+            if (activeTransientModal == dialog) activeTransientModal = null;
+            if (!dismissingForDestroy) {
+                exportDialogOpen = false;
+                exportDialogTakeId = -1L;
+                exportDialogBulk = false;
+            }
+        });
     }
 
     private void shareFiles(List<Take> takes) {
@@ -3145,20 +3899,23 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
             final Intent chooser = Intent.createChooser(
                     intent, getString(R.string.action_export));
             if (getActivity() != null) {
-                AdMobManager.get(requireContext()).onShareRequested(
+                final Context appCtx = requireContext().getApplicationContext();
+                AdMobManager.get(appCtx).onShareRequested(
                         getActivity(),
                         () -> {
                             if (!isAdded()) {
-                                AdMobManager.get(requireContext()).clearSuppressNextAppOpen();
+                                AdMobManager.get(appCtx).clearSuppressNextAppOpen();
                                 return;
                             }
                             try {
                                 startActivity(chooser);
                             } catch (Exception e) {
-                                AdMobManager.get(requireContext()).clearSuppressNextAppOpen();
-                                OptionsSheet.setAnchorView(getView());
-                                OptionsSheet.showResult(requireContext(), false,
-                                        getString(R.string.library_export_failed), null);
+                                AdMobManager.get(appCtx).clearSuppressNextAppOpen();
+                                if (isAdded()) {
+                                    OptionsSheet.setAnchorView(getView());
+                                    OptionsSheet.showResult(requireContext(), false,
+                                            getString(R.string.library_export_failed), null);
+                                }
                             }
                         });
             } else {
@@ -3187,12 +3944,14 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
             return;
         }
         pendingExportTakes = withFiles;
+        pendingExportTakeIds = null;
         try {
             AdMobManager.get(requireContext()).suppressNextAppOpen();
             openTreeLauncher.launch(null);
         } catch (Exception e) {
             AdMobManager.get(requireContext()).clearSuppressNextAppOpen();
             pendingExportTakes = null;
+            pendingExportTakeIds = null;
             OptionsSheet.setAnchorView(getView());
             OptionsSheet.showResult(requireContext(), false,
                     getString(R.string.couldnt_save_title),

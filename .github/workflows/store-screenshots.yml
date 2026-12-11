@@ -1,8 +1,8 @@
 name: Play Store Screenshots
 
 # Ads-free listing screenshots at the sizes Play asks for, one job per
-# device class. The tour suppresses ads (Pro entitlement + automated-test
-# short-circuit), seeds a realistic populated library, and captures composed
+# device class. The tour suppresses ads via the automated-test
+# short-circuit, seeds a realistic populated library, and captures composed
 # screens (library, studio, FX rack, teleprompter) without UI fuzz.
 
 on:
@@ -14,6 +14,9 @@ on:
       - 'tools/ui-screens/run_store_screens.sh'
       - '.github/workflows/store-screenshots.yml'
 
+permissions:
+  contents: read
+
 concurrency:
   group: store-screens-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: false
@@ -21,29 +24,33 @@ concurrency:
 jobs:
   build-apks:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
         with:
           distribution: temurin
           java-version: '17'
           cache: gradle
       - name: Setup Android SDK packages
         run: |
-          sdkmanager --install "platform-tools" "platforms;android-35" "build-tools;35.0.0" || true
+          sdkmanager --install "platform-tools" "platforms;android-36" "build-tools;36.0.0"
           yes | sdkmanager --licenses || true
       - name: Build debug and instrumentation APKs
         run: |
           chmod +x ./gradlew
           ./gradlew assembleDebug assembleDebugAndroidTest --stacktrace
       - name: Upload APK pair
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: store-apks
           path: |
             app/build/outputs/apk/debug/app-debug.apk
             app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
           if-no-files-found: error
+          retention-days: 7
 
   screenshots:
     needs: build-apks
@@ -68,9 +75,11 @@ jobs:
       UI_CLASS: com.takeone.studio.PlayStoreScreenshotTest
       UI_ARG: storeScreensDevice
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Download APK pair
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: store-apks
           path: outputs
@@ -80,7 +89,7 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
       - name: Run the listing screenshot tour on emulator
-        uses: reactivecircus/android-emulator-runner@v2
+        uses: reactivecircus/android-emulator-runner@8c07710601c4b0e50139034f86054e4b09abf601 # v2.33.0
         with:
           api-level: ${{ matrix.api }}
           target: google_apis
@@ -95,17 +104,19 @@ jobs:
             bash tools/ui-screens/run_store_screens.sh
       - name: Upload listing screenshots
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: store-screens-${{ matrix.id }}
           path: store-screens/${{ matrix.id }}/
           if-no-files-found: warn
+          retention-days: 14
       - name: Upload instrumentation log
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: store-screens-log-${{ matrix.id }}
           path: |
             store-screens/${{ matrix.id }}/instrumentation.txt
             store-screens/${{ matrix.id }}/device-info.txt
           if-no-files-found: ignore
+          retention-days: 14

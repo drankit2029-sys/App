@@ -36,7 +36,8 @@
             android:background="@color/bg"
             android:clickable="true"
             android:contentDescription="@string/pane_toggle"
-            android:focusable="true">
+            android:focusable="true"
+            android:foreground="@drawable/bg_scrubber_focus">
 
             <!-- Left half matches Library surface_base so the 1dp hairline sits on the exact pane seam -->
             <View
@@ -101,8 +102,8 @@
                     android:layout_gravity="center"
                     android:gravity="center"
                     android:orientation="vertical"
-                    android:paddingLeft="40dp"
-                    android:paddingRight="40dp"
+                    android:paddingStart="40dp"
+                    android:paddingEnd="40dp"
                     android:paddingBottom="56dp">
 
                     <FrameLayout

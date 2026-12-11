@@ -1,6 +1,9 @@
 package com.takeone.studio;
 
-import java.text.SimpleDateFormat;
+import android.content.Context;
+import android.text.format.DateUtils;
+
+import java.text.DateFormat;
 import java.util.Date;
 import java.util.Locale;
 
@@ -59,16 +62,30 @@ public class Take {
         long totalSec = ms / 1000;
         long m = totalSec / 60;
         long s = totalSec % 60;
-        return String.format(Locale.US, "%02d:%02d", m, s);
+        return String.format(Locale.getDefault(), "%02d:%02d", m, s);
     }
 
     public static String formatDate(long timestamp) {
         try {
-            return new SimpleDateFormat("MMM d, h:mma", Locale.US)
-                    .format(new Date(timestamp)).replace("AM", "a")
-                    .replace("PM", "p");
+            return DateFormat.getDateTimeInstance(
+                    DateFormat.MEDIUM, DateFormat.SHORT, Locale.getDefault())
+                    .format(new Date(timestamp));
         } catch (Exception e) {
             return "";
+        }
+    }
+
+    public static String formatDate(Context ctx, long timestamp) {
+        if (ctx == null) {
+            return formatDate(timestamp);
+        }
+        try {
+            return DateUtils.formatDateTime(ctx, timestamp,
+                    DateUtils.FORMAT_SHOW_DATE
+                            | DateUtils.FORMAT_ABBREV_MONTH
+                            | DateUtils.FORMAT_SHOW_TIME);
+        } catch (Exception e) {
+            return formatDate(timestamp);
         }
     }
 }

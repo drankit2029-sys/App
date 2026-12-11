@@ -107,7 +107,6 @@ public final class EditEngine {
         private final Deque<File> redoStack = new ArrayDeque<>();
         private final byte[] ioBuf = new byte[IO_BUF_BYTES];
         private final byte[] zBuf = new byte[IO_BUF_BYTES];
-        private final byte[] shiftBuf = new byte[IO_BUF_BYTES];
         private final byte[] hdrBuf = new byte[MAX_HEADER_BYTES];
 
         private int seq = 0;
@@ -860,6 +859,7 @@ public final class EditEngine {
                 }
             }
             atomicReplaceFile(tmp, raw);
+            WaveformView.deletePeaksSidecar(raw);
             // Only delete savedTail AFTER atomicReplaceFile succeeds so .reptail is preserved on failure.
             // noinspection ResultOfMethodCallIgnored
             savedTail.delete();
@@ -1000,6 +1000,7 @@ public final class EditEngine {
             }
 
             atomicReplaceFile(spliceTmp, parentRaw);
+            WaveformView.deletePeaksSidecar(parentRaw);
             return newPayloadBytes;
         } catch (Throwable t) {
             if (undo != null && snapshotRecorded) {
@@ -1102,6 +1103,7 @@ public final class EditEngine {
                 }
             }
             atomicReplaceFile(tmp, raw);
+            WaveformView.deletePeaksSidecar(raw);
             return keepBytes;
         } catch (Throwable t) {
             deleteQuietly(tmp);
@@ -1207,6 +1209,7 @@ public final class EditEngine {
                 }
             }
             atomicReplaceFile(tmp, raw);
+            WaveformView.deletePeaksSidecar(raw);
             return newPayloadBytes;
         } catch (Throwable t) {
             deleteQuietly(tmp);
@@ -1365,6 +1368,7 @@ public final class EditEngine {
                 }
             }
             atomicReplaceFile(editTmp, raw);
+            WaveformView.deletePeaksSidecar(raw);
             return newTotal;
         } catch (Throwable t) {
             deleteQuietly(editTmp);

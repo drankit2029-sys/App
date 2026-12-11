@@ -94,8 +94,8 @@
         android:focusable="true"
         android:fontFamily="sans-serif-medium"
         android:gravity="center"
-        android:paddingLeft="24dp"
-        android:paddingRight="24dp"
+        android:paddingStart="24dp"
+        android:paddingEnd="24dp"
         android:textColor="@color/text_hint"
         android:textSize="13sp"
         android:foreground="@drawable/ripple_pill_20" />

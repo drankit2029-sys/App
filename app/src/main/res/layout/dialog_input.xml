@@ -1,11 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:background="@drawable/bg_modal"
     android:elevation="20dp"
-    android:orientation="vertical"
-    android:padding="20dp">
+    android:fillViewport="true"
+    android:overScrollMode="ifContentScrolls">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="20dp">
 
     <TextView
         android:id="@+id/dialogTitle"
@@ -14,9 +20,9 @@
         android:fontFamily="sans-serif-medium"
         android:gravity="center"
         android:labelFor="@id/dialogInput"
-        android:text="@string/dialog_input_title_fallback"
         android:textColor="@color/text_primary"
-        android:textSize="18sp" />
+        android:textSize="18sp"
+        android:text="@string/dialog_input_title_fallback" />
 
     <TextView
         android:id="@+id/dialogSubtitle"
@@ -34,8 +40,8 @@
         android:layout_marginTop="16dp"
         android:background="@drawable/bg_search"
         android:orientation="vertical"
-        android:paddingLeft="14dp"
-        android:paddingRight="14dp"
+        android:paddingStart="14dp"
+        android:paddingEnd="14dp"
         android:paddingTop="2dp"
         android:paddingBottom="2dp">
 
@@ -58,6 +64,7 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="6dp"
+        android:accessibilityLiveRegion="polite"
         android:textColor="@color/record"
         android:textSize="12sp"
         android:visibility="gone" />
@@ -99,4 +106,5 @@
             android:foreground="@drawable/ripple_rounded_16" />
     </LinearLayout>
 
-</LinearLayout>
+    </LinearLayout>
+</ScrollView>

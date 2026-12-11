@@ -56,7 +56,7 @@ final class FilterCurveEqProcessor extends AudioProcessor {
         for (int i = 0; i < MAX_NODES; i++) {
             double f = defaultFreq(i);
             nodeFreq[i] = addParameter(FxParameter.intParam(
-                    "pf" + i, "F" + (i + 1), " Hz", 20, 20000, 1, (int) f));
+                    "pf" + i, "F" + (i + 1), " Hz", R.string.fx_unit_hz, 20, 20000, 1, (int) f));
         }
         for (int i = 0; i < MAX_NODES; i++) {
             nodeGain[i] = addParameter(FxParameter.dbParam(

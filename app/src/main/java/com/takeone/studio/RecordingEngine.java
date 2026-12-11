@@ -16,6 +16,7 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Crash-safe 32-bit float capture engine.
@@ -57,7 +58,7 @@ public final class RecordingEngine {
     private final Object lock = new Object();
 
     public volatile State state = State.IDLE;
-    private volatile boolean saveInProgress;
+    private final AtomicBoolean saveInProgress = new AtomicBoolean(false);
     public volatile String takeName;
     public volatile File rawFile;
     /** Output channels of the streamed float WAV (1 mono / 2 stereo). */
@@ -114,6 +115,8 @@ public final class RecordingEngine {
     private int recDetailCount = 0;
     private long recDetailBaseFrame = 0L;
     private long recCurFrame = 0L;
+    private int recOverviewPassIdx = -1;
+    private int recDetailPassIdx = -1;
     /** Audio source used for the current capture (MIC or UNPROCESSED). */
     public volatile int audioSource = MediaRecorder.AudioSource.MIC;
     /** True when stereo was requested but the hardware only gave mono. */
@@ -123,7 +126,12 @@ public final class RecordingEngine {
     private Context captureAppContext;
     private android.media.AudioManager captureAudioManager;
     private Thread capThread;
+    private Thread stoppingCapThread;
+    private boolean pausing;
+    private AtomicBoolean capOwnerClaimed;
+    private AtomicBoolean capLoopInFinally;
     private volatile boolean capRun;
+    private volatile long captureGen = 0;
     private RandomAccessFile raf;
     private boolean floatNative;
     private int actualChannels;
@@ -193,8 +201,6 @@ public final class RecordingEngine {
             captureError = null;
             captureErrorRes = 0;
             captureErrorArg = null;
-            captureErrorRes = 0;
-            captureErrorArg = null;
             if (resId != 0 && ctx != null) {
                 return arg != null ? ctx.getString(resId, arg) : ctx.getString(resId);
             }
@@ -227,11 +233,15 @@ public final class RecordingEngine {
 
     /** True while a save/discard is finalizing this session. */
     public boolean isSaving() {
-        return saveInProgress;
+        return saveInProgress.get();
     }
 
     public void setSaving(boolean saving) {
-        saveInProgress = saving;
+        saveInProgress.set(saving);
+    }
+
+    public boolean tryBeginSaving() {
+        return saveInProgress.compareAndSet(false, true);
     }
 
     public boolean isCapturing() {
@@ -326,6 +336,13 @@ public final class RecordingEngine {
         return lastRawPeak;
     }
 
+    private void resetLivePeakPass() {
+        synchronized (peaksLock) {
+            recOverviewPassIdx = -1;
+            recDetailPassIdx = -1;
+        }
+    }
+
     public void clearLivePeaks() {
         synchronized (peaksLock) {
             recOverviewCount = 0;
@@ -333,6 +350,8 @@ public final class RecordingEngine {
             recDetailCount = 0;
             recDetailBaseFrame = 0L;
             recCurFrame = 0L;
+            recOverviewPassIdx = -1;
+            recDetailPassIdx = -1;
         }
     }
 
@@ -349,6 +368,8 @@ public final class RecordingEngine {
             recOverviewCount = n;
             recFramesPerBar = fpb > 0f ? fpb : 2400f;
             recCurFrame = Math.max(0L, totalFrames);
+            recOverviewPassIdx = -1;
+            recDetailPassIdx = -1;
         }
     }
 
@@ -379,6 +400,9 @@ public final class RecordingEngine {
                 }
                 recOverviewCount = half;
                 recFramesPerBar *= 2f;
+                if (recOverviewPassIdx >= 0) {
+                    recOverviewPassIdx /= 2;
+                }
                 idxStart = Math.max(0, (int) Math.floor(chunkStartFrame / recFramesPerBar));
                 idxEnd = Math.max(idxStart, (int) Math.floor((chunkEndFrame - 1L) / recFramesPerBar));
             }
@@ -394,7 +418,10 @@ public final class RecordingEngine {
                 java.util.Arrays.fill(recOverview, recOverviewCount, idxStart, 0f);
             }
             for (int i = idxStart; i <= idxEnd && i < recOverview.length; i++) {
-                if (i >= recOverviewCount || clampedPeak > recOverview[i]) {
+                if (i != recOverviewPassIdx) {
+                    recOverview[i] = clampedPeak;
+                    recOverviewPassIdx = i;
+                } else if (clampedPeak > recOverview[i]) {
                     recOverview[i] = clampedPeak;
                 }
             }
@@ -408,6 +435,7 @@ public final class RecordingEngine {
                 recDetailBaseFrame = Math.round(slot * REC_DETAIL_FPB);
                 recDetail[0] = clampedPeak;
                 recDetailCount = 1;
+                recDetailPassIdx = 0;
             } else {
                 int dStart = Math.max(0, (int) ((chunkStartFrame - recDetailBaseFrame) / REC_DETAIL_FPB));
                 int dEnd = Math.max(dStart, (int) (((chunkEndFrame - 1L) - recDetailBaseFrame) / REC_DETAIL_FPB));
@@ -416,6 +444,7 @@ public final class RecordingEngine {
                     recDetailBaseFrame = Math.round(slot * REC_DETAIL_FPB);
                     recDetail[0] = clampedPeak;
                     recDetailCount = 1;
+                    recDetailPassIdx = 0;
                 } else {
                     while (dEnd >= REC_DETAIL_CAP) {
                         int drop = 512;
@@ -425,6 +454,9 @@ public final class RecordingEngine {
                         }
                         recDetailCount = remain;
                         recDetailBaseFrame += Math.round(drop * REC_DETAIL_FPB);
+                        if (recDetailPassIdx >= 0) {
+                            recDetailPassIdx = (recDetailPassIdx >= drop) ? (recDetailPassIdx - drop) : -1;
+                        }
                         dStart = Math.max(0, dStart - drop);
                         dEnd = Math.max(dStart, dEnd - drop);
                     }
@@ -432,7 +464,10 @@ public final class RecordingEngine {
                         recDetail[i] = 0f;
                     }
                     for (int i = dStart; i <= dEnd && i < REC_DETAIL_CAP; i++) {
-                        if (i >= recDetailCount || clampedPeak > recDetail[i]) {
+                        if (i != recDetailPassIdx) {
+                            recDetail[i] = clampedPeak;
+                            recDetailPassIdx = i;
+                        } else if (clampedPeak > recDetail[i]) {
                             recDetail[i] = clampedPeak;
                         }
                     }
@@ -471,6 +506,7 @@ public final class RecordingEngine {
             punchOutFrame = -1L;
             cursorExplicit = true;
             truncateTailOnWrite = false;
+            resetLivePeakPass();
         }
     }
 
@@ -487,6 +523,7 @@ public final class RecordingEngine {
                     ? Math.min(total, endFrame) : -1L;
             cursorExplicit = true;
             truncateTailOnWrite = false;
+            resetLivePeakPass();
         }
     }
 
@@ -522,6 +559,24 @@ public final class RecordingEngine {
         if (state == State.RECORDING) pauseCapture();
         synchronized (lock) {
             endStreamingAbortLocked();
+            File subFile = new File(takesDir(ctx),
+                    sanitize(takeName != null ? takeName : "Take")
+                            + "_subrep_" + System.nanoTime() + ".wav");
+            try {
+                writeHeaderNew(subFile, channels, 0);
+                writePendingMarker(subFile, takeName, channels);
+            } catch (Exception | Error e) {
+                try {
+                    // noinspection ResultOfMethodCallIgnored
+                    pendingFor(subFile).delete();
+                } catch (Exception ignored) {}
+                try {
+                    // noinspection ResultOfMethodCallIgnored
+                    subFile.delete();
+                } catch (Exception ignored) {}
+                throw e;
+            }
+
             parentRawFile = rawFile;
             parentTakeName = takeName;
             parentChannels = channels;
@@ -529,10 +584,6 @@ public final class RecordingEngine {
             parentSelStartFrame = selStartFrame;
             parentSelEndFrame = selEndFrame;
 
-            File subFile = new File(takesDir(ctx),
-                    sanitize(takeName != null ? takeName : "Take")
-                            + "_subrep_" + System.nanoTime() + ".wav");
-            writeHeaderNew(subFile, channels, 0);
             rawFile = subFile;
             dataBytes = 0;
             cursorFrame = 0;
@@ -543,7 +594,6 @@ public final class RecordingEngine {
             fxBakeRequired = false;
             state = State.IDLE;
             level = 0f;
-            writePendingMarker(subFile, takeName, channels);
         }
     }
 
@@ -664,11 +714,30 @@ public final class RecordingEngine {
             int ch = Math.max(1, channels);
             long frameBytes = ch * 4L;
             long totalFrames = dataBytes / frameBytes;
-            if (cursorFrame > Dsp.CROSSFADE_FRAMES && cursorFrame < totalFrames) {
-                int fade = (int) Math.min(Dsp.CROSSFADE_FRAMES, totalFrames - cursorFrame);
+            if (cursorFrame > 0 && cursorFrame < totalFrames) {
+                int fade = (int) Math.min(Dsp.CROSSFADE_FRAMES,
+                        Math.min(cursorFrame, totalFrames - cursorFrame));
                 if (fade > 0 && raf != null) {
+                    long dataStart = wavDataStart(raf);
+                    byte[] headBytes = new byte[fade * ch * 4];
+                    long headPos = dataStart + (cursorFrame - fade) * frameBytes;
+                    raf.seek(headPos);
+                    raf.readFully(headBytes);
+                    float[] head = new float[fade * ch];
+                    ByteBuffer.wrap(headBytes).order(ByteOrder.LITTLE_ENDIAN)
+                            .asFloatBuffer().get(head);
+                    for (int k = 0; k < fade; k++) {
+                        float gain = 1f - (float) (k + 1) / (float) (fade + 1);
+                        int base = k * ch;
+                        for (int c = 0; c < ch; c++) {
+                            head[base + c] *= gain;
+                        }
+                    }
+                    raf.seek(headPos);
+                    Dsp.writeFloatsLE(raf, head, 0, head.length);
+
                     byte[] tailBytes = new byte[fade * ch * 4];
-                    long pos = 44L + cursorFrame * frameBytes;
+                    long pos = dataStart + cursorFrame * frameBytes;
                     raf.seek(pos);
                     raf.readFully(tailBytes);
                     float[] tail = new float[fade * ch];
@@ -680,6 +749,29 @@ public final class RecordingEngine {
                 }
             }
         } catch (Exception ignored) {}
+    }
+
+    /** Resolves WAV PCM data start offset without disturbing the file pointer. */
+    private static long wavDataStart(RandomAccessFile raf) {
+        if (raf == null) return 44L;
+        long savedPos = -1L;
+        try {
+            savedPos = raf.getFilePointer();
+            if (raf.length() >= 44L) {
+                Dsp.WavHeader hdr = Dsp.parseWavHeader(raf);
+                if (hdr != null && hdr.dataStart >= 44L) {
+                    return hdr.dataStart;
+                }
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (savedPos >= 0L) {
+                try {
+                    raf.seek(savedPos);
+                } catch (Exception ignored) {}
+            }
+        }
+        return 44L;
     }
 
     /** Aborts any running incremental encoder after an in-place edit/undo/DSP commit. */
@@ -872,7 +964,7 @@ public final class RecordingEngine {
             // at the start of the take: nothing has been replaced yet, so the
             // append-only encoder is still safe (and required, see
             // ConversionConcurrencyTest.abandonedAdoptLeavesNoEncoderOnThePartFile).
-            if (inPlaceEdited || (dataBytes > 0 && cursorFrame > 0
+            if (inPlaceEdited || fxBakeRequired || (dataBytes > 0 && cursorFrame > 0
                     && cursorFrame < totalFrames())) {
                 return;
             }
@@ -892,9 +984,9 @@ public final class RecordingEngine {
                                     SaveFormat format) {
         synchronized (lock) {
             if (rawFile == null) return false;
-            if (streaming != null) {
-                streaming.abort();
-                streaming = null;
+            endStreamingAbortLocked();
+            if (inPlaceEdited || fxBakeRequired || cursorFrame < totalFrames()) {
+                return false;
             }
             try {
                 streaming = StreamingEncoder.start(preset, format,
@@ -936,7 +1028,7 @@ public final class RecordingEngine {
     // ---- capture ----
 
     public void startCapture(Context ctx, int requestedSource) throws Exception {
-        if (saveInProgress) throw new IllegalStateException("save in progress");
+        if (saveInProgress.get()) throw new IllegalStateException("save in progress");
         // Release any pre-warmed low-latency speaker AudioTrack before opening
         // AudioRecord so the output HAL never conflicts with mic capture.
         RawFloatPlayer.releaseWarmSpeaker();
@@ -959,6 +1051,7 @@ public final class RecordingEngine {
             raf = new RandomAccessFile(rawFile, "rw");
             try {
                 dataBytes = payloadBytesOf(rawFile);
+                long dataStart = wavDataStart(raf);
                 int ch = Math.max(1, channels);
                 long totalFrames = dataBytes / (ch * 4L);
                 if (!cursorExplicit || cursorFrame < 0 || cursorFrame > totalFrames) {
@@ -976,7 +1069,7 @@ public final class RecordingEngine {
                     if (fadeInN > 0) {
                         punchInFadeBuf = new float[fadeInN * ch];
                         byte[] tmp = new byte[fadeInN * ch * 4];
-                        raf.seek(44L + cursorFrame * ch * 4L);
+                        raf.seek(dataStart + cursorFrame * ch * 4L);
                         raf.readFully(tmp);
                         ByteBuffer.wrap(tmp).order(ByteOrder.LITTLE_ENDIAN)
                                 .asFloatBuffer().get(punchInFadeBuf);
@@ -987,20 +1080,20 @@ public final class RecordingEngine {
                         if (fadeOutN > 0) {
                             punchOutFadeBuf = new float[fadeOutN * ch];
                             byte[] tmp = new byte[fadeOutN * ch * 4];
-                            raf.seek(44L + (punchOutFrame - fadeOutN) * ch * 4L);
+                            raf.seek(dataStart + (punchOutFrame - fadeOutN) * ch * 4L);
                             raf.readFully(tmp);
                             ByteBuffer.wrap(tmp).order(ByteOrder.LITTLE_ENDIAN)
                                     .asFloatBuffer().get(punchOutFadeBuf);
                         }
                     } else if (truncateTailOnWrite) {
                         dataBytes = cursorFrame * ch * 4L;
-                        raf.setLength(44L + dataBytes);
+                        raf.setLength(dataStart + dataBytes);
                     }
                     if (streaming != null && cursorFrame < streaming.framesEncoded()) {
                         endStreamingAbortLocked();
                     }
                 }
-                raf.seek(44L + cursorFrame * ch * 4L);
+                raf.seek(dataStart + cursorFrame * ch * 4L);
             } catch (Exception | Error e) {
                 try {
                     raf.close();
@@ -1018,9 +1111,19 @@ public final class RecordingEngine {
                 throw e;
             }
             cursorExplicit = false;
+            resetLivePeakPass();
             dataBytes = payloadBytesOf(rawFile);
+            final AudioRecord runRec = recorder;
+            final RandomAccessFile runRaf = raf;
+            final AtomicBoolean callerTookOwnership = new AtomicBoolean(false);
+            final AtomicBoolean loopInFinally = new AtomicBoolean(false);
+            capOwnerClaimed = callerTookOwnership;
+            capLoopInFinally = loopInFinally;
+            final long myGen = captureGen;
             capRun = true;
-            capThread = new Thread(this::capLoop, "takeone-cap");
+            capThread = new Thread(
+                    () -> capLoop(runRec, runRaf, callerTookOwnership, loopInFinally, myGen),
+                    "takeone-cap");
             capThread.setPriority(Thread.MAX_PRIORITY);
             capThread.start();
             state = State.RECORDING;
@@ -1041,30 +1144,77 @@ public final class RecordingEngine {
 
     public void pauseCapture() {
         AudioRecord rec;
-        Thread th;
+        Thread myCapThread;
+        Thread pendingStop = null;
+        boolean alreadyPausing = false;
+        RandomAccessFile myRaf;
+        File myRaw;
+        long myGen;
+        AtomicBoolean ownerClaimed;
+        AtomicBoolean loopInFinally;
         synchronized (lock) {
-            if (state != State.RECORDING) return;
-            capRun = false;
-            rec = recorder;
-            th = capThread;
-            recorder = null;
-            capThread = null;
+            if (pausing || (state == State.RECORDING && capThread == null && recorder == null)) {
+                pendingStop = stoppingCapThread;
+                alreadyPausing = true;
+                rec = null;
+                myCapThread = null;
+                myRaf = null;
+                myRaw = null;
+                myGen = 0L;
+                ownerClaimed = null;
+                loopInFinally = null;
+            } else {
+                if (state != State.RECORDING) return;
+                pausing = true;
+                capRun = false;
+                myGen = captureGen;
+                rec = recorder;
+                myCapThread = capThread;
+                myRaf = raf;
+                myRaw = rawFile;
+                ownerClaimed = capOwnerClaimed;
+                loopInFinally = capLoopInFinally;
+                if (ownerClaimed != null && (loopInFinally == null || !loopInFinally.get())) {
+                    ownerClaimed.set(true);
+                }
+                stoppingCapThread = myCapThread;
+                recorder = null;
+                capThread = null;
+                capOwnerClaimed = null;
+                capLoopInFinally = null;
+            }
+        }
+        if (alreadyPausing) {
+            joinPendingStopThread(pendingStop);
+            return;
         }
         boolean threadStillAlive = false;
         try {
-            threadStillAlive = stopThenJoinThenRelease(rec, th);
+            threadStillAlive = stopThenJoinThenRelease(
+                    rec, myCapThread, myRaf, ownerClaimed, loopInFinally);
         } finally {
             synchronized (lock) {
-                if (!threadStillAlive) {
-                    crossfadeOutOnPauseLocked();
-                    closeRafLocked();
-                    patchHeaderLocked();
+                if (stoppingCapThread == myCapThread) {
+                    pausing = false;
+                    stoppingCapThread = null;
                 }
-                state = State.PAUSED;
-                level = 0f;
-                lastRawPeak = 0f;
-                lastChunkElapsedNanos = 0L;
-                persistLivePeaksSidecar(rawFile);
+                if (captureGen == myGen && raf == myRaf && rawFile == myRaw
+                        && state == State.RECORDING) {
+                    if (!threadStillAlive) {
+                        crossfadeOutOnPauseLocked();
+                        closeRafLocked();
+                        patchHeaderLocked();
+                    } else if (raf == myRaf) {
+                        // Detach without closing so a future resumeCapture() cannot
+                        // clobber the still-open myRaf; capLoop's finally will close it.
+                        raf = null;
+                    }
+                    state = State.PAUSED;
+                    level = 0f;
+                    lastRawPeak = 0f;
+                    lastChunkElapsedNanos = 0L;
+                    persistLivePeaksSidecar(rawFile);
+                }
             }
         }
         ConversionService.onRecordingStateChanged();
@@ -1072,7 +1222,7 @@ public final class RecordingEngine {
     }
 
     public void resumeCapture(Context ctx, int requestedSource) throws Exception {
-        if (saveInProgress) throw new IllegalStateException("save in progress");
+        if (saveInProgress.get()) throw new IllegalStateException("save in progress");
         // Release any pre-warmed low-latency speaker AudioTrack before opening
         // AudioRecord so the output HAL never conflicts with mic capture.
         RawFloatPlayer.releaseWarmSpeaker();
@@ -1094,6 +1244,7 @@ public final class RecordingEngine {
             raf = new RandomAccessFile(rawFile, "rw");
             try {
                 dataBytes = payloadBytesOf(rawFile);
+                long dataStart = wavDataStart(raf);
                 int ch = Math.max(1, channels);
                 long totalFrames = dataBytes / (ch * 4L);
                 // When resuming from PAUSED, cursorFrame is ALWAYS valid in
@@ -1102,6 +1253,9 @@ public final class RecordingEngine {
                 if (cursorFrame < 0 || cursorFrame > totalFrames) {
                     cursorFrame = totalFrames;
                     truncateTailOnWrite = false;
+                }
+                if (punchOutFrame > 0 && cursorFrame >= punchOutFrame) {
+                    punchOutFrame = -1L;
                 }
                 punchInFadeBuf = null;
                 punchInFadeOffset = 0;
@@ -1114,7 +1268,7 @@ public final class RecordingEngine {
                     if (fadeInN > 0) {
                         punchInFadeBuf = new float[fadeInN * ch];
                         byte[] tmp = new byte[fadeInN * ch * 4];
-                        raf.seek(44L + cursorFrame * ch * 4L);
+                        raf.seek(dataStart + cursorFrame * ch * 4L);
                         raf.readFully(tmp);
                         ByteBuffer.wrap(tmp).order(ByteOrder.LITTLE_ENDIAN)
                                 .asFloatBuffer().get(punchInFadeBuf);
@@ -1125,20 +1279,20 @@ public final class RecordingEngine {
                         if (fadeOutN > 0) {
                             punchOutFadeBuf = new float[fadeOutN * ch];
                             byte[] tmp = new byte[fadeOutN * ch * 4];
-                            raf.seek(44L + (punchOutFrame - fadeOutN) * ch * 4L);
+                            raf.seek(dataStart + (punchOutFrame - fadeOutN) * ch * 4L);
                             raf.readFully(tmp);
                             ByteBuffer.wrap(tmp).order(ByteOrder.LITTLE_ENDIAN)
                                     .asFloatBuffer().get(punchOutFadeBuf);
                         }
                     } else if (truncateTailOnWrite) {
                         dataBytes = cursorFrame * ch * 4L;
-                        raf.setLength(44L + dataBytes);
+                        raf.setLength(dataStart + dataBytes);
                     }
                     if (streaming != null && cursorFrame < streaming.framesEncoded()) {
                         endStreamingAbortLocked();
                     }
                 }
-                raf.seek(44L + cursorFrame * ch * 4L);
+                raf.seek(dataStart + cursorFrame * ch * 4L);
             } catch (Exception | Error e) {
                 try {
                     raf.close();
@@ -1156,9 +1310,19 @@ public final class RecordingEngine {
                 throw e;
             }
             cursorExplicit = false;
+            resetLivePeakPass();
             dataBytes = payloadBytesOf(rawFile);
+            final AudioRecord runRec = recorder;
+            final RandomAccessFile runRaf = raf;
+            final AtomicBoolean callerTookOwnership = new AtomicBoolean(false);
+            final AtomicBoolean loopInFinally = new AtomicBoolean(false);
+            capOwnerClaimed = callerTookOwnership;
+            capLoopInFinally = loopInFinally;
+            final long myGen = captureGen;
             capRun = true;
-            capThread = new Thread(this::capLoop, "takeone-cap");
+            capThread = new Thread(
+                    () -> capLoop(runRec, runRaf, callerTookOwnership, loopInFinally, myGen),
+                    "takeone-cap");
             capThread.setPriority(Thread.MAX_PRIORITY);
             capThread.start();
             state = State.RECORDING;
@@ -1192,35 +1356,86 @@ public final class RecordingEngine {
         return finalizeRawInternal(true);
     }
 
-    private File finalizeRawInternal(boolean keepPending) {
-        synchronized (lock) {
-            capRun = false;
+    private static boolean joinPendingStopThread(Thread pendingStop) {
+        if (pendingStop == null) return false;
+        try {
+            pendingStop.join(1500);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
+        if (pendingStop.isAlive()) {
+            pendingStop.interrupt();
+            try {
+                pendingStop.join(500);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        return pendingStop.isAlive();
+    }
+
+    private File finalizeRawInternal(boolean keepPending) {
         AudioRecord rec;
         Thread th;
+        Thread pendingStop;
+        RandomAccessFile runRaf;
+        AtomicBoolean ownerClaimed;
+        AtomicBoolean loopInFinally;
         synchronized (lock) {
+            captureGen++;
+            capRun = false;
             rec = recorder;
             th = capThread;
+            pendingStop = stoppingCapThread;
+            runRaf = raf;
+            ownerClaimed = capOwnerClaimed;
+            loopInFinally = capLoopInFinally;
+            if (ownerClaimed != null && (loopInFinally == null || !loopInFinally.get())) {
+                ownerClaimed.set(true);
+            }
             recorder = null;
             capThread = null;
+            capOwnerClaimed = null;
+            capLoopInFinally = null;
         }
-        boolean threadStillAlive = stopThenJoinThenRelease(rec, th);
+        boolean threadStillAlive = stopThenJoinThenRelease(
+                rec, th, runRaf, ownerClaimed, loopInFinally);
+        if (pendingStop != null && pendingStop != th && joinPendingStopThread(pendingStop)) {
+            threadStillAlive = true;
+        }
         File out;
         synchronized (lock) {
-            if (!threadStillAlive) {
+            if (threadStillAlive) {
+                if (raf == runRaf) {
+                    raf = null;
+                }
+                if (captureErrorRes == 0) {
+                    captureErrorRes = R.string.err_capture_write_failed;
+                }
+                pausing = false;
+                state = (rawFile != null ? State.PAUSED : State.IDLE);
+                level = 0f;
+                lastRawPeak = 0f;
+                lastChunkElapsedNanos = 0L;
+                out = null;
+            } else {
+                long totalFrames = totalFrames();
+                if (raf != null && cursorFrame > 0 && cursorFrame < totalFrames) {
+                    crossfadeOutOnPauseLocked();
+                }
                 closeRafLocked();
                 patchHeaderLocked();
-            }
-            persistLivePeaksSidecar(rawFile);
-            clearLivePeaks();
-            state = State.IDLE;
-            level = 0f;
-            lastRawPeak = 0f;
-            lastChunkElapsedNanos = 0L;
-            out = rawFile;
-            if (out != null && !keepPending) {
-                // noinspection ResultOfMethodCallIgnored
-                pendingFor(out).delete();
+                persistLivePeaksSidecar(rawFile);
+                clearLivePeaks();
+                state = State.IDLE;
+                level = 0f;
+                lastRawPeak = 0f;
+                lastChunkElapsedNanos = 0L;
+                out = rawFile;
+                if (out != null && !keepPending) {
+                    // noinspection ResultOfMethodCallIgnored
+                    pendingFor(out).delete();
+                }
             }
         }
         ConversionService.onRecordingStateChanged();
@@ -1228,7 +1443,10 @@ public final class RecordingEngine {
         return out;
     }
 
-    private boolean stopThenJoinThenRelease(AudioRecord rec, Thread th) {
+    private boolean stopThenJoinThenRelease(AudioRecord rec, Thread th,
+                                            RandomAccessFile runRaf,
+                                            AtomicBoolean callerTookOwnership,
+                                            AtomicBoolean loopInFinally) {
         if (rec != null) {
             try {
                 rec.stop();
@@ -1251,13 +1469,39 @@ public final class RecordingEngine {
             }
             threadStillAlive = th.isAlive();
         }
+        if (threadStillAlive) {
+            boolean handedBackToCapLoop = false;
+            synchronized (lock) {
+                if (loopInFinally == null || !loopInFinally.get()) {
+                    if (callerTookOwnership != null) {
+                        callerTookOwnership.set(false);
+                    }
+                    if (runRaf != null && raf == runRaf) {
+                        raf = null;
+                    }
+                    handedBackToCapLoop = true;
+                }
+            }
+            if (!handedBackToCapLoop && th != null) {
+                // capLoop already passed its finally synchronized(lock) while
+                // callerTookOwnership was true; give it a brief moment to return.
+                try {
+                    th.join(200);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                threadStillAlive = th.isAlive();
+            }
+        } else if (callerTookOwnership != null) {
+            callerTookOwnership.set(true);
+        }
         if (rec != null) {
             if (threadStillAlive) {
                 android.util.Log.w("RecordingEngine",
-                        "capture thread still alive after join timeout; skipping AudioRecord.release()");
+                        "capture thread still alive after join timeout; deferring AudioRecord.release() to capLoop");
                 if (captureAppContext != null) {
                     CrashLog.breadcrumbAsync(captureAppContext,
-                            "capture thread join timeout; skipped AudioRecord.release()");
+                            "capture thread join timeout; deferred AudioRecord.release() to capLoop");
                 }
             } else {
                 try {
@@ -1277,15 +1521,23 @@ public final class RecordingEngine {
     public static final class DetachedSession {
         private final AudioRecord recorder;
         private final Thread capThread;
+        private final Thread pendingStopThread;
+        private final AtomicBoolean capOwnerClaimed;
+        private final AtomicBoolean capLoopInFinally;
         private final RandomAccessFile raf;
         private final File rawFile;
         private final File parentRawFile;
         private final StreamingEncoder streaming;
 
-        DetachedSession(AudioRecord recorder, Thread capThread, RandomAccessFile raf,
-                        File rawFile, File parentRawFile, StreamingEncoder streaming) {
+        DetachedSession(AudioRecord recorder, Thread capThread, Thread pendingStopThread,
+                        AtomicBoolean capOwnerClaimed, AtomicBoolean capLoopInFinally,
+                        RandomAccessFile raf, File rawFile, File parentRawFile,
+                        StreamingEncoder streaming) {
             this.recorder = recorder;
             this.capThread = capThread;
+            this.pendingStopThread = pendingStopThread;
+            this.capOwnerClaimed = capOwnerClaimed;
+            this.capLoopInFinally = capLoopInFinally;
             this.raf = raf;
             this.rawFile = rawFile;
             this.parentRawFile = parentRawFile;
@@ -1295,7 +1547,12 @@ public final class RecordingEngine {
         /** Stops detached capture resources and deletes ONLY the snapshotted files. */
         public boolean deleteFiles(RecordingEngine engine) {
             boolean threadStillAlive = engine != null
-                    && engine.stopThenJoinThenRelease(recorder, capThread);
+                    && engine.stopThenJoinThenRelease(
+                            recorder, capThread, raf, capOwnerClaimed, capLoopInFinally);
+            if (pendingStopThread != null && pendingStopThread != capThread
+                    && joinPendingStopThread(pendingStopThread)) {
+                threadStillAlive = true;
+            }
             if (!threadStillAlive && raf != null) {
                 try {
                     raf.close();
@@ -1333,11 +1590,22 @@ public final class RecordingEngine {
     public DetachedSession detachSessionForDiscard() {
         DetachedSession detached;
         synchronized (lock) {
+            captureGen++;
             capRun = false;
+            Thread pendingStop = stoppingCapThread;
+            if (capOwnerClaimed != null
+                    && (capLoopInFinally == null || !capLoopInFinally.get())) {
+                capOwnerClaimed.set(true);
+            }
             detached = new DetachedSession(
-                    recorder, capThread, raf, rawFile, parentRawFile, streaming);
+                    recorder, capThread, pendingStop, capOwnerClaimed, capLoopInFinally,
+                    raf, rawFile, parentRawFile, streaming);
+            pausing = false;
+            stoppingCapThread = null;
             recorder = null;
             capThread = null;
+            capOwnerClaimed = null;
+            capLoopInFinally = null;
             raf = null;
             rawFile = null;
             parentRawFile = null;
@@ -1376,6 +1644,7 @@ public final class RecordingEngine {
 
     @android.annotation.SuppressLint("MissingPermission")
     private void openRecorderLocked(int requestedSource, int wantedOutCh) throws Exception {
+        captureGen++;
         Exception last = null;
         fellBackToMono = false;
         // Fast path: if we already verified a working hardware config for this
@@ -1503,7 +1772,9 @@ public final class RecordingEngine {
         }
     }
 
-    private void capLoop() {
+    private void capLoop(AudioRecord myRec, RandomAccessFile myRaf,
+                         AtomicBoolean callerTookOwnership,
+                         AtomicBoolean loopInFinally, long myGen) {
         // 960 frames @ 48 kHz = 20 ms per read. The UI interpolates between
         // reads at display VSYNC, so capture stays cheap while the waveform
         // still scrolls at 60 FPS.
@@ -1512,49 +1783,54 @@ public final class RecordingEngine {
         final float warmupSilenceFloor = 0.004f;         // ~ -48 dBFS hardware preamp ramp floor
         int warmupSettleChunks = 2;                      // skip ~40 ms AGC settle after first signal
         final int outCh;
+        final int myChannels;
+        final boolean myFloatNative;
         synchronized (lock) {
             outCh = Math.max(1, channels);
+            myChannels = Math.max(1, actualChannels);
+            myFloatNative = floatNative;
         }
         byte[] out = new byte[framesPerRead * outCh * 4];
         ByteBuffer bb = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN);
-        float[] fReadBuf = floatNative ? new float[framesPerRead * Math.max(1, actualChannels)] : null;
-        short[] sReadBuf = !floatNative ? new short[framesPerRead * Math.max(1, actualChannels)] : null;
+        float[] fReadBuf = myFloatNative ? new float[framesPerRead * myChannels] : null;
+        short[] sReadBuf = !myFloatNative ? new short[framesPerRead * myChannels] : null;
         int sincePatch = 0;
         int transientErrors = 0;
         boolean micWarmupActive = true;
         int warmupSkippedFrames = 0;
         try {
-            while (capRun) {
-                AudioRecord ar;
-                synchronized (lock) {
-                    ar = recorder;
-                }
+            while (capRun && captureGen == myGen) {
+                AudioRecord ar = myRec;
                 if (ar == null) break;
                 int frames;
                 float peak = 0f;
                 bb.clear();
-                if (floatNative) {
+                if (myFloatNative) {
                     int n = ar.read(fReadBuf, 0, fReadBuf.length, AudioRecord.READ_BLOCKING);
                     if (n <= 0) {
                         // Tolerate brief HAL route-switch hiccups on initial reads
                         // instead of immediately aborting capLoop back to PAUSED!
                         if (n < 0 && ++transientErrors > 8) {
-                                captureError = "Microphone disconnected or unavailable; recording paused";
-                                captureErrorRes = R.string.err_capture_mic_unavailable;
-                                break;
+                            synchronized (lock) {
+                                if (captureGen == myGen && capRun) {
+                                    captureError = "Microphone disconnected or unavailable; recording paused";
+                                    captureErrorRes = R.string.err_capture_mic_unavailable;
+                                }
                             }
+                            break;
+                        }
                         try { Thread.sleep(10); } catch (InterruptedException ie) { break; }
                         continue;
                     }
                     transientErrors = 0;
-                    int rawFrames = n / actualChannels;
+                    int rawFrames = n / myChannels;
                     int firstValid = 0;
                     if (micWarmupActive) {
                         boolean sawSignal = false;
                         for (int idx = 0; idx < rawFrames; idx++) {
-                            float s0 = fReadBuf[idx * actualChannels];
-                            float s1 = actualChannels > 1
-                                    ? fReadBuf[idx * actualChannels + 1] : s0;
+                            float s0 = fReadBuf[idx * myChannels];
+                            float s1 = myChannels > 1
+                                    ? fReadBuf[idx * myChannels + 1] : s0;
                             if (Math.max(Math.abs(s0), Math.abs(s1)) > warmupSilenceFloor) {
                                 sawSignal = true;
                                 break;
@@ -1575,9 +1851,9 @@ public final class RecordingEngine {
                     }
                     frames = rawFrames - firstValid;
                     for (int f = firstValid; f < rawFrames; f++) {
-                        float s0 = fReadBuf[f * actualChannels];
-                        float s1 = actualChannels > 1
-                                ? fReadBuf[f * actualChannels + 1] : s0;
+                        float s0 = fReadBuf[f * myChannels];
+                        float s1 = myChannels > 1
+                                ? fReadBuf[f * myChannels + 1] : s0;
                         if (outCh == 2) {
                             bb.putFloat(s0);
                             bb.putFloat(s1);
@@ -1591,22 +1867,26 @@ public final class RecordingEngine {
                     int n = ar.read(sReadBuf, 0, sReadBuf.length, AudioRecord.READ_BLOCKING);
                     if (n <= 0) {
                         if (n < 0 && ++transientErrors > 8) {
-                                captureError = "Microphone disconnected or unavailable; recording paused";
-                                captureErrorRes = R.string.err_capture_mic_unavailable;
-                                break;
+                            synchronized (lock) {
+                                if (captureGen == myGen && capRun) {
+                                    captureError = "Microphone disconnected or unavailable; recording paused";
+                                    captureErrorRes = R.string.err_capture_mic_unavailable;
+                                }
                             }
+                            break;
+                        }
                         try { Thread.sleep(10); } catch (InterruptedException ie) { break; }
                         continue;
                     }
                     transientErrors = 0;
-                    int rawFrames = n / actualChannels;
+                    int rawFrames = n / myChannels;
                     int firstValid = 0;
                     if (micWarmupActive) {
                         boolean sawSignal = false;
                         for (int idx = 0; idx < rawFrames; idx++) {
-                            float s0 = sReadBuf[idx * actualChannels] / 32768f;
-                            float s1 = actualChannels > 1
-                                    ? sReadBuf[idx * actualChannels + 1] / 32768f : s0;
+                            float s0 = sReadBuf[idx * myChannels] / 32768f;
+                            float s1 = myChannels > 1
+                                    ? sReadBuf[idx * myChannels + 1] / 32768f : s0;
                             if (Math.max(Math.abs(s0), Math.abs(s1)) > warmupSilenceFloor) {
                                 sawSignal = true;
                                 break;
@@ -1627,9 +1907,9 @@ public final class RecordingEngine {
                     }
                     frames = rawFrames - firstValid;
                     for (int f = firstValid; f < rawFrames; f++) {
-                        float s0 = sReadBuf[f * actualChannels] / 32768f;
-                        float s1 = actualChannels > 1
-                                ? sReadBuf[f * actualChannels + 1] / 32768f : s0;
+                        float s0 = sReadBuf[f * myChannels] / 32768f;
+                        float s1 = myChannels > 1
+                                ? sReadBuf[f * myChannels + 1] / 32768f : s0;
                         if (outCh == 2) {
                             bb.putFloat(s0);
                             bb.putFloat(s1);
@@ -1641,65 +1921,94 @@ public final class RecordingEngine {
                     }
                 }
                 boolean reachedPunchOut = false;
+                long chunkStart;
+                long localPunchOutFrame;
+                float[] localPunchInBuf;
+                int localPunchInOffset;
+                float[] localPunchOutBuf;
                 synchronized (lock) {
-                    if (punchOutFrame > 0 && cursorFrame + frames >= punchOutFrame) {
-                        frames = (int) Math.max(0, punchOutFrame - cursorFrame);
+                    chunkStart = cursorFrame;
+                    localPunchOutFrame = punchOutFrame;
+                    localPunchOutBuf = punchOutFrame > 0 ? punchOutFadeBuf : null;
+                    if (punchOutFrame > 0 && chunkStart + frames >= punchOutFrame) {
+                        frames = (int) Math.max(0, punchOutFrame - chunkStart);
                         reachedPunchOut = true;
+                    }
+                    localPunchInBuf = punchInFadeBuf;
+                    localPunchInOffset = punchInFadeOffset;
+                    if (reachedPunchOut) {
+                        punchOutFrame = -1L;
+                        punchOutFadeBuf = null;
                     }
                 }
                 if (frames <= 0) break;
                 // Blend the 240-frame punch-in across consecutive reads; the
                 // first post-warmup read can be shorter than the fade.
-                if (punchInFadeBuf != null) {
-                    int totalFadeFrames = punchInFadeBuf.length / outCh;
-                    int remFade = totalFadeFrames - punchInFadeOffset;
+                if (localPunchInBuf != null) {
+                    int totalFadeFrames = localPunchInBuf.length / outCh;
+                    int remFade = totalFadeFrames - localPunchInOffset;
                     int fadeN = Math.min(remFade, frames);
                     if (fadeN > 0) {
                         bb.position(0);
                         java.nio.FloatBuffer fb = bb.asFloatBuffer();
                         for (int f = 0; f < fadeN; f++) {
-                            int fadeIdx = punchInFadeOffset + f;
+                            int fadeIdx = localPunchInOffset + f;
                             float wIn = (fadeIdx + 0.5f) / totalFadeFrames;
                             float wOut = 1.0f - wIn;
                             for (int c = 0; c < outCh; c++) {
                                 int bufIdx = f * outCh + c;
                                 int srcIdx = fadeIdx * outCh + c;
-                                fb.put(bufIdx, punchInFadeBuf[srcIdx] * wOut
+                                fb.put(bufIdx, localPunchInBuf[srcIdx] * wOut
                                         + fb.get(bufIdx) * wIn);
                             }
                         }
-                        punchInFadeOffset += fadeN;
+                        localPunchInOffset += fadeN;
                     }
-                    if (punchInFadeOffset >= totalFadeFrames) {
-                        punchInFadeBuf = null;
-                        punchInFadeOffset = 0;
-                    }
-                }
-                // Blend last 240 frames on range punch-out
-                if (reachedPunchOut && punchOutFadeBuf != null) {
-                    int totalFadeFrames = punchOutFadeBuf.length / outCh;
-                    int fadeN = Math.min(totalFadeFrames, frames);
-                    int bufStartF = frames - fadeN;
-                    int startF = totalFadeFrames - fadeN;
-                    bb.position(0);
-                    java.nio.FloatBuffer fb = bb.asFloatBuffer();
-                    for (int f = 0; f < fadeN; f++) {
-                        float wOut = (f + 0.5f) / fadeN;
-                        float wIn = 1.0f - wOut;
-                        for (int c = 0; c < outCh; c++) {
-                            int bIdx = (bufStartF + f) * outCh + c;
-                            int fIdx = (startF + f) * outCh + c;
-                            fb.put(bIdx, fb.get(bIdx) * wIn + punchOutFadeBuf[fIdx] * wOut);
+                    synchronized (lock) {
+                        if (punchInFadeBuf == localPunchInBuf) {
+                            if (localPunchInOffset >= totalFadeFrames) {
+                                punchInFadeBuf = null;
+                                punchInFadeOffset = 0;
+                            } else {
+                                punchInFadeOffset = localPunchInOffset;
+                            }
                         }
                     }
-                    punchOutFadeBuf = null;
+                }
+                // Blend last 240 frames on range punch-out across chunk boundaries
+                if (localPunchOutFrame > 0 && localPunchOutBuf != null) {
+                    int totalFadeFrames = localPunchOutBuf.length / outCh;
+                    if (totalFadeFrames > 0) {
+                        long fadeStart = localPunchOutFrame - totalFadeFrames;
+                        long chunkEnd = chunkStart + frames;
+                        if (chunkEnd > fadeStart) {
+                            long fStart = Math.max(chunkStart, fadeStart);
+                            long fEnd = Math.min(chunkEnd, localPunchOutFrame);
+                            if (fEnd > fStart) {
+                                bb.position(0);
+                                java.nio.FloatBuffer fb = bb.asFloatBuffer();
+                                for (long f = fStart; f < fEnd; f++) {
+                                    int bufIdx = (int) (f - fadeStart);
+                                    int chunkFrameIdx = (int) (f - chunkStart);
+                                    float alpha = (float) (bufIdx + 1) / (float) (totalFadeFrames + 1);
+                                    float wIn = 1.0f - alpha;
+                                    for (int c = 0; c < outCh; c++) {
+                                        int bIdx = chunkFrameIdx * outCh + c;
+                                        int fIdx = bufIdx * outCh + c;
+                                        fb.put(bIdx, fb.get(bIdx) * wIn
+                                                + localPunchOutBuf[fIdx] * alpha);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 int bytes = frames * outCh * 4;
                 long writtenStartFrame;
                 long writtenEndFrame;
                 synchronized (lock) {
-                    if (raf != null && capRun) {
+                    if (raf != null && raf == myRaf && capRun && captureGen == myGen) {
                         try {
                             writtenStartFrame = cursorFrame;
                             raf.write(out, 0, bytes);
@@ -1729,25 +2038,35 @@ public final class RecordingEngine {
                 if (++sincePatch >= 60) {
                     sincePatch = 0;
                     synchronized (lock) {
-                        patchHeaderLocked();
+                        if (raf == myRaf && captureGen == myGen) {
+                            patchHeaderLocked();
+                        }
                         if (rawFile != null
                                 && !hasDiskRoom(rawFile.getParentFile(), MIN_FREE_RECORD_BYTES)) {
-                            captureError = "Storage full; recording paused. Save or free space, then resume.";
-                            captureErrorRes = R.string.err_capture_storage_full;
-                            try {
-                                CrashLog.breadcrumb(captureAppContext,
-                                        "capture stopped: low disk space");
-                            } catch (Exception ignored) {}
+                            if (captureGen == myGen && capRun) {
+                                captureError = "Storage full; recording paused. Save or free space, then resume.";
+                                captureErrorRes = R.string.err_capture_storage_full;
+                                try {
+                                    CrashLog.breadcrumb(captureAppContext,
+                                            "capture stopped: low disk space");
+                                } catch (Exception ignored) {}
+                            }
                             break;
                         }
                     }
                     lastHeaderPatch = System.currentTimeMillis();
                 }
             }
-        } catch (Exception fatal) {
-            if (captureError == null) {
-                captureError = "Recording stopped unexpectedly ("
-                        + fatal.getClass().getSimpleName() + "); partial take kept";
+        } catch (Throwable fatal) {
+            boolean logged = false;
+            synchronized (lock) {
+                if (captureGen == myGen && capRun && captureError == null) {
+                    captureError = "Recording stopped unexpectedly ("
+                            + fatal.getClass().getSimpleName() + "); partial take kept";
+                    logged = true;
+                }
+            }
+            if (logged) {
                 try {
                     CrashLog.breadcrumb(captureAppContext,
                             "capture stopped: " + fatal);
@@ -1755,28 +2074,75 @@ public final class RecordingEngine {
             }
         } finally {
             boolean unexpectedExit = false;
-            AudioRecord deadRec = null;
+            boolean shouldCleanup;
+            boolean headerPatched = false;
+            boolean sameGen;
             synchronized (lock) {
-                patchHeaderLocked();
-                if (capRun) {
+                sameGen = (captureGen == myGen);
+                if (loopInFinally != null) {
+                    loopInFinally.set(true);
+                }
+                if (raf == myRaf && sameGen) {
+                    patchHeaderLocked();
+                    headerPatched = true;
+                }
+                if (capRun && capThread == Thread.currentThread()) {
                     capRun = false;
                     unexpectedExit = true;
-                    deadRec = recorder;
                     recorder = null;
                     capThread = null;
-                    closeRafLocked();
+                    capOwnerClaimed = null;
+                    capLoopInFinally = null;
+                    if (raf == myRaf) {
+                        raf = null;
+                    }
                     persistLivePeaksSidecar(rawFile);
                     state = State.PAUSED;
                     level = 0f;
                 }
+                shouldCleanup = callerTookOwnership == null || !callerTookOwnership.get();
             }
-            if (deadRec != null) {
-                try {
-                    deadRec.stop();
-                } catch (Exception ignored) {}
-                try {
-                    deadRec.release();
-                } catch (Exception ignored) {}
+            if (shouldCleanup) {
+                if (myRec != null) {
+                    try {
+                        myRec.stop();
+                    } catch (Exception ignored) {}
+                    try {
+                        myRec.release();
+                    } catch (Exception ignored) {}
+                }
+                if (myRaf != null) {
+                    if (!headerPatched && sameGen) {
+                        try {
+                            long fileLen = myRaf.length();
+                            if (fileLen >= 44L) {
+                                Dsp.WavHeader parsed = null;
+                                try {
+                                    parsed = Dsp.parseWavHeader(myRaf);
+                                } catch (Exception ignored) {}
+                                long dataStart = (parsed != null && parsed.dataStart >= 44L)
+                                        ? parsed.dataStart : 44L;
+                                long actualData = Math.max(0L, fileLen - dataStart);
+                                long riffSize = (dataStart - 8L) + actualData;
+                                int riffSizeLe = (riffSize >= 0xFFFFFFFFL || actualData >= 0xFFFFFFFFL)
+                                        ? (int) 0xFFFFFFFFL : (int) riffSize;
+                                int dataSizeLe = (actualData >= 0xFFFFFFFFL)
+                                        ? (int) 0xFFFFFFFFL : (int) actualData;
+                                ByteBuffer sz = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN);
+                                sz.putInt(riffSizeLe);
+                                myRaf.seek(4);
+                                myRaf.write(sz.array());
+                                sz.clear();
+                                sz.putInt(dataSizeLe);
+                                myRaf.seek(dataStart - 4L);
+                                myRaf.write(sz.array());
+                            }
+                        } catch (Exception ignored) {}
+                    }
+                    try {
+                        myRaf.close();
+                    } catch (Exception ignored) {}
+                }
             }
             if (unexpectedExit) {
                 try {
@@ -1890,15 +2256,28 @@ public final class RecordingEngine {
         }
     }
 
-    private static File uniqueRaw(File dir, String base) {
+    private static File uniqueRaw(File dir, String base) throws java.io.IOException {
+        if (dir == null) {
+            throw new java.io.IOException("Target directory is null");
+        }
+        String safeBase = sanitize(base);
+        String dirCanonical = dir.getCanonicalPath();
+        String dirPrefix = dirCanonical.endsWith(File.separator)
+                ? dirCanonical : dirCanonical + File.separator;
         String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
                 .format(new Date());
-        File c = new File(dir, base + "_" + stamp + ".raw.wav");
+        File c = new File(dir, safeBase + "_" + stamp + ".raw.wav");
+        if (!c.getCanonicalPath().startsWith(dirPrefix)) {
+            throw new java.io.IOException("Raw session path escapes target directory");
+        }
         if (!c.exists()) return c;
         int i = 2;
         while (true) {
-            File n = new File(dir, base + "_" + stamp + " (" + i
+            File n = new File(dir, safeBase + "_" + stamp + " (" + i
                     + ").raw.wav");
+            if (!n.getCanonicalPath().startsWith(dirPrefix)) {
+                throw new java.io.IOException("Raw session path escapes target directory");
+            }
             if (!n.exists()) return n;
             i++;
         }
@@ -1912,12 +2291,27 @@ public final class RecordingEngine {
             File dir = takesDir(ctx);
             File[] files = dir.listFiles();
             if (files == null) return out;
+            File activeRaw;
+            File activeParentRaw;
+            RecordingEngine eng = get();
+            synchronized (eng.lock) {
+                activeRaw = eng.rawFile;
+                activeParentRaw = eng.parentRawFile;
+            }
             for (File f : files) {
                 if (!f.isFile() || !f.getName().endsWith(".pending")) continue;
                 String rawName = f.getName().substring(
                         0, f.getName().length() - ".pending".length());
                 if (rawName.contains("_subrep_")) continue;
                 File raw = new File(dir, rawName);
+                if (activeRaw != null && (raw.equals(activeRaw)
+                        || raw.getAbsolutePath().equals(activeRaw.getAbsolutePath()))) {
+                    continue;
+                }
+                if (activeParentRaw != null && (raw.equals(activeParentRaw)
+                        || raw.getAbsolutePath().equals(activeParentRaw.getAbsolutePath()))) {
+                    continue;
+                }
                 // A raw with a live conversion sidecar belongs to the
                 // conversion sweep, not to interactive recovery: offering it
                 // in both places double-claims the file.

@@ -482,17 +482,18 @@ public final class ConversionJobs {
                 replaceTakeId, replaceTitle, explicitRecordingId, false, null);
     }
 
-    public static synchronized ConversionJob enqueue(Context ctx, File raw,
-                                                     String title,
-                                                     RecordPreset preset,
-                                                     SaveFormat format,
-                                                     long durationMs,
-                                                     long replaceTakeId,
-                                                     String replaceTitle,
-                                                     long explicitRecordingId,
-                                                     boolean needsFxBake,
-                                                     String fxConfigJson) {
-        ConversionJob existing = forRaw(raw.getAbsolutePath());
+    public static ConversionJob enqueue(Context ctx, File raw,
+                                        String title,
+                                        RecordPreset preset,
+                                        SaveFormat format,
+                                        long durationMs,
+                                        long replaceTakeId,
+                                        String replaceTitle,
+                                        long explicitRecordingId,
+                                        boolean needsFxBake,
+                                        String fxConfigJson) {
+        String rawPath = raw.getAbsolutePath();
+        ConversionJob existing = forRaw(rawPath);
         if (existing != null) return existing;
         // Refuse early with the size estimate instead of dying three hours
         // into an encoder on a full disk.
@@ -520,37 +521,44 @@ public final class ConversionJobs {
             bytes = info.dataBytes;
         } catch (Exception ignored) {}
         long framesTotal = Math.max(1, bytes / 4 / ch);
+        long rawLength = raw.length();
+        String partPath = ConversionJob.partFor(raw).getAbsolutePath();
         String jobTitle = (replaceTitle != null && !replaceTitle.trim().isEmpty())
                 ? replaceTitle.trim()
                 : (title != null ? title : "");
-        ConversionJob job = new ConversionJob(
-                UUID.randomUUID().toString(),
-                jobTitle,
-                raw.getAbsolutePath(),
-                ConversionJob.partFor(raw).getAbsolutePath(),
-                preset != null ? preset.id : RecordPreset.MEMO.id,
-                format != null ? format.id : SaveFormat.AUTO.id,
-                ch,
-                preset != null ? preset.aacBitrate : 128000,
-                Math.max(durationMs, 1000),
-                framesTotal);
-        long resolvedRecId = explicitRecordingId;
-        if (resolvedRecId <= 0 && replaceTakeId != -1) {
-            resolvedRecId = resolveRecordingId(replaceTakeId);
+        ConversionJob job;
+        synchronized (ConversionJobs.class) {
+            ConversionJob raced = forRaw(rawPath);
+            if (raced != null) return raced;
+            job = new ConversionJob(
+                    UUID.randomUUID().toString(),
+                    jobTitle,
+                    rawPath,
+                    partPath,
+                    preset != null ? preset.id : RecordPreset.MEMO.id,
+                    format != null ? format.id : SaveFormat.AUTO.id,
+                    ch,
+                    preset != null ? preset.aacBitrate : 128000,
+                    Math.max(durationMs, 1000),
+                    framesTotal);
+            long resolvedRecId = explicitRecordingId;
+            if (resolvedRecId <= 0 && replaceTakeId != -1) {
+                resolvedRecId = resolveRecordingId(replaceTakeId);
+            }
+            if (resolvedRecId <= 0) {
+                resolvedRecId = TakesRepository.allocateId();
+            }
+            job.recordingId = resolvedRecId;
+            job.replaceTakeId = replaceTakeId;
+            job.replaceTitle = replaceTitle;
+            job.needsFxBake = needsFxBake;
+            job.fxConfigJson = fxConfigJson;
+            job.rawBytes = rawLength;
+            RAW_TO_RECORDING_ID.put(rawPath, job.recordingId);
+            NEG_TO_RAW.put(job.takeId(), rawPath);
+            ACTIVE.put(job.jobId, job);
+            refreshActiveSnapshot();
         }
-        if (resolvedRecId <= 0) {
-            resolvedRecId = TakesRepository.allocateId();
-        }
-        job.recordingId = resolvedRecId;
-        job.replaceTakeId = replaceTakeId;
-        job.replaceTitle = replaceTitle;
-        job.needsFxBake = needsFxBake;
-        job.fxConfigJson = fxConfigJson;
-        job.rawBytes = raw.length();
-        RAW_TO_RECORDING_ID.put(raw.getAbsolutePath(), job.recordingId);
-        NEG_TO_RAW.put(job.takeId(), raw.getAbsolutePath());
-        ACTIVE.put(job.jobId, job);
-        refreshActiveSnapshot();
         job.write();
         fireChanged();
         return job;
@@ -873,15 +881,27 @@ public final class ConversionJobs {
      */
     public static void recordAdopted(File raw, File fin) {
         if (raw == null || fin == null) return;
-        ConversionJob job = ConversionJob.read(ConversionJob.sidecarFor(raw));
-        if (job == null) return;
-        job.adoptedPath = fin.getAbsolutePath();
-        job.state = ConversionJob.DONE;
-        job.progress = 100;
-        job.updatedAt = System.currentTimeMillis();
-        try {
-            job.write();
-        } catch (Exception ignored) {}
+        synchronized (ConversionJobs.class) {
+            String rawPath = raw.getAbsolutePath();
+            ConversionJob job = null;
+            for (ConversionJob j : ACTIVE.values()) {
+                if (rawPath.equals(j.rawPath)) {
+                    job = j;
+                    break;
+                }
+            }
+            if (job == null) {
+                job = ConversionJob.read(ConversionJob.sidecarFor(raw));
+            }
+            if (job == null) return;
+            job.adoptedPath = fin.getAbsolutePath();
+            job.state = ConversionJob.DONE;
+            job.progress = 100;
+            job.updatedAt = System.currentTimeMillis();
+            try {
+                job.write();
+            } catch (Exception ignored) {}
+        }
     }
 
     /**

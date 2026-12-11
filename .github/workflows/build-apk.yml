@@ -1,19 +1,29 @@
-name: Build Debug APK
+name: Build & Verify Release/Debug
 
 on:
   push:
     branches: [master, main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
         with:
           distribution: 'temurin'
           java-version: '17'
@@ -23,7 +33,7 @@ jobs:
         run: |
           echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
           echo "ANDROID_HOME=$ANDROID_HOME"
-          sdkmanager --install "platform-tools" "platforms;android-36" "build-tools;36.0.0" || true
+          sdkmanager --install "platform-tools" "platforms;android-36" "build-tools;36.0.0"
           yes | sdkmanager --licenses || true
 
       - name: Make gradlew executable
@@ -53,18 +63,20 @@ jobs:
 
       - name: Upload test reports
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: unit-test-reports
           path: app/build/reports/tests/testDebugUnitTest/
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Run lint
         timeout-minutes: 15
-        # Diagnostic wrapper: while lintAnalyzeDebug runs (it can hang),
+        # Diagnostic wrapper: while lintAnalyzeRelease runs (it can hang),
         # snapshot jstack of every JVM so a hung analysis still yields the
         # spinning detector's stack in the lint-report artifact.
         run: |
-          ./gradlew lintDebug --stacktrace &
+          ./gradlew lintRelease -PallowTestAdMobIds=true -PallowUnsignedRelease=true --stacktrace &
           GRADLE_PID=$!
           mkdir -p lint-jstack
           for t in 60 120 180 240 300; do
@@ -81,8 +93,12 @@ jobs:
         if: failure()
         run: |
           python3 - <<'EOF'
-          import xml.etree.ElementTree as ET
-          t = ET.parse('app/build/reports/lint-results-debug.xml')
+          import os, sys, xml.etree.ElementTree as ET
+          path = 'app/build/reports/lint-results-release.xml'
+          if not os.path.exists(path):
+              print(f'Lint report not found at {path}; skipping lint error summary.')
+              sys.exit(0)
+          t = ET.parse(path)
           for issue in t.getroot().iter('issue'):
               if issue.get('severity') == 'Error':
                   locs = [l.get('file', '') + ':' + l.get('line', '?')
@@ -94,14 +110,15 @@ jobs:
 
       - name: Upload lint report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: lint-report
           path: |
-            app/build/reports/lint-results-debug.html
-            app/build/reports/lint-results-debug.xml
+            app/build/reports/lint-results-release.html
+            app/build/reports/lint-results-release.xml
             lint-jstack/
           if-no-files-found: ignore
+          retention-days: 14
 
       - name: Build Debug APK
         run: ./gradlew assembleDebug --stacktrace
@@ -111,15 +128,30 @@ jobs:
         run: ls -lh app/build/outputs/apk/debug/ || echo "No APK dir found"
 
       - name: Upload Debug APK
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: app-debug
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+          retention-days: 14
+
+      - name: Decode release keystore
+        id: keystore
+        env:
+          TAKEONE_KEYSTORE_BASE64: ${{ secrets.TAKEONE_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "${TAKEONE_KEYSTORE_BASE64:-}" ]; then
+            KEYSTORE_PATH="${{ runner.temp }}/takeone-release.jks"
+            (umask 077 && printf '%s' "$TAKEONE_KEYSTORE_BASE64" | tr -d '\r\n' | base64 --decode > "$KEYSTORE_PATH")
+            chmod 600 "$KEYSTORE_PATH"
+            echo "TAKEONE_KEYSTORE_FILE=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+            echo "has_keystore=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_keystore=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Build Release APK
         env:
-          TAKEONE_KEYSTORE_FILE: ${{ secrets.TAKEONE_KEYSTORE_FILE }}
           TAKEONE_KEYSTORE_PASSWORD: ${{ secrets.TAKEONE_KEYSTORE_PASSWORD }}
           TAKEONE_KEY_ALIAS: ${{ secrets.TAKEONE_KEY_ALIAS }}
           TAKEONE_KEY_PASSWORD: ${{ secrets.TAKEONE_KEY_PASSWORD }}
@@ -130,11 +162,11 @@ jobs:
           TAKEONE_ADMOB_APP_OPEN_AD_UNIT_ID: ${{ secrets.TAKEONE_ADMOB_APP_OPEN_AD_UNIT_ID }}
         run: |
           GRADLE_ARGS=""
-          if [ -z "${TAKEONE_ADMOB_APP_ID:-}" ]; then
-            GRADLE_ARGS="$GRADLE_ARGS -PallowTestAdMobIds=true"
-          fi
           if [ -z "${TAKEONE_KEYSTORE_FILE:-}" ]; then
             GRADLE_ARGS="$GRADLE_ARGS -PallowUnsignedRelease=true"
+            if [ -z "${TAKEONE_ADMOB_APP_ID:-}" ]; then
+              GRADLE_ARGS="$GRADLE_ARGS -PallowTestAdMobIds=true"
+            fi
           fi
           ./gradlew assembleRelease $GRADLE_ARGS --stacktrace
 
@@ -144,20 +176,23 @@ jobs:
           UNSIGNED=$(find "$OUT" -maxdepth 1 -name '*-unsigned.apk' | head -1)
           if [ -n "$UNSIGNED" ]; then
             echo "No release keystore configured; signing with a CI test key"
-            keytool -genkeypair -v \
-              -keystore ci-release.keystore \
+            CI_KEYSTORE="${{ runner.temp }}/ci-release.keystore"
+            (umask 077 && keytool -genkeypair -v \
+              -keystore "$CI_KEYSTORE" \
               -alias takeone-ci \
               -storepass takeone-ci \
               -keypass takeone-ci \
               -keyalg RSA -keysize 2048 -validity 10000 \
-              -dname "CN=TakeOne CI, OU=Build, O=TakeOne, C=US"
+              -dname "CN=TakeOne CI, OU=Build, O=TakeOne, C=US")
+            chmod 600 "$CI_KEYSTORE"
             APKSIGNER=$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" \
               -name apksigner -type f | sort -V | tail -1)
             "$APKSIGNER" sign \
-              --ks ci-release.keystore \
+              --ks "$CI_KEYSTORE" \
               --ks-pass pass:takeone-ci \
               --key-pass pass:takeone-ci \
               --out "$OUT/app-release.apk" "$UNSIGNED"
+            rm -f "$UNSIGNED"
           fi
 
       - name: List release APK output
@@ -165,15 +200,15 @@ jobs:
         run: ls -lh app/build/outputs/apk/release/ || true
 
       - name: Upload Release APK
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: app-release-apk
-          path: app/build/outputs/apk/release/*.apk
+          name: ${{ steps.keystore.outputs.has_keystore == 'true' && 'app-release-apk' || 'app-release-ci-test-apk' }}
+          path: app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
+          retention-days: 30
 
       - name: Build Release App Bundle (.aab)
         env:
-          TAKEONE_KEYSTORE_FILE: ${{ secrets.TAKEONE_KEYSTORE_FILE }}
           TAKEONE_KEYSTORE_PASSWORD: ${{ secrets.TAKEONE_KEYSTORE_PASSWORD }}
           TAKEONE_KEY_ALIAS: ${{ secrets.TAKEONE_KEY_ALIAS }}
           TAKEONE_KEY_PASSWORD: ${{ secrets.TAKEONE_KEY_PASSWORD }}
@@ -184,32 +219,58 @@ jobs:
           TAKEONE_ADMOB_APP_OPEN_AD_UNIT_ID: ${{ secrets.TAKEONE_ADMOB_APP_OPEN_AD_UNIT_ID }}
         run: |
           GRADLE_ARGS=""
-          if [ -z "${TAKEONE_ADMOB_APP_ID:-}" ]; then
-            GRADLE_ARGS="$GRADLE_ARGS -PallowTestAdMobIds=true"
-          fi
           if [ -z "${TAKEONE_KEYSTORE_FILE:-}" ]; then
             GRADLE_ARGS="$GRADLE_ARGS -PallowUnsignedRelease=true"
+            if [ -z "${TAKEONE_ADMOB_APP_ID:-}" ]; then
+              GRADLE_ARGS="$GRADLE_ARGS -PallowTestAdMobIds=true"
+            fi
           fi
           ./gradlew bundleRelease $GRADLE_ARGS --stacktrace
 
       - name: Upload Release App Bundle (.aab)
-        uses: actions/upload-artifact@v4
+        if: steps.keystore.outputs.has_keystore == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: app-release-bundle
           path: app/build/outputs/bundle/release/*.aab
-          if-no-files-found: warn
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload R8 ProGuard mapping
+        if: steps.keystore.outputs.has_keystore == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: app-release-mapping
+          path: app/build/outputs/mapping/release/mapping.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Clean up decoded release keystore
+        if: always()
+        run: |
+          KEYSTORE_PATH="${{ runner.temp }}/takeone-release.jks"
+          if [ -f "$KEYSTORE_PATH" ]; then
+            shred -u "$KEYSTORE_PATH" 2>/dev/null || rm -f "$KEYSTORE_PATH"
+          fi
+          CI_KEYSTORE="${{ runner.temp }}/ci-release.keystore"
+          if [ -f "$CI_KEYSTORE" ]; then
+            shred -u "$CI_KEYSTORE" 2>/dev/null || rm -f "$CI_KEYSTORE"
+          fi
 
   # The interesting regressions in this app (RecyclerView stable-id swaps,
   # the conversion service queue, the streaming encoder handoff) only show up
   # on a device, so the instrumentation suite runs here too.
   device-tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
         with:
           distribution: 'temurin'
           java-version: '17'
@@ -217,7 +278,7 @@ jobs:
 
       - name: Setup Android SDK packages
         run: |
-          sdkmanager --install "platform-tools" "platforms;android-36" "build-tools;36.0.0" || true
+          sdkmanager --install "platform-tools" "platforms;android-36" "build-tools;36.0.0"
           yes | sdkmanager --licenses || true
 
       - name: Make gradlew executable
@@ -230,7 +291,7 @@ jobs:
           sudo udevadm trigger --name-match=kvm
 
       - name: Run instrumentation tests on emulator
-        uses: reactivecircus/android-emulator-runner@v2
+        uses: reactivecircus/android-emulator-runner@8c07710601c4b0e50139034f86054e4b09abf601 # v2.33.0
         with:
           api-level: 35
           target: aosp_atd
@@ -266,7 +327,9 @@ jobs:
 
       - name: Upload instrumentation reports
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: device-test-reports
           path: app/build/outputs/androidTest-results/connected/
+          if-no-files-found: ignore
+          retention-days: 14

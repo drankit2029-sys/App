@@ -65,6 +65,7 @@ public class WaveformView extends View {
     private final Paint selBorderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint handlePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint handleGripPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint focusRingPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF rect = new RectF();
 
     private float[] history = new float[COLS];
@@ -191,6 +192,8 @@ public class WaveformView extends View {
         handleGripPaint.setStrokeCap(Paint.Cap.ROUND);
         handleGripPaint.setColor(0xFFF2F4F7);
         handleGripPaint.setStrokeWidth(1.5f);
+        focusRingPaint.setStyle(Paint.Style.STROKE);
+        focusRingPaint.setColor(0xFF4EA1FF);
         setClickable(true);
         setFocusable(true);
         Arrays.fill(history, 0f);
@@ -784,6 +787,7 @@ public class WaveformView extends View {
         final int myGen = waveLoadGen.incrementAndGet();
         new Thread(() -> {
             try {
+                if (waveLoadGen.get() != myGen) return;
                 int curCount;
                 synchronized (WaveformView.this) {
                     curCount = count;
@@ -795,13 +799,17 @@ public class WaveformView extends View {
                         Math.round(endFrac * curCount)));
                 float[] rangePeaks = loadPeaksForRange(raw, curCount, s, e, waveLoadGen, myGen);
                 if (rangePeaks == null || rangePeaks.length != (e - s)) return;
+                boolean applied = false;
                 synchronized (WaveformView.this) {
-                    if (count == curCount && waveLoadGen.get() == myGen) {
+                    if (count == curCount && waveLoadGen.get() == myGen && e <= history.length) {
                         dropFxBaseLocked();
-                        System.arraycopy(rangePeaks, 0, history, s, e - s);
+                        float[] nextHist = Arrays.copyOf(history, history.length);
+                        System.arraycopy(rangePeaks, 0, nextHist, s, e - s);
+                        history = nextHist;
+                        applied = true;
                     }
                 }
-                postInvalidateOnAnimation();
+                if (applied) postInvalidateOnAnimation();
             } catch (Exception ignored) {}
         }, "takeone-fx-peak-sync").start();
     }
@@ -1013,11 +1021,21 @@ public class WaveformView extends View {
         savedReplaceTailPeaks = null;
         savedReplaceRollbackPeaks = null;
         int replaceEnd = count;
+        float fpbBefore = framesPerBar;
         if (tail != null && tail.length > 0) {
             for (float v : tail) {
                 push(v);
             }
         }
+        if (fpbBefore > 0f && framesPerBar > fpbBefore) {
+            int shifts = 0;
+            while (fpbBefore * 1.5f < framesPerBar && shifts < 30) {
+                replaceEnd >>= 1;
+                fpbBefore *= 2f;
+                shifts++;
+            }
+        }
+        replaceEnd = Math.max(0, Math.min(count, replaceEnd));
         playheadPos = replaceEnd;
         playheadIndex = replaceEnd;
         selectionActive = false;
@@ -1348,27 +1366,28 @@ public class WaveformView extends View {
         java.io.File out = peaksFileFor(wav);
         if (out == null) return;
         int n = Math.min(count, Math.min(peaks.length, MAX_HISTORY));
-        java.io.File tmp = new java.io.File(out.getAbsolutePath() + ".tmp");
-        try (java.io.DataOutputStream dos = new java.io.DataOutputStream(
-                new java.io.BufferedOutputStream(new java.io.FileOutputStream(tmp)))) {
-            dos.writeInt(PEAKS_SIDECAR_MAGIC);
-            dos.writeLong(wav.length());
-            dos.writeLong(wav.lastModified());
-            dos.writeLong(totalFrames);
-            dos.writeFloat(fpb > 0f ? fpb : 2400f);
-            dos.writeInt(n);
-            for (int i = 0; i < n; i++) {
-                dos.writeFloat(peaks[i]);
+        java.io.File tmp = null;
+        try {
+            tmp = java.io.File.createTempFile("peaks_", ".tmp", out.getParentFile());
+            try (java.io.DataOutputStream dos = new java.io.DataOutputStream(
+                    new java.io.BufferedOutputStream(new java.io.FileOutputStream(tmp)))) {
+                dos.writeInt(PEAKS_SIDECAR_MAGIC);
+                dos.writeLong(wav.length());
+                dos.writeLong(wav.lastModified());
+                dos.writeLong(totalFrames);
+                dos.writeFloat(fpb > 0f ? fpb : 2400f);
+                dos.writeInt(n);
+                for (int i = 0; i < n; i++) {
+                    dos.writeFloat(peaks[i]);
+                }
+                dos.flush();
             }
-            dos.flush();
         } catch (Exception ignored) {
-            // noinspection ResultOfMethodCallIgnored
-            tmp.delete();
+            if (tmp != null) {
+                // noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+            }
             return;
-        }
-        if (out.exists()) {
-            // noinspection ResultOfMethodCallIgnored
-            out.delete();
         }
         if (!tmp.renameTo(out)) {
             // noinspection ResultOfMethodCallIgnored
@@ -1525,6 +1544,7 @@ public class WaveformView extends View {
         postInvalidateOnAnimation();
 
         new Thread(() -> {
+            if (waveLoadGen.get() != myGen) return;
             try (RandomAccessFile r = new RandomAccessFile(raw, "r")) {
                 Dsp.WavHeader h = Dsp.parseWavHeader(r);
                 int ch = Math.max(1, h.channels);
@@ -1586,7 +1606,9 @@ public class WaveformView extends View {
                     if (Math.abs(framesPerBar - fpbSnapshot) < 1f && count >= endBucket) {
                         int n = Math.min(gapPeaks.length, endBucket - startBucket);
                         if (n > 0 && startBucket + n <= history.length) {
-                            System.arraycopy(gapPeaks, 0, history, startBucket, n);
+                            float[] nextHist = Arrays.copyOf(history, history.length);
+                            System.arraycopy(gapPeaks, 0, nextHist, startBucket, n);
+                            history = nextHist;
                         }
                     }
                     if (detailSlots > 0 && liveDetailCurFrame <= readEnd + Math.round(LIVE_DETAIL_FPB * 80)) {
@@ -1594,10 +1616,12 @@ public class WaveformView extends View {
                         int liveExtra = (liveDetailCount > 0 && liveDetailBaseFrame >= readEnd)
                                 ? Math.min(liveDetailCount, LIVE_DETAIL_CAP - detailSlots)
                                 : 0;
+                        float[] nextDet = new float[liveDetail.length];
                         if (liveExtra > 0) {
-                            System.arraycopy(liveDetail, 0, liveDetail, detailSlots, liveExtra);
+                            System.arraycopy(liveDetail, 0, nextDet, detailSlots, liveExtra);
                         }
-                        System.arraycopy(detailPeaks, 0, liveDetail, 0, detailSlots);
+                        System.arraycopy(detailPeaks, 0, nextDet, 0, detailSlots);
+                        liveDetail = nextDet;
                         liveDetailBaseFrame = detailStart;
                         liveDetailCount = detailSlots + liveExtra;
                         if (liveDetailCurFrame < readEnd) liveDetailCurFrame = readEnd;
@@ -1672,7 +1696,7 @@ public class WaveformView extends View {
         }
     }
 
-    public float getZoom() {
+    public synchronized float getZoom() {
         return zoom;
     }
 
@@ -1841,6 +1865,7 @@ public class WaveformView extends View {
         final int myGen = waveLoadGen.incrementAndGet();
         new Thread(() -> {
             try {
+                if (waveLoadGen.get() != myGen) return;
                 long payload = RecordingEngine.payloadBytesOf(raw);
                 FormatConverter.WavInfo info = FormatConverter.readFloatWav(raw);
                 long totalFrames = payload / 4 / Math.max(1, info.channels);
@@ -1850,21 +1875,22 @@ public class WaveformView extends View {
                 if (sidecar != null && sidecar.length > 0) {
                     putCachedPeaks(raw, buckets20Hz, sidecar);
                     if (waveLoadGen.get() == myGen) {
-                        applyLoadedPeaks(sidecar, totalFrames, onLoaded);
+                        applyLoadedPeaks(sidecar, totalFrames, onLoaded, myGen);
                     }
                     return;
                 }
                 float[] cached = getCachedPeaks(raw, buckets20Hz);
                 if (cached != null && cached.length > 0) {
                     if (waveLoadGen.get() == myGen) {
-                        applyLoadedPeaks(cached, totalFrames, onLoaded);
+                        applyLoadedPeaks(cached, totalFrames, onLoaded, myGen);
                     }
                     return;
                 }
                 if (totalFrames > COARSE_PREVIEW_MIN_FRAMES) {
                     float[] coarse = loadPeaksCoarseFast(raw, buckets20Hz);
-                    if (coarse.length > 0 && waveLoadGen.get() == myGen) {
-                        applyLoadedPeaks(coarse, totalFrames, onLoaded);
+                    if (waveLoadGen.get() != myGen) return;
+                    if (coarse.length > 0 && !applyLoadedPeaks(coarse, totalFrames, onLoaded, myGen)) {
+                        return;
                     }
                     float[] exact = loadPeaksExactBuckets(raw, buckets20Hz, waveLoadGen, myGen);
                     if (exact != null && exact.length > 0 && waveLoadGen.get() == myGen) {
@@ -1874,7 +1900,7 @@ public class WaveformView extends View {
                 }
                 float[] peaks = loadPeaksExactBuckets(raw, buckets20Hz, waveLoadGen, myGen);
                 if (peaks == null || peaks.length == 0 || waveLoadGen.get() != myGen) return;
-                applyLoadedPeaks(peaks, totalFrames, onLoaded);
+                applyLoadedPeaks(peaks, totalFrames, onLoaded, myGen);
             } catch (Exception ignored) {}
         }, "takeone-wave-load").start();
     }
@@ -1884,6 +1910,7 @@ public class WaveformView extends View {
         final int myGen = waveLoadGen.incrementAndGet();
         new Thread(() -> {
             try {
+                if (waveLoadGen.get() != myGen) return;
                 long payload = RecordingEngine.payloadBytesOf(raw);
                 FormatConverter.WavInfo info = FormatConverter.readFloatWav(raw);
                 long totalFrames = payload / 4 / Math.max(1, info.channels);
@@ -1893,21 +1920,22 @@ public class WaveformView extends View {
                 if (sidecar != null && sidecar.length > 0) {
                     putCachedPeaks(raw, buckets20Hz, sidecar);
                     if (waveLoadGen.get() == myGen) {
-                        applyTwentyHzPeaks(sidecar, totalFrames, onLoaded);
+                        applyTwentyHzPeaks(sidecar, totalFrames, onLoaded, myGen);
                     }
                     return;
                 }
                 float[] cached = getCachedPeaks(raw, buckets20Hz);
                 if (cached != null && cached.length > 0) {
                     if (waveLoadGen.get() == myGen) {
-                        applyTwentyHzPeaks(cached, totalFrames, onLoaded);
+                        applyTwentyHzPeaks(cached, totalFrames, onLoaded, myGen);
                     }
                     return;
                 }
                 if (totalFrames > COARSE_PREVIEW_MIN_FRAMES) {
                     float[] coarse = loadPeaksCoarseFast(raw, buckets20Hz);
-                    if (coarse.length > 0 && waveLoadGen.get() == myGen) {
-                        applyTwentyHzPeaks(coarse, totalFrames, onLoaded);
+                    if (waveLoadGen.get() != myGen) return;
+                    if (coarse.length > 0 && !applyTwentyHzPeaks(coarse, totalFrames, onLoaded, myGen)) {
+                        return;
                     }
                     float[] exact = loadPeaksExactBuckets(raw, buckets20Hz, waveLoadGen, myGen);
                     if (exact != null && exact.length > 0 && waveLoadGen.get() == myGen) {
@@ -1917,20 +1945,24 @@ public class WaveformView extends View {
                 }
                 float[] peaks = loadPeaksExactBuckets(raw, buckets20Hz, waveLoadGen, myGen);
                 if (peaks == null || peaks.length == 0 || waveLoadGen.get() != myGen) return;
-                applyTwentyHzPeaks(peaks, totalFrames, onLoaded);
+                applyTwentyHzPeaks(peaks, totalFrames, onLoaded, myGen);
             } catch (Exception ignored) {}
         }, "takeone-wave-load-20hz").start();
     }
 
-    private void applyTwentyHzPeaks(float[] peaks, long totalFrames, Runnable onLoaded) {
+    private boolean applyTwentyHzPeaks(float[] peaks, long totalFrames, Runnable onLoaded,
+                                       long expectedGen) {
         synchronized (WaveformView.this) {
-            if (history.length < peaks.length) {
-                history = new float[Math.min(MAX_HISTORY,
-                        Math.max(COLS, peaks.length))];
-            }
-            Arrays.fill(history, 0f);
-            count = Math.min(peaks.length, history.length);
-            System.arraycopy(peaks, 0, history, 0, count);
+            if (waveLoadGen.get() != expectedGen) return false;
+            clearLiveDetailLocked();
+            dropFxBaseLocked();
+            int nextCap = history.length < peaks.length
+                    ? Math.min(MAX_HISTORY, Math.max(COLS, peaks.length))
+                    : history.length;
+            float[] nextHist = new float[nextCap];
+            count = Math.min(peaks.length, nextHist.length);
+            System.arraycopy(peaks, 0, nextHist, 0, count);
+            history = nextHist;
             framesPerBar = totalFrames > 0
                     ? Math.max(240f, totalFrames / (float) Math.max(1, count))
                     : 2400f;
@@ -1941,6 +1973,7 @@ public class WaveformView extends View {
         }
         postInvalidate();
         if (onLoaded != null) post(onLoaded);
+        return true;
     }
 
     private void refineLoadedPeaksInPlace(float[] exact, int expectedGen) {
@@ -1951,7 +1984,9 @@ public class WaveformView extends View {
             if (fxBaseHistory != null && fxBaseCount >= n) {
                 System.arraycopy(exact, 0, fxBaseHistory, 0, n);
             } else {
-                System.arraycopy(exact, 0, history, 0, n);
+                float[] nextHist = Arrays.copyOf(history, history.length);
+                System.arraycopy(exact, 0, nextHist, 0, n);
+                history = nextHist;
             }
         }
         postInvalidate();
@@ -2142,31 +2177,32 @@ public class WaveformView extends View {
         }
     }
 
-    private void applyLoadedPeaks(float[] peaks, long totalFrames, Runnable onLoaded) {
+    private boolean applyLoadedPeaks(float[] peaks, long totalFrames, Runnable onLoaded,
+                                     long expectedGen) {
         synchronized (WaveformView.this) {
+            if (waveLoadGen.get() != expectedGen) return false;
             dropFxBaseLocked();
             int n = Math.min(peaks.length, MAX_HISTORY);
             int livePushed = count;
             int totalNeeded = Math.min(MAX_HISTORY, n + livePushed);
-            while (history.length < totalNeeded
-                    && history.length < MAX_HISTORY) {
-                float[] bigger = new float[Math.min(MAX_HISTORY,
-                        history.length * 2)];
-                System.arraycopy(history, 0, bigger, 0, count);
-                history = bigger;
+            int nextCap = history.length;
+            while (nextCap < totalNeeded && nextCap < MAX_HISTORY) {
+                nextCap = Math.min(MAX_HISTORY, nextCap * 2);
             }
+            float[] nextHist = new float[Math.max(nextCap, totalNeeded)];
             if (livePushed > 0) {
                 int keepLive = Math.min(livePushed,
-                        MAX_HISTORY - n);
+                        Math.min(history.length, nextHist.length - n));
                 if (keepLive > 0) {
-                    System.arraycopy(history, 0, history, n, keepLive);
+                    System.arraycopy(history, 0, nextHist, n, keepLive);
                 }
-                System.arraycopy(peaks, 0, history, 0, n);
+                System.arraycopy(peaks, 0, nextHist, 0, n);
                 count = n + Math.max(0, keepLive);
             } else {
-                System.arraycopy(peaks, 0, history, 0, n);
+                System.arraycopy(peaks, 0, nextHist, 0, n);
                 count = n;
             }
+            history = nextHist;
             playheadIndex = count;
             playheadPos = count;
             // Scale framesPerBar to actual take duration when capped at MAX_HISTORY:
@@ -2178,6 +2214,7 @@ public class WaveformView extends View {
         }
         postInvalidate();
         if (onLoaded != null) post(onLoaded);
+        return true;
     }
 
     // ---- Red Waveform Center-Playhead Coordinate Math ----
@@ -2494,6 +2531,7 @@ public class WaveformView extends View {
         float fxE;
         final float[] hist;
         final float[] det;
+        final boolean hasReplaceTail;
         final int detCount;
         final long detBaseFrame;
         final float curFpb;
@@ -2502,7 +2540,8 @@ public class WaveformView extends View {
             n = Math.min(count, hist != null ? hist.length : 0);
             det = liveDetail;
             repInPlace = replacingInPlace;
-            detCount = (!repInPlace && savedReplaceTailPeaks == null && !fxRegionActive)
+            hasReplaceTail = (savedReplaceTailPeaks != null);
+            detCount = (!repInPlace && !hasReplaceTail && !fxRegionActive)
                     ? Math.min(liveDetailCount, det != null ? det.length : 0) : 0;
             detBaseFrame = liveDetailBaseFrame;
             curFpb = framesPerBar > 0f ? framesPerBar : 2400f;
@@ -2559,7 +2598,7 @@ public class WaveformView extends View {
             long kMax = (long) Math.ceil((headPos + (w - centerX + barW) / gap) / bucketsPerBar) + 1L;
             long kStart = Math.max(0L, kMin);
             long kEnd = Math.min((long) Math.ceil(n / (double) bucketsPerBar), kMax);
-            if (isLive && !repInPlace && savedReplaceTailPeaks == null) {
+            if (isLive && !repInPlace && !hasReplaceTail) {
                 // Live append capture only has buckets up to the interpolated
                 // head; in-place Replace keeps the future bars visible.
                 kEnd = Math.min(kEnd,
@@ -2689,6 +2728,29 @@ public class WaveformView extends View {
         if (!isLive && n > 0) {
             canvas.drawCircle(centerX, topY + 3f * density, 3.2f * density, playPaint);
         }
+        drawFocusRing(canvas, w, h);
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        waveLoadGen.incrementAndGet();
+        super.onDetachedFromWindow();
+    }
+
+    @Override
+    protected void onFocusChanged(boolean gainFocus, int direction,
+                                  android.graphics.Rect previouslyFocusedRect) {
+        super.onFocusChanged(gainFocus, direction, previouslyFocusedRect);
+        invalidate();
+    }
+
+    private void drawFocusRing(Canvas canvas, int w, int h) {
+        if (!isFocused()) return;
+        float stroke = Math.max(2f, 2f * getResources().getDisplayMetrics().density);
+        focusRingPaint.setStrokeWidth(stroke);
+        focusRingPaint.setColor(0xFF4EA1FF);
+        float inset = stroke * 0.5f;
+        canvas.drawRect(inset, inset, w - inset, h - inset, focusRingPaint);
     }
 
     private static String formatA11ySeconds(float bucketPos, float fpb) {
@@ -2697,7 +2759,7 @@ public class WaveformView extends View {
         long totalSec = ms / 1000L;
         long mins = totalSec / 60L;
         long secs = totalSec % 60L;
-        return String.format(java.util.Locale.US, "%d:%02d", mins, secs);
+        return String.format(java.util.Locale.getDefault(), "%d:%02d", mins, secs);
     }
 
     private synchronized String buildAccessibilityDescriptionLocked() {

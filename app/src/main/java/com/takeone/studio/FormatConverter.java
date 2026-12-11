@@ -546,6 +546,10 @@ public final class FormatConverter {
                         throw new IllegalStateException(
                                 "not an ogg or webm opus container");
                     }
+                    if (isOgg && !hasOggEosPage(r)) {
+                        throw new IllegalStateException(
+                                "ogg opus truncated (no EOS page)");
+                    }
                     if (isWebm && !containsBox(r, new byte[]{0x1F, 0x43,
                             (byte) 0xB6, 0x75})) {
                         throw new IllegalStateException(
@@ -581,8 +585,18 @@ public final class FormatConverter {
                     if (Dsp.wavDurationMs(dst) <= 0) {
                         throw new IllegalStateException("wav has no audio");
                     }
-                    if (fmt == SaveFormat.WAV32) {
-                        Dsp.WavHeader wh = Dsp.parseWavHeader(r);
+                    Dsp.WavHeader wh = Dsp.parseWavHeader(r);
+                    if (fmt == SaveFormat.WAV16) {
+                        if (wh.audioFormat != 1 || wh.bits != 16) {
+                            throw new IllegalStateException(
+                                    "not a 16-bit pcm wav");
+                        }
+                    } else if (fmt == SaveFormat.WAV24) {
+                        if (wh.audioFormat != 1 || wh.bits != 24) {
+                            throw new IllegalStateException(
+                                    "not a 24-bit pcm wav");
+                        }
+                    } else if (fmt == SaveFormat.WAV32) {
                         if (wh.audioFormat != 3 || wh.bits != 32) {
                             throw new IllegalStateException(
                                     "not a 32-bit float wav");
@@ -595,6 +609,29 @@ public final class FormatConverter {
                 r.close();
             } catch (Exception ignored) {}
         }
+    }
+
+    /**
+     * Reads the last {@code <= 65536} bytes of an Ogg file and returns true
+     * only if an "OggS" page header exists with the EOS flag (0x04) set.
+     */
+    private static boolean hasOggEosPage(RandomAccessFile r) throws Exception {
+        long len = r.length();
+        int readLen = (int) Math.min(65536L, len);
+        if (readLen < 27) return false;
+        byte[] buf = new byte[readLen];
+        r.seek(len - readLen);
+        r.readFully(buf, 0, readLen);
+        int limit = readLen - 27;
+        for (int pos = 0; pos <= limit; pos++) {
+            if (buf[pos] == 'O' && buf[pos + 1] == 'g'
+                    && buf[pos + 2] == 'g' && buf[pos + 3] == 'S'
+                    && buf[pos + 4] == 0
+                    && (buf[pos + 5] & 0x04) != 0) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** True when the 4-byte token occurs anywhere in the file. */
@@ -693,6 +730,9 @@ public final class FormatConverter {
         Dsp.FirDecimator decimator = exactIntDecim
                 ? new Dsp.FirDecimator(decim, Dsp.firLowpass(cutoff, taps))
                 : null;
+        Dsp.Resampler resampler = exactIntDecim
+                ? null
+                : new Dsp.Resampler(info.sampleRate, outRate, 1);
 
         final int ch = info.channels;
         final long totalFrames = info.dataBytes / 4 / Math.max(1, ch);
@@ -725,9 +765,6 @@ public final class FormatConverter {
             int pendLen = 0;
             long readFrames = 0;
             long fed = 0;
-            double srcPos = 0.0;
-            float prevMono = 0f;
-            boolean hasPrevMono = false;
             boolean tailFlushed = false;
             boolean inEos = false;
             boolean outEos = false;
@@ -771,57 +808,60 @@ public final class FormatConverter {
                                     mono[f] = fb.get(f);
                                 }
                             }
-                            int maxChunkOut = exactIntDecim
-                                    ? (want / decim + taps + 16)
-                                    : ((int) Math.ceil((want + 1.0) / stepRatio) + 16);
-                            int need = pendLen + maxChunkOut;
-                            if (need > pend.length) {
-                                short[] bigger = new short[Math.max(
-                                        pend.length * 2, need)];
-                                System.arraycopy(pend, 0, bigger, 0, pendLen);
-                                pend = bigger;
-                            }
                             if (exactIntDecim) {
+                                int need = pendLen + (want / decim + taps + 16);
+                                if (need > pend.length) {
+                                    short[] bigger = new short[Math.max(
+                                            pend.length * 2, need)];
+                                    System.arraycopy(pend, 0, bigger, 0, pendLen);
+                                    pend = bigger;
+                                }
                                 pendLen += decimator.push(mono, want, pend,
                                         pendLen);
                             } else {
-                                while (srcPos < want - 1) {
-                                    float s;
-                                    if (srcPos < 0.0) {
-                                        float frac = (float) (srcPos + 1.0);
-                                        s = prevMono + (mono[0] - prevMono) * frac;
-                                    } else {
-                                        int i0 = (int) srcPos;
-                                        float frac = (float) (srcPos - i0);
-                                        s = mono[i0] + (mono[i0 + 1] - mono[i0]) * frac;
-                                    }
+                                float[] resampled = resampler.push(mono, want);
+                                int need = pendLen + resampled.length;
+                                if (need > pend.length) {
+                                    short[] bigger = new short[Math.max(
+                                            pend.length * 2, need)];
+                                    System.arraycopy(pend, 0, bigger, 0, pendLen);
+                                    pend = bigger;
+                                }
+                                for (int i = 0; i < resampled.length; i++) {
+                                    float s = resampled[i];
                                     if (s > 1f) s = 1f;
                                     else if (s < -1f) s = -1f;
                                     pend[pendLen++] = (short) (s * 32767f);
-                                    srcPos += stepRatio;
                                 }
-                                prevMono = mono[want - 1];
-                                hasPrevMono = true;
-                                srcPos -= want;
                             }
                             readFrames += want;
                         } else if (readFrames >= totalFrames
                                 && !tailFlushed) {
-                            int need = pendLen + taps + 16;
-                            if (need > pend.length) {
-                                short[] bigger = new short[Math.max(
-                                        pend.length * 2, need)];
-                                System.arraycopy(pend, 0, bigger, 0, pendLen);
-                                pend = bigger;
-                            }
                             if (exactIntDecim) {
+                                int need = pendLen + taps + 16;
+                                if (need > pend.length) {
+                                    short[] bigger = new short[Math.max(
+                                            pend.length * 2, need)];
+                                    System.arraycopy(pend, 0, bigger, 0, pendLen);
+                                    pend = bigger;
+                                }
                                 pendLen += decimator.flush(totalFrames, pend,
                                         pendLen);
-                            } else if (hasPrevMono && srcPos >= -1.0 && srcPos < 0.0) {
-                                float s = prevMono;
-                                if (s > 1f) s = 1f;
-                                else if (s < -1f) s = -1f;
-                                pend[pendLen++] = (short) (s * 32767f);
+                            } else {
+                                float[] tail = resampler.flush();
+                                int need = pendLen + tail.length;
+                                if (need > pend.length) {
+                                    short[] bigger = new short[Math.max(
+                                            pend.length * 2, need)];
+                                    System.arraycopy(pend, 0, bigger, 0, pendLen);
+                                    pend = bigger;
+                                }
+                                for (int i = 0; i < tail.length; i++) {
+                                    float s = tail[i];
+                                    if (s > 1f) s = 1f;
+                                    else if (s < -1f) s = -1f;
+                                    pend[pendLen++] = (short) (s * 32767f);
+                                }
                             }
                             // Zero-pad the final partial frame so every
                             // queued buffer is an exact AMR frame multiple.

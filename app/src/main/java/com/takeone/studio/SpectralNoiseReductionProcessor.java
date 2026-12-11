@@ -19,7 +19,7 @@ final class SpectralNoiseReductionProcessor extends AudioProcessor {
     private final FxParameter sensitivity = addParameter(FxParameter.floatParam(
             "snr_sens", "Sensitivity", " dB", 0f, 24f, 6f));
     private final FxParameter freqSmooth = addParameter(FxParameter.intParam(
-            "snr_smooth", "Freq Smoothing", " bins", 0, 12, 1, 2));
+            "snr_smooth", "Freq Smoothing", " bins", R.string.fx_unit_bins, 0, 12, 1, 2));
     private final FxParameter mode = addParameter(FxParameter.enumParam(
             "snr_mode", "Mode", MODE_LABELS, 0));
 

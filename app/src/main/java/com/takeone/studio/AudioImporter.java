@@ -7,6 +7,7 @@ import android.media.MediaFormat;
 import android.media.MediaMetadataRetriever;
 
 import java.io.File;
+import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -19,10 +20,13 @@ import java.util.Locale;
  */
 public final class AudioImporter {
 
+    /** Hard ceiling on imported audio size (2 GiB). */
+    private static final long MAX_IMPORT_BYTES = 2L * 1024L * 1024L * 1024L;
+
     /** Refuse the copy up front when the SAF size is known and storage is short. */
     private static void requireDiskRoom(android.content.Context ctx,
                                         android.net.Uri uri, File dir,
-                                        long multiplier) {
+                                        long multiplier) throws IOException {
         long size = -1;
         android.database.Cursor c = null;
         try {
@@ -39,14 +43,21 @@ public final class AudioImporter {
                 try { c.close(); } catch (Exception ignored) {}
             }
         }
-        if (size <= 0) return;
+        if (size <= 0 || multiplier <= 0) return;
+        if (size > MAX_IMPORT_BYTES) {
+            throw new IOException("Imported audio exceeds maximum allowed size");
+        }
+        if (size > Long.MAX_VALUE / multiplier) {
+            throw new IOException("Imported audio exceeds maximum allowed size");
+        }
+        long requiredBytes = size * multiplier;
         try {
             android.os.StatFs s =
                     new android.os.StatFs(dir.getAbsolutePath());
-            if (s.getAvailableBytes() < size * multiplier) {
+            if (s.getAvailableBytes() < requiredBytes) {
                 throw new IllegalStateException(
                         "Not enough free storage to import (need about "
-                                + (size * multiplier / (1024L * 1024L))
+                                + (requiredBytes / (1024L * 1024L))
                                 + " MB)");
             }
         } catch (IllegalStateException ise) {
@@ -79,6 +90,13 @@ public final class AudioImporter {
 
     /** Bound on draining a decoder that never signals end of stream. */
     private static final long DRAIN_TIMEOUT_MS = 10_000L;
+
+    private static final java.util.Set<String> ALLOWED_AUDIO_EXTENSIONS =
+            new java.util.HashSet<>(java.util.Arrays.asList(
+                    "m4a", "mp3", "wav", "ogg", "oga", "opus", "flac", "aac",
+                    "3gp", "3gpp", "3ga", "amr", "webm", "mp4", "caf", "aif",
+                    "aiff", "wma"
+            ));
 
     private AudioImporter() {}
 
@@ -113,6 +131,9 @@ public final class AudioImporter {
         if (ctx == null || uri == null || targetDir == null) {
             throw new IllegalArgumentException("missing import source");
         }
+        if (!"content".equals(uri.getScheme())) {
+            throw new java.io.IOException("unsupported uri scheme");
+        }
         String display = queryDisplayName(ctx, uri);
         String ext = extensionOf(display);
         if (ext.isEmpty()) {
@@ -124,6 +145,7 @@ public final class AudioImporter {
         String rawTitle = stripExtension(display != null ? display
                 : "Imported_" + System.currentTimeMillis());
         String cleanBase = rawTitle.replaceAll("[\\\\/:*?\"<>|]", "_").trim();
+        cleanBase = sanitizeSessionBase(cleanBase.isEmpty() ? "Imported" : cleanBase);
         if (cleanBase.isEmpty()) cleanBase = "Imported";
         String prettyTitle = Dsp.prettyFileTitle(cleanBase + "." + ext);
         if (prettyTitle.isEmpty()) prettyTitle = cleanBase;
@@ -137,8 +159,15 @@ public final class AudioImporter {
                          new java.io.FileOutputStream(dst)) {
                 if (in == null) throw new java.io.IOException("cannot open uri");
                 byte[] buf = new byte[262144];
+                long totalCopied = 0L;
                 int n;
-                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                while ((n = in.read(buf)) > 0) {
+                    totalCopied += n;
+                    if (totalCopied > MAX_IMPORT_BYTES) {
+                        throw new IOException("Imported audio exceeds maximum allowed size");
+                    }
+                    out.write(buf, 0, n);
+                }
                 out.getFD().sync();
             }
             if (!dst.exists() || dst.length() <= 0) {
@@ -149,7 +178,9 @@ public final class AudioImporter {
             if ("wav".equals(ext)) {
                 try (RandomAccessFile r = new RandomAccessFile(dst, "r")) {
                     Dsp.WavHeader h = Dsp.parseWavHeader(r);
-                    if (h.channels < 1 || h.channels > 2 || h.sampleRate <= 0) {
+                    if (h.channels < 1 || h.channels > 2
+                            || h.sampleRate < Dsp.MIN_SAMPLE_RATE
+                            || h.sampleRate > Dsp.MAX_SAMPLE_RATE) {
                         throw new IllegalStateException("unsupported wav");
                     }
                     long onDisk = Math.max(0L, r.length() - h.dataStart);
@@ -175,14 +206,25 @@ public final class AudioImporter {
         }
     }
 
-    private static File uniqueImportedFile(File dir, String base, String ext) {
+    private static File uniqueImportedFile(File dir, String base, String ext)
+            throws java.io.IOException {
+        String safeBase = sanitizeSessionBase(base);
+        String canonicalDir = dir.getCanonicalPath();
+        String prefix = canonicalDir.endsWith(File.separator)
+                ? canonicalDir : canonicalDir + File.separator;
         String stamp = new java.text.SimpleDateFormat("yyyyMMdd_HHmmss",
                 Locale.US).format(new java.util.Date());
-        File c = new File(dir, base + "_" + stamp + "." + ext);
+        File c = new File(dir, safeBase + "_" + stamp + "." + ext);
+        if (!c.getCanonicalPath().startsWith(prefix)) {
+            throw new java.io.IOException("invalid import destination path");
+        }
         if (!c.exists()) return c;
         int i = 2;
         while (true) {
-            File n = new File(dir, base + "_" + stamp + " (" + i + ")." + ext);
+            File n = new File(dir, safeBase + "_" + stamp + " (" + i + ")." + ext);
+            if (!n.getCanonicalPath().startsWith(prefix)) {
+                throw new java.io.IOException("invalid import destination path");
+            }
             if (!n.exists()) return n;
             i++;
         }
@@ -297,8 +339,14 @@ public final class AudioImporter {
         if (ctx == null || uri == null || targetDir == null) {
             throw new IllegalArgumentException("missing import source");
         }
+        if (!"content".equals(uri.getScheme())) {
+            throw new java.io.IOException("unsupported uri scheme");
+        }
         String display = queryDisplayName(ctx, uri);
         String ext = extensionOf(display);
+        if (ext.isEmpty()) {
+            ext = extensionFromMime(ctx, uri);
+        }
         requireDiskRoom(ctx, uri, ctx.getCacheDir(), 2);
         File temp = File.createTempFile("takeone_import_",
                 ext.isEmpty() ? ".audio" : "." + ext, ctx.getCacheDir());
@@ -309,8 +357,15 @@ public final class AudioImporter {
                          new java.io.FileOutputStream(temp)) {
                 if (in == null) throw new java.io.IOException("cannot open uri");
                 byte[] buf = new byte[262144];
+                long totalCopied = 0L;
                 int n;
-                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                while ((n = in.read(buf)) > 0) {
+                    totalCopied += n;
+                    if (totalCopied > MAX_IMPORT_BYTES) {
+                        throw new IOException("Imported audio exceeds maximum allowed size");
+                    }
+                    out.write(buf, 0, n);
+                }
             }
             String base = stripExtension(display != null ? display
                     : "Imported_" + System.currentTimeMillis());
@@ -338,9 +393,16 @@ public final class AudioImporter {
 
     private static String extensionOf(String name) {
         if (name == null) return "";
-        int dot = name.lastIndexOf('.');
-        if (dot < 0 || dot == name.length() - 1) return "";
-        return name.substring(dot + 1).toLowerCase(java.util.Locale.US);
+        int slash = Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\'));
+        String base = slash >= 0 ? name.substring(slash + 1) : name;
+        int dot = base.lastIndexOf('.');
+        if (dot < 0 || dot == base.length() - 1) return "";
+        String raw = base.substring(dot + 1).trim().toLowerCase(java.util.Locale.US);
+        String sanitized = raw.replaceAll("[^a-z0-9]", "");
+        if (!sanitized.equals(raw) || !ALLOWED_AUDIO_EXTENSIONS.contains(sanitized)) {
+            return "";
+        }
+        return sanitized;
     }
 
     private static String stripExtension(String name) {
@@ -405,16 +467,75 @@ public final class AudioImporter {
         return dst;
     }
 
-    private static File uniqueSession(File dir, String base) {
+    private static final int MAX_SESSION_BASE_CHARS = 60;
+    private static final int MAX_SESSION_BASE_UTF8_BYTES = 60;
+
+    private static String sanitizeSessionBase(String base) {
+        if (base == null) return "imported";
+        String s = base.replaceAll("[\\x00-\\x1F\\x7F]", "")
+                .replace('/', '_')
+                .replace('\\', '_')
+                .replace("..", "_")
+                .trim();
+        while (!s.isEmpty() && (s.charAt(0) == '.' || Character.isWhitespace(s.charAt(0)))) {
+            s = s.substring(1);
+        }
+        while (!s.isEmpty() && (s.charAt(s.length() - 1) == '.'
+                || Character.isWhitespace(s.charAt(s.length() - 1)))) {
+            s = s.substring(0, s.length() - 1);
+        }
+        if (s.length() > MAX_SESSION_BASE_CHARS
+                || s.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
+                        > MAX_SESSION_BASE_UTF8_BYTES) {
+            StringBuilder capped = new StringBuilder(
+                    Math.min(s.length(), MAX_SESSION_BASE_CHARS));
+            int utf8Bytes = 0;
+            for (int i = 0; i < s.length(); ) {
+                int cp = s.codePointAt(i);
+                int charCount = Character.charCount(cp);
+                int cpBytes = (cp <= 0x7F) ? 1
+                        : (cp <= 0x7FF) ? 2
+                        : (cp <= 0xFFFF) ? 3 : 4;
+                if (capped.length() + charCount > MAX_SESSION_BASE_CHARS
+                        || utf8Bytes + cpBytes > MAX_SESSION_BASE_UTF8_BYTES) {
+                    break;
+                }
+                capped.appendCodePoint(cp);
+                utf8Bytes += cpBytes;
+                i += charCount;
+            }
+            s = capped.toString();
+            while (!s.isEmpty() && (s.charAt(s.length() - 1) == '.'
+                    || Character.isWhitespace(s.charAt(s.length() - 1)))) {
+                s = s.substring(0, s.length() - 1);
+            }
+        }
+        return s.isEmpty() ? "imported" : s;
+    }
+
+    private static File uniqueSession(File dir, String base) throws IOException {
+        if (dir == null) {
+            throw new IOException("Target directory is null");
+        }
+        String safeBase = sanitizeSessionBase(base);
+        String dirCanonical = dir.getCanonicalPath();
+        String dirPrefix = dirCanonical.endsWith(File.separator)
+                ? dirCanonical : dirCanonical + File.separator;
         String stamp = new java.text.SimpleDateFormat("yyyyMMdd_HHmmss",
                 java.util.Locale.US).format(new java.util.Date());
-        File c = new File(dir, base + "_" + stamp + ".raw.wav");
-        if (!c.exists()) return c;
+        File candidate = new File(dir, safeBase + "_" + stamp + ".raw.wav");
+        if (!candidate.getCanonicalPath().startsWith(dirPrefix)) {
+            throw new IOException("Session path escapes target directory");
+        }
+        if (!candidate.exists()) return candidate;
         int i = 2;
         while (true) {
-            File n = new File(dir, base + "_" + stamp + " (" + i
+            candidate = new File(dir, safeBase + "_" + stamp + " (" + i
                     + ").raw.wav");
-            if (!n.exists()) return n;
+            if (!candidate.getCanonicalPath().startsWith(dirPrefix)) {
+                throw new IOException("Session path escapes target directory");
+            }
+            if (!candidate.exists()) return candidate;
             i++;
         }
     }
@@ -427,7 +548,8 @@ public final class AudioImporter {
             Dsp.WavHeader h = Dsp.parseWavHeader(r);
             int ch = h.channels;
             int sr = h.sampleRate;
-            if (ch < 1 || ch > 2) {
+            if (ch < 1 || ch > 2
+                    || sr < Dsp.MIN_SAMPLE_RATE || sr > Dsp.MAX_SAMPLE_RATE) {
                 throw new IllegalStateException("unsupported wav (need mono/stereo)");
             }
             int bytesPerSample;
@@ -446,6 +568,9 @@ public final class AudioImporter {
             if (h.audioFormat == 3 && h.bits == 32
                     && sr == RecordingEngine.SAMPLE_RATE) {
                 long payloadBytes = totalSrcFrames * ch * 4L;
+                if (payloadBytes > MAX_IMPORT_BYTES) {
+                    throw new IOException("Decoded audio exceeds maximum allowed size");
+                }
                 try (RandomAccessFile w = new RandomAccessFile(dst, "rw")) {
                     w.setLength(0);
                     w.write(RecordingEngine.wavHeader(ch, payloadBytes));
@@ -504,6 +629,7 @@ public final class AudioImporter {
                     ? new Dsp.Resampler(sr, RecordingEngine.SAMPLE_RATE, ch)
                     : null;
             RandomAccessFile w = new RandomAccessFile(dst, "rw");
+            boolean exceededLimit = false;
             try {
                 w.setLength(0);
                 w.write(RecordingEngine.wavHeader(ch, 0));
@@ -548,14 +674,24 @@ public final class AudioImporter {
                         }
                     }
                     if (!needResample) {
+                        long addBytes = (long) samplesToRead * 4L;
+                        if (payloadBytes + addBytes > MAX_IMPORT_BYTES) {
+                            exceededLimit = true;
+                            throw new IOException("Decoded audio exceeds maximum allowed size");
+                        }
                         Dsp.writeFloatsLE(w, fbuf, 0, samplesToRead);
-                        payloadBytes += (long) samplesToRead * 4L;
+                        payloadBytes += addBytes;
                     } else {
                         float[] samples = resampler.push(fbuf, want);
                         int outFrames = samples.length / ch;
                         if (outFrames > 0) {
+                            long addBytes = (long) outFrames * ch * 4L;
+                            if (payloadBytes + addBytes > MAX_IMPORT_BYTES) {
+                                exceededLimit = true;
+                                throw new IOException("Decoded audio exceeds maximum allowed size");
+                            }
                             Dsp.writeFloatsLE(w, samples, 0, samples.length);
-                            payloadBytes += (long) outFrames * ch * 4;
+                            payloadBytes += addBytes;
                         }
                     }
                     done += want;
@@ -571,8 +707,13 @@ public final class AudioImporter {
                 if (resampler != null) {
                     float[] tail = resampler.flush();
                     if (tail.length > 0) {
+                        long addBytes = tail.length * 4L;
+                        if (payloadBytes + addBytes > MAX_IMPORT_BYTES) {
+                            exceededLimit = true;
+                            throw new IOException("Decoded audio exceeds maximum allowed size");
+                        }
                         Dsp.writeFloatsLE(w, tail, 0, tail.length);
-                        payloadBytes += tail.length * 4L;
+                        payloadBytes += addBytes;
                     }
                 }
                 w.seek(0);
@@ -581,6 +722,10 @@ public final class AudioImporter {
                 try {
                     w.close();
                 } catch (Exception ignored) {}
+                if (exceededLimit) {
+                    // noinspection ResultOfMethodCallIgnored
+                    dst.delete();
+                }
             }
         } finally {
             try {
@@ -653,7 +798,9 @@ public final class AudioImporter {
             try {
                 srcRate = trackFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE);
             } catch (Exception ignored) {}
-            if (srcRate <= 0) srcRate = RecordingEngine.SAMPLE_RATE;
+            if (srcRate < Dsp.MIN_SAMPLE_RATE || srcRate > Dsp.MAX_SAMPLE_RATE) {
+                throw new IllegalStateException("unsupported sample rate: " + srcRate);
+            }
             long durationUs = 0;
             try {
                 durationUs = trackFmt.getLong(MediaFormat.KEY_DURATION);
@@ -682,6 +829,7 @@ public final class AudioImporter {
             dec.start();
             RandomAccessFile w = new RandomAccessFile(dst, "rw");
             boolean muxed = false;
+            boolean exceededLimit = false;
             try {
                 w.setLength(0);
                 w.write(RecordingEngine.wavHeader(outCh, 0));
@@ -756,9 +904,15 @@ public final class AudioImporter {
                                     float[] conv = resampler.push(fbuf,
                                             fpos / outCh);
                                     if (conv.length > 0) {
+                                        long addBytes = conv.length * 4L;
+                                        if (payloadBytes + addBytes > MAX_IMPORT_BYTES) {
+                                            exceededLimit = true;
+                                            throw new IOException(
+                                                    "Decoded audio exceeds maximum allowed size");
+                                        }
                                         Dsp.writeFloatsLE(w, conv, 0,
                                                 conv.length);
-                                        payloadBytes += conv.length * 4L;
+                                        payloadBytes += addBytes;
                                     }
                                     fpos = 0;
                                 }
@@ -767,8 +921,14 @@ public final class AudioImporter {
                                 float[] conv = resampler.push(fbuf,
                                         fpos / outCh);
                                 if (conv.length > 0) {
+                                    long addBytes = conv.length * 4L;
+                                    if (payloadBytes + addBytes > MAX_IMPORT_BYTES) {
+                                        exceededLimit = true;
+                                        throw new IOException(
+                                                "Decoded audio exceeds maximum allowed size");
+                                    }
                                     Dsp.writeFloatsLE(w, conv, 0, conv.length);
-                                    payloadBytes += conv.length * 4L;
+                                    payloadBytes += addBytes;
                                 }
                             }
                             if (cb != null && durationUs > 0) {
@@ -805,8 +965,12 @@ public final class AudioImporter {
                                 newRate = of.getInteger(
                                         MediaFormat.KEY_SAMPLE_RATE);
                             } catch (Exception ignored) {}
-                            if (newCh >= 1 && newCh <= 8
-                                    && newRate > 0) {
+                            if (newRate < Dsp.MIN_SAMPLE_RATE
+                                    || newRate > Dsp.MAX_SAMPLE_RATE) {
+                                throw new IllegalStateException(
+                                        "unsupported sample rate: " + newRate);
+                            }
+                            if (newCh >= 1 && newCh <= 8) {
                                 if (payloadBytes > 0
                                         && (newCh != srcCh
                                         || newRate != srcRate)) {
@@ -827,8 +991,14 @@ public final class AudioImporter {
                 }
                 float[] tail = resampler.flush();
                 if (tail.length > 0) {
+                    long addBytes = tail.length * 4L;
+                    if (payloadBytes + addBytes > MAX_IMPORT_BYTES) {
+                        exceededLimit = true;
+                        throw new IOException(
+                                "Decoded audio exceeds maximum allowed size");
+                    }
                     Dsp.writeFloatsLE(w, tail, 0, tail.length);
-                    payloadBytes += tail.length * 4L;
+                    payloadBytes += addBytes;
                 }
                 if (!muxed || payloadBytes <= 0) {
                     throw new IllegalStateException("decode produced no audio");
@@ -839,6 +1009,10 @@ public final class AudioImporter {
                 try {
                     w.close();
                 } catch (Exception ignored) {}
+                if (exceededLimit) {
+                    // noinspection ResultOfMethodCallIgnored
+                    dst.delete();
+                }
                 // Stop/release the decoder HERE, not after this block: any
                 // throw inside the loop above must not skip them and leak
                 // the native MediaCodec instance.

@@ -60,12 +60,13 @@ public class RecordingService extends Service {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private boolean ticking;
     private boolean busy; // a save/cancel is running
-    private int convertingPct = -1;
+    private volatile int convertingPct = -1;
     private long lastToggleAt;
-    private long lastPctPush;
+    private volatile long lastPctPush;
     private long captureStartedAt;
 
     private static volatile RecordingService activeInstance;
+    private volatile boolean destroyed;
 
     private PendingIntent cachedContentIntent;
     private PendingIntent cachedToggleIntent;
@@ -127,12 +128,25 @@ public class RecordingService extends Service {
      * finalizes, clears, aborts, or renames, so the notification updates
      * immediately without waiting for the next tick.
      */
+    // Non-daemon single-thread executor with idle timeout so onDestroy()
+    // teardown never abandons an in-flight pause crossfade/header-patch on a
+    // daemon thread, while handleForegroundServiceTimeout() stays non-blocking.
     private static final java.util.concurrent.ExecutorService PAUSE_EXEC =
-            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
-                Thread t = new Thread(r, "takeone-rec-pause");
-                t.setDaemon(true);
-                return t;
-            });
+            createPauseExecutor();
+
+    private static java.util.concurrent.ExecutorService createPauseExecutor() {
+        java.util.concurrent.ThreadPoolExecutor exec =
+                new java.util.concurrent.ThreadPoolExecutor(
+                        1, 1, 5L, java.util.concurrent.TimeUnit.SECONDS,
+                        new java.util.concurrent.LinkedBlockingQueue<>(),
+                        r -> {
+                            Thread t = new Thread(r, "takeone-rec-pause");
+                            t.setDaemon(false);
+                            return t;
+                        });
+        exec.allowCoreThreadTimeOut(true);
+        return exec;
+    }
     private static final java.util.concurrent.ExecutorService IO_EXEC =
             java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
                 Thread t = new Thread(r, "takeone-rec-io");
@@ -144,6 +158,7 @@ public class RecordingService extends Service {
         RecordingService s = activeInstance;
         if (s != null) {
             s.handler.post(() -> {
+                if (s.destroyed || activeInstance != s) return;
                 RecordingEngine e = RecordingEngine.get();
                 if (e.state != RecordingEngine.State.RECORDING) {
                     s.releaseWakeLock();
@@ -246,6 +261,7 @@ public class RecordingService extends Service {
 
     @Override
     public void onDestroy() {
+        destroyed = true;
         if (activeInstance == this) activeInstance = null;
         // The system may tear the FGS down mid-take (OEM process manager,
         // FGS timeout racing a trim): pause cleanly before leaving so the
@@ -353,6 +369,7 @@ public class RecordingService extends Service {
                             return;
                         }
                         handler.post(() -> {
+                            if (destroyed || activeInstance != this) return;
                             RecordingEngine e = RecordingEngine.get();
                             if (e.state == RecordingEngine.State.RECORDING) {
                                 releaseWakeLock();
@@ -365,7 +382,10 @@ public class RecordingService extends Service {
                                     try {
                                         e.pauseCapture();
                                     } catch (Throwable ignored) {}
-                                    handler.post(() -> refreshNotif(true));
+                                    handler.post(() -> {
+                                        if (destroyed || activeInstance != this) return;
+                                        refreshNotif(true);
+                                    });
                                 });
                             }
                         });
@@ -414,7 +434,10 @@ public class RecordingService extends Service {
                     try {
                         e.pauseCapture();
                     } catch (Throwable ignored) {}
-                    handler.post(() -> refreshNotif(true));
+                    handler.post(() -> {
+                        if (destroyed || activeInstance != this) return;
+                        refreshNotif(true);
+                    });
                 });
                 return;
             } else if (e.state == RecordingEngine.State.PAUSED) {
@@ -432,20 +455,27 @@ public class RecordingService extends Service {
                 final Context appCtx = getApplicationContext();
                 final int audioSource = RecordPreset.load(this).audioSource;
                 PAUSE_EXEC.execute(() -> {
+                    if (destroyed || activeInstance != this) return;
                     try {
                         e.resumeCapture(appCtx, audioSource);
                         handler.post(() -> {
+                            if (destroyed || activeInstance != this) {
+                                PAUSE_EXEC.execute(e::pauseCapture);
+                                return;
+                            }
                             acquireWakeLock();
                             refreshNotif(true);
                         });
                     } catch (SecurityException se) {
                         handler.post(() -> {
+                            if (destroyed || activeInstance != this) return;
                             abandonFocus();
                             toast(getString(R.string.msg_need_mic));
                             refreshNotif(true);
                         });
                     } catch (Exception ex) {
                         handler.post(() -> {
+                            if (destroyed || activeInstance != this) return;
                             abandonFocus();
                             toast(getString(R.string.couldnt_save));
                             refreshNotif(true);
@@ -454,6 +484,7 @@ public class RecordingService extends Service {
                 });
                 return;
             } else {
+                stopSelf();
                 return;
             }
         } catch (SecurityException se) {
@@ -476,8 +507,7 @@ public class RecordingService extends Service {
             stopSelf();
             return;
         }
-        if (e.isSaving()) return;
-        e.setSaving(true);
+        if (!e.tryBeginSaving()) return;
         busy = true;
         RecordPreset curPreset = RecordPreset.load(this);
         SaveFormat curSave = SaveFormat.load(this);
@@ -547,37 +577,45 @@ public class RecordingService extends Service {
                     ok = true;
                     msg = getString(R.string.conv_bg_toast);
                 }
-            } catch (Exception ex) {
+            } catch (Throwable ex) {
                 ok = false;
                 msg = getString(R.string.convert_failed_msg, title);
+            } finally {
+                e.setSaving(false);
             }
             final boolean done = ok;
             final String text = msg;
             final String t = title;
             handler.post(() -> {
-                e.setSaving(false);
+                if (destroyed || activeInstance != this) {
+                    busy = false;
+                    convertingPct = -1;
+                    return;
+                }
                 try {
                     convertingPct = -1;
                     refreshNotif();
                     Intent b = new Intent(BROADCAST_DONE);
-                b.putExtra(EXTRA_OK, done);
-                b.putExtra(EXTRA_KIND, "save");
-                b.putExtra(EXTRA_MESSAGE, text);
-                b.putExtra(EXTRA_TITLE, t);
-                try {
-                    // Explicit package: stays inside the app, satisfies
-                    // UnsafeImplicitIntentLaunch, same delivery as before.
-                    b.setPackage(getPackageName());
-                    sendBroadcast(b);
-                } catch (Exception ignored) {}
-                busy = false;
-                convertingPct = -1;
-                abandonFocus();
-                try {
-                    HardwareApiManager.get().stopForegroundCompat(this, true);
-                } catch (Exception ignored) {}
-                stopSelf();
+                    b.putExtra(EXTRA_OK, done);
+                    b.putExtra(EXTRA_KIND, "save");
+                    b.putExtra(EXTRA_MESSAGE, text);
+                    b.putExtra(EXTRA_TITLE, t);
+                    try {
+                        // Explicit package: stays inside the app, satisfies
+                        // UnsafeImplicitIntentLaunch, same delivery as before.
+                        b.setPackage(getPackageName());
+                        sendBroadcast(b);
+                    } catch (Exception ignored) {}
+                    busy = false;
+                    convertingPct = -1;
+                    abandonFocus();
+                    try {
+                        HardwareApiManager.get().stopForegroundCompat(this, true);
+                    } catch (Exception ignored) {}
+                    stopSelf();
                 } catch (Exception ex) {
+                    busy = false;
+                    convertingPct = -1;
                     final Context appCtx = getApplicationContext();
                     final String errMsg = "service completion FAILED: " + ex;
                     PAUSE_EXEC.execute(() -> CrashLog.breadcrumb(appCtx, errMsg));
@@ -591,35 +629,51 @@ public class RecordingService extends Service {
 
     private void doCancel() {
         if (busy) return;
-        if (RecordingEngine.get().isSaving()) return;
+        RecordingEngine e = RecordingEngine.get();
+        if (!e.tryBeginSaving()) return;
         busy = true;
-        new Thread(() -> {
-            RecordingEngine e = RecordingEngine.get();
-            String title = e.takeName != null ? e.takeName : "";
-            boolean ok = e.abortAndDelete();
-            EditLink.clear(getApplicationContext());
-            final String text = ok
-                    ? getString(R.string.delete_success_one, title)
-                    : getString(R.string.delete_failed_msg);
-            handler.post(() -> {
-                toast(text);
-                Intent b = new Intent(BROADCAST_DONE);
-                b.putExtra(EXTRA_OK, ok);
-                b.putExtra(EXTRA_KIND, "cancel");
-                b.putExtra(EXTRA_MESSAGE, text);
-                b.putExtra(EXTRA_TITLE, title);
+        try {
+            new Thread(() -> {
+                String title = e.takeName != null ? e.takeName : "";
+                boolean ok = false;
                 try {
-                    b.setPackage(getPackageName());
-                    sendBroadcast(b);
-                } catch (Exception ignored) {}
-                busy = false;
-                abandonFocus();
-                try {
-                    HardwareApiManager.get().stopForegroundCompat(this, true);
-                } catch (Exception ignored) {}
-                stopSelf();
-            });
-        }).start();
+                    ok = e.abortAndDelete();
+                    EditLink.clear(getApplicationContext());
+                } finally {
+                    e.setSaving(false);
+                }
+                final boolean doneOk = ok;
+                final String text = doneOk
+                        ? getString(R.string.delete_success_one, title)
+                        : getString(R.string.delete_failed_msg);
+                handler.post(() -> {
+                    if (destroyed || activeInstance != this) {
+                        busy = false;
+                        return;
+                    }
+                    toast(text);
+                    Intent b = new Intent(BROADCAST_DONE);
+                    b.putExtra(EXTRA_OK, doneOk);
+                    b.putExtra(EXTRA_KIND, "cancel");
+                    b.putExtra(EXTRA_MESSAGE, text);
+                    b.putExtra(EXTRA_TITLE, title);
+                    try {
+                        b.setPackage(getPackageName());
+                        sendBroadcast(b);
+                    } catch (Exception ignored) {}
+                    busy = false;
+                    abandonFocus();
+                    try {
+                        HardwareApiManager.get().stopForegroundCompat(this, true);
+                    } catch (Exception ignored) {}
+                    stopSelf();
+                });
+            }).start();
+        } catch (Throwable t) {
+            e.setSaving(false);
+            busy = false;
+            throw t;
+        }
     }
 
     // ---- notification: one clean standard layout ----
@@ -671,6 +725,7 @@ public class RecordingService extends Service {
     }
 
     private void refreshNotif(boolean force) {
+        if (destroyed || activeInstance != this) return;
         try {
             RecordingEngine e = RecordingEngine.get();
             if (!e.hasSession() && !busy) return;
@@ -681,6 +736,9 @@ public class RecordingService extends Service {
             long durMs = e.durationMs();
             String saveLabel = TakeSaver.labelFor(preset, SaveFormat.load(this));
 
+            String arrow = android.text.TextUtils.getLayoutDirectionFromLocale(
+                    java.util.Locale.getDefault()) == android.view.View.LAYOUT_DIRECTION_RTL
+                    ? " \u2190 " : " \u2192 ";
             String title;
             String text;
             if (convertingPct >= 0) {
@@ -689,13 +747,13 @@ public class RecordingService extends Service {
             } else if (paused) {
                 title = getString(R.string.notif_paused, name);
                 // Chronometer is hidden when paused, so show frozen MM:SS here.
-                text = presetTitle + " → " + saveLabel + " • "
+                text = presetTitle + arrow + saveLabel + " • "
                         + Take.formatDuration(durMs);
             } else {
                 title = getString(R.string.notif_recording, name);
                 // Native Chronometer in header is the single live timer;
                 // do not duplicate a second text timer in contentText.
-                text = presetTitle + " → " + saveLabel;
+                text = presetTitle + arrow + saveLabel;
             }
 
             long expectedBase = System.currentTimeMillis() - Math.max(0L, durMs);
@@ -740,6 +798,9 @@ public class RecordingService extends Service {
         long durMs = e.durationMs();
         String saveLabel = TakeSaver.labelFor(preset, SaveFormat.load(this));
 
+        String arrow = android.text.TextUtils.getLayoutDirectionFromLocale(
+                java.util.Locale.getDefault()) == android.view.View.LAYOUT_DIRECTION_RTL
+                ? " \u2190 " : " \u2192 ";
         String title;
         String text;
         if (convertingPct >= 0) {
@@ -747,11 +808,11 @@ public class RecordingService extends Service {
             text = getString(R.string.converting_msg, saveLabel, convertingPct);
         } else if (paused) {
             title = getString(R.string.notif_paused, name);
-            text = presetTitle + " → " + saveLabel + " • "
+            text = presetTitle + arrow + saveLabel + " • "
                     + Take.formatDuration(durMs);
         } else {
             title = getString(R.string.notif_recording, name);
-            text = presetTitle + " → " + saveLabel;
+            text = presetTitle + arrow + saveLabel;
         }
         lastNotifTitle = title;
         lastNotifText = text;
@@ -765,8 +826,6 @@ public class RecordingService extends Service {
         if (cachedContentIntent == null && cachedToggleIntent == null) {
             initPendingIntents();
         }
-        RecordPreset preset = RecordPreset.load(this);
-        String saveLabel = TakeSaver.labelFor(preset, SaveFormat.load(this));
         androidx.core.app.NotificationCompat.Builder b =
                 new androidx.core.app.NotificationCompat.Builder(this, CHANNEL);
         b.setSmallIcon(R.drawable.ic_mic);
@@ -885,6 +944,7 @@ public class RecordingService extends Service {
     };
 
     private void setPct(int pct) {
+        if (destroyed || activeInstance != this) return;
         long now = SystemClock.elapsedRealtime();
         if (pct == convertingPct) return;
         if (pct < 100 && now - lastPctPush < 500) {
@@ -893,7 +953,10 @@ public class RecordingService extends Service {
         }
         convertingPct = pct;
         lastPctPush = now;
-        handler.post(this::refreshNotif);
+        handler.post(() -> {
+            if (destroyed || activeInstance != this) return;
+            refreshNotif();
+        });
     }
 
     // ---- helpers ----

@@ -6,10 +6,11 @@
     android:gravity="center_vertical"
     android:minHeight="48dp"
     android:orientation="horizontal"
-    android:paddingLeft="14dp"
+    android:paddingStart="14dp"
     android:paddingTop="@dimen/dialog_pill_pad_v"
-    android:paddingRight="14dp"
+    android:paddingEnd="14dp"
     android:paddingBottom="@dimen/dialog_pill_pad_v"
+    android:focusable="true"
     android:foreground="@drawable/ripple_rounded_16">
 
     <ImageView

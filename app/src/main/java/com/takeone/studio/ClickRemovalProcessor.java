@@ -11,7 +11,7 @@ final class ClickRemovalProcessor extends AudioProcessor {
     private final FxParameter threshold = addParameter(FxParameter.intParam(
             "click_thresh", "Threshold", "", 1, 900, 1, 200));
     private final FxParameter width = addParameter(FxParameter.intParam(
-            "click_width", "Max Spike Width", " samples", 1, 40, 1, 12));
+            "click_width", "Max Spike Width", " samples", R.string.fx_unit_samples, 1, 40, 1, 12));
 
     ClickRemovalProcessor() {
     }

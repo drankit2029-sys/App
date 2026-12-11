@@ -18,6 +18,11 @@ public final class TeleSettings {
             "Hello! Welcome to TakeOne.\n"
             + "Tap Edit above to write or paste your script, then press Record whenever you're ready.";
 
+    /** Localized first-run greeting, falling back to DEFAULT_SCRIPT when ctx is null (JVM tests). */
+    public static String defaultScript(Context ctx) {
+        return ctx != null ? ctx.getString(R.string.tele_default_script) : DEFAULT_SCRIPT;
+    }
+
     /** Words per minute. Slower is the sane default for a first read. */
     public static final int MIN_WPM = 60;
     public static final int MAX_WPM = 300;
