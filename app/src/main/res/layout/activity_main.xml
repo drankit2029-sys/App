@@ -4,6 +4,8 @@
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@color/bg"
+    android:clipChildren="false"
+    android:clipToPadding="false"
     android:fitsSystemWindows="true">
 
     <!-- Screens -->
@@ -12,64 +14,76 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent" />
 
-    <!-- Shared record controls moved slightly downwards (18dp bottom margin) -->
+    <!-- Shared floating transport controls: tight wrap bounds so bottom list items stay uncluttered -->
     <LinearLayout
-        android:layout_width="match_parent"
+        android:id="@+id/transportBar"
+        android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="bottom|center_horizontal"
-        android:layout_marginBottom="18dp"
+        android:layout_marginBottom="@dimen/fab_bar_margin_bottom"
+        android:clipChildren="false"
+        android:clipToPadding="false"
+        android:elevation="8dp"
         android:gravity="center"
-        android:orientation="horizontal">
+        android:orientation="horizontal"
+        android:paddingStart="12dp"
+        android:paddingEnd="12dp">
 
         <FrameLayout
             android:id="@+id/fabWrap"
-            android:layout_width="88dp"
-            android:layout_height="88dp"
+            android:layout_width="@dimen/fab_wrap_size"
+            android:layout_height="@dimen/fab_wrap_size"
             android:clickable="true"
             android:contentDescription="@string/cd_mic"
             android:focusable="true">
 
             <View
                 android:id="@+id/fabHalo"
-                android:layout_width="88dp"
-                android:layout_height="88dp"
+                android:layout_width="@dimen/fab_wrap_size"
+                android:layout_height="@dimen/fab_wrap_size"
                 android:layout_gravity="center"
                 android:background="@drawable/fab_halo" />
 
             <FrameLayout
                 android:id="@+id/fabCore"
-                android:layout_width="64dp"
-                android:layout_height="64dp"
+                android:layout_width="@dimen/fab_core_size"
+                android:layout_height="@dimen/fab_core_size"
                 android:layout_gravity="center"
                 android:background="@drawable/fab_core"
-                android:elevation="6dp">
+                android:elevation="8dp"
+                android:duplicateParentState="true"
+                android:foreground="@drawable/ripple_circle">
 
                 <ImageView
                     android:id="@+id/fabIcon"
-                    android:layout_width="28dp"
-                    android:layout_height="28dp"
+                    android:layout_width="@dimen/fab_icon_size"
+                    android:layout_height="@dimen/fab_icon_size"
                     android:layout_gravity="center"
+                    android:importantForAccessibility="no"
                     android:src="@drawable/ic_mic" />
             </FrameLayout>
         </FrameLayout>
 
         <FrameLayout
             android:id="@+id/fabStopWrap"
-            android:layout_width="64dp"
-            android:layout_height="64dp"
+            android:layout_width="@dimen/fab_stop_size"
+            android:layout_height="@dimen/fab_stop_size"
             android:layout_gravity="center_vertical"
             android:layout_marginStart="14dp"
             android:background="@drawable/bg_round_btn"
             android:clickable="true"
             android:contentDescription="@string/action_stop"
+            android:elevation="6dp"
             android:focusable="true"
-            android:visibility="gone">
+            android:visibility="gone"
+            android:foreground="@drawable/ripple_circle">
 
             <ImageView
                 android:id="@+id/fabStopIcon"
-                android:layout_width="26dp"
-                android:layout_height="26dp"
+                android:layout_width="@dimen/fab_stop_icon_size"
+                android:layout_height="@dimen/fab_stop_icon_size"
                 android:layout_gravity="center"
+                android:importantForAccessibility="no"
                 android:src="@drawable/ic_circle_stop" />
         </FrameLayout>
     </LinearLayout>

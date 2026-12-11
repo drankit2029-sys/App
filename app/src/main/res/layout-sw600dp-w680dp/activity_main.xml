@@ -1,0 +1,230 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/bg"
+    android:fitsSystemWindows="true">
+
+    <LinearLayout
+        android:id="@+id/twoPaneRow"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:orientation="horizontal">
+
+        <!-- Library sidebar: disciplined desktop/tablet width enforced by TwoPaneSplitController -->
+        <LinearLayout
+            android:id="@+id/libraryPane"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:background="@color/surface_base"
+            android:orientation="vertical">
+
+            <FrameLayout
+                android:id="@+id/container"
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_weight="1" />
+        </LinearLayout>
+
+        <!-- Refined desktop IDE/DAW vertical splitter: seamless seam + 1dp hairline + centered pill grip -->
+        <FrameLayout
+            android:id="@+id/twoPaneDivider"
+            android:layout_width="48dp"
+            android:layout_height="match_parent"
+            android:background="@color/bg"
+            android:clickable="true"
+            android:contentDescription="@string/pane_toggle"
+            android:focusable="true"
+            android:foreground="@drawable/bg_scrubber_focus">
+
+            <!-- Left half matches Library surface_base so the 1dp hairline sits on the exact pane seam -->
+            <View
+                android:layout_width="24dp"
+                android:layout_height="match_parent"
+                android:layout_gravity="start"
+                android:background="@color/surface_base" />
+
+            <View
+                android:id="@+id/dividerHairline"
+                android:layout_width="1dp"
+                android:layout_height="match_parent"
+                android:layout_gravity="center_horizontal"
+                android:alpha="0.7"
+                android:background="@color/divider_hairline" />
+
+            <View
+                android:id="@+id/dividerGrip"
+                android:layout_width="3dp"
+                android:layout_height="36dp"
+                android:layout_gravity="center"
+                android:alpha="1.0"
+                android:background="@drawable/bg_divider_grip" />
+        </FrameLayout>
+
+        <!-- Studio pane wrapper: keeps transportBar permanently above studioContainer -->
+        <FrameLayout
+            android:id="@+id/studioPane"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:background="@color/bg"
+            android:clipChildren="false"
+            android:clipToPadding="false">
+
+            <FrameLayout
+                android:id="@+id/studioEmpty"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:gravity="center">
+
+                <!-- Sleek iPadOS/Logic Pro style sidebar-open button (visible when Library is collapsed) -->
+                <ImageView
+                    android:id="@+id/studioEmptySidebarBtn"
+                    android:layout_width="48dp"
+                    android:layout_height="48dp"
+                    android:layout_gravity="top|start"
+                    android:layout_marginStart="16dp"
+                    android:layout_marginTop="14dp"
+                    android:background="@drawable/bg_icon_circle"
+                    android:clickable="true"
+                    android:contentDescription="@string/pane_show_library"
+                    android:focusable="true"
+                    android:padding="12dp"
+                    android:src="@drawable/ic_sidebar_expand"
+                    android:visibility="gone"
+                    android:foreground="@drawable/ripple_circle" />
+
+                <LinearLayout
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="center"
+                    android:gravity="center"
+                    android:orientation="vertical"
+                    android:paddingStart="40dp"
+                    android:paddingEnd="40dp"
+                    android:paddingBottom="56dp">
+
+                    <FrameLayout
+                        android:layout_width="112dp"
+                        android:layout_height="112dp"
+                        android:background="@drawable/bg_studio_empty_orb">
+
+                        <ImageView
+                            android:layout_width="52dp"
+                            android:layout_height="52dp"
+                            android:layout_gravity="center"
+                            android:alpha="0.65"
+                            android:importantForAccessibility="no"
+                            android:src="@drawable/ic_wave" />
+                    </FrameLayout>
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_gravity="center"
+                        android:layout_marginTop="16dp"
+                        android:fontFamily="sans-serif-medium"
+                        android:letterSpacing="-0.01"
+                        android:text="@string/studio_title"
+                        android:textColor="@color/text_primary"
+                        android:textSize="24sp" />
+
+                    <TextView
+                        android:id="@+id/studioEmptyHint"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_gravity="center"
+                        android:layout_marginTop="10dp"
+                        android:gravity="center"
+                        android:lineSpacingExtra="3dp"
+                        android:maxWidth="300dp"
+                        android:text="@string/studio_empty_hint"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="14sp" />
+                </LinearLayout>
+            </FrameLayout>
+
+            <!-- Dedicated Fragment host for StudioFragment (strictly below transportBar) -->
+            <FrameLayout
+                android:id="@+id/studioContainer"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent" />
+
+            <!-- Floating transport controls: always above StudioFragment in Z-order -->
+            <LinearLayout
+                android:id="@+id/transportBar"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="bottom|center_horizontal"
+                android:layout_marginBottom="@dimen/fab_bar_margin_bottom"
+                android:clipChildren="false"
+                android:clipToPadding="false"
+                android:elevation="8dp"
+                android:gravity="center"
+                android:orientation="horizontal"
+                android:paddingStart="12dp"
+                android:paddingEnd="12dp">
+
+                <FrameLayout
+                    android:id="@+id/fabWrap"
+                    android:layout_width="@dimen/fab_wrap_size"
+                    android:layout_height="@dimen/fab_wrap_size"
+                    android:clickable="true"
+                    android:contentDescription="@string/cd_mic"
+                    android:focusable="true">
+
+                    <View
+                        android:id="@+id/fabHalo"
+                        android:layout_width="@dimen/fab_wrap_size"
+                        android:layout_height="@dimen/fab_wrap_size"
+                        android:layout_gravity="center"
+                        android:background="@drawable/fab_halo" />
+
+                    <FrameLayout
+                        android:id="@+id/fabCore"
+                        android:layout_width="@dimen/fab_core_size"
+                        android:layout_height="@dimen/fab_core_size"
+                        android:layout_gravity="center"
+                        android:background="@drawable/fab_core"
+                        android:elevation="8dp"
+                        android:duplicateParentState="true"
+                        android:foreground="@drawable/ripple_circle">
+
+                        <ImageView
+                            android:id="@+id/fabIcon"
+                            android:layout_width="@dimen/fab_icon_size"
+                            android:layout_height="@dimen/fab_icon_size"
+                            android:layout_gravity="center"
+                            android:importantForAccessibility="no"
+                            android:src="@drawable/ic_mic" />
+                    </FrameLayout>
+                </FrameLayout>
+
+                <FrameLayout
+                    android:id="@+id/fabStopWrap"
+                    android:layout_width="@dimen/fab_stop_size"
+                    android:layout_height="@dimen/fab_stop_size"
+                    android:layout_gravity="center_vertical"
+                    android:layout_marginStart="14dp"
+                    android:background="@drawable/bg_round_btn"
+                    android:clickable="true"
+                    android:contentDescription="@string/action_stop"
+                    android:elevation="6dp"
+                    android:focusable="true"
+                    android:visibility="gone"
+                    android:foreground="@drawable/ripple_circle">
+
+                    <ImageView
+                        android:id="@+id/fabStopIcon"
+                        android:layout_width="@dimen/fab_stop_icon_size"
+                        android:layout_height="@dimen/fab_stop_icon_size"
+                        android:layout_gravity="center"
+                        android:importantForAccessibility="no"
+                        android:src="@drawable/ic_circle_stop" />
+                </FrameLayout>
+            </LinearLayout>
+        </FrameLayout>
+    </LinearLayout>
+</FrameLayout>

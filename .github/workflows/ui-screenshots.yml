@@ -1,0 +1,157 @@
+name: UI Screenshot Matrix
+
+# Generic emulator UI verification: every supported API level, representative
+# phone resolutions in portrait, and tablets run in both orientations.
+# Screenshots are uploaded as one artifact per device.
+
+on:
+  workflow_dispatch:
+  push:
+    branches-ignore: [master, main]
+    paths:
+      - 'tools/ui-screens/**'
+      - 'app/src/androidTest/java/com/takeone/studio/UiScreenshotTourTest.java'
+      - 'app/src/main/java/com/takeone/studio/MainActivity.java'
+      - 'app/src/main/AndroidManifest.xml'
+      - 'app/src/main/res/layout-land/**'
+      - 'app/src/main/res/layout-sw600dp/**'
+      - '.github/workflows/ui-screenshots.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ui-screens-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  build-ui-apks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+      - name: Setup Android SDK
+        run: |
+          sdkmanager --install "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+          yes | sdkmanager --licenses || true
+      - name: Build debug and instrumentation APKs
+        run: |
+          chmod +x ./gradlew
+          ./gradlew assembleDebug assembleDebugAndroidTest --stacktrace
+      - name: Upload APK pair
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ui-apks
+          path: |
+            app/build/outputs/apk/debug/app-debug.apk
+            app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          if-no-files-found: error
+          retention-days: 7
+
+  screenshots:
+    needs: build-ui-apks
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      max-parallel: 40
+      matrix:
+        include:
+          # Every supported API level, phones locked to portrait.
+          - { id: api24_phone_320x480, api: 24, arch: x86, target: default, profile: 'Nexus 5', width: 320, height: 480, density: 160, orientation: portrait }
+          - { id: api25_phone_360x640, api: 25, arch: x86_64, target: default, profile: 'Nexus 5', width: 540, height: 960, density: 240, orientation: portrait }
+          - { id: api26_phone_360x740, api: 26, arch: x86_64, target: default, profile: 'Nexus 5', width: 720, height: 1480, density: 320, orientation: portrait }
+          - { id: api27_phone_393x786, api: 27, arch: x86_64, target: default, profile: 'Nexus 5', width: 688, height: 1376, density: 280, orientation: portrait }
+          - { id: api28_phone_412x732, api: 28, arch: x86_64, target: default, profile: 'Nexus 5', width: 1080, height: 1920, density: 420, orientation: portrait }
+          # API 36 (Android 16): same coverage as the API 35 line.
+          - { id: api36_phone_720x1280, api: 36, arch: x86_64, target: google_apis, profile: 'Nexus 5', width: 720, height: 1280, density: 320, orientation: portrait }
+          - { id: api36_phone_1080x2400, api: 36, arch: x86_64, target: google_apis, profile: 'Nexus 5', width: 1080, height: 2400, density: 420, orientation: portrait }
+          - { id: api36_phone_1440x2960, api: 36, arch: x86_64, target: google_apis, profile: pixel_3_xl, width: 1440, height: 2960, density: 560, orientation: portrait }
+          - { id: api36_foldable_unfolded_1840x2208, api: 36, arch: x86_64, target: google_apis, profile: 'Nexus 5', width: 1840, height: 2208, density: 420, orientation: portrait }
+          - { id: api36_tablet_1600x2560, api: 36, arch: x86_64, target: google_apis, profile: 'Nexus 10', width: 1600, height: 2560, density: 320, orientation: landscape }
+          - { id: api36_tablet_1600x2560_portrait, api: 36, arch: x86_64, target: google_apis, profile: 'Nexus 10', width: 1600, height: 2560, density: 320, orientation: portrait }
+          - { id: api29_phone_360x800, api: 29, arch: x86_64, target: default, profile: 'Nexus 5', width: 900, height: 2000, density: 400, orientation: portrait }
+          - { id: api30_phone_412x915, api: 30, arch: x86_64, target: google_apis, profile: 'Nexus 5', width: 1080, height: 2400, density: 420, orientation: portrait }
+          - { id: api31_phone_393x873, api: 31, arch: x86_64, target: google_apis, profile: 'Nexus 5', width: 1080, height: 2400, density: 440, orientation: portrait }
+          - { id: api32_phone_480x800, api: 32, arch: x86_64, target: google_apis, profile: 'Nexus 5', width: 720, height: 1200, density: 240, orientation: portrait }
+          - { id: api33_phone_1080x2340, api: 33, arch: x86_64, target: google_apis, profile: 'Nexus 5', width: 1080, height: 2340, density: 440, orientation: portrait }
+          - { id: api34_phone_1080x2400, api: 34, arch: x86_64, target: google_apis, profile: 'Nexus 5', width: 1080, height: 2400, density: 420, orientation: portrait }
+          - { id: api35_phone_1440x3120, api: 35, arch: x86_64, target: google_apis, profile: 'Nexus 5', width: 1440, height: 3120, density: 560, orientation: portrait }
+          # Additional common phone geometries on current APIs.
+          - { id: api35_phone_320x480, api: 35, arch: x86_64, target: google_apis, profile: 'Nexus 5', width: 480, height: 720, density: 240, orientation: portrait }
+          - { id: api34_phone_720x1280, api: 34, arch: x86_64, target: google_apis, profile: 'Nexus 5', width: 720, height: 1280, density: 320, orientation: portrait }
+          - { id: api33_phone_1440x2560, api: 33, arch: x86_64, target: google_apis, profile: 'Nexus 5', width: 1440, height: 2560, density: 560, orientation: portrait }
+          - { id: api30_phone_360x640, api: 30, arch: x86_64, target: google_apis, profile: 'Nexus 5', width: 540, height: 960, density: 240, orientation: portrait }
+          # Tablets: landscape allowed and exercised.
+          - { id: api24_tablet_native_2560x1600, api: 24, arch: x86, target: default, profile: 'Nexus 10', width: 0, height: 0, density: 0, orientation: landscape }
+          - { id: api24_tablet_native_portrait_1600x2560, api: 24, arch: x86, target: default, profile: 'Nexus 10', width: 0, height: 0, density: 0, orientation: portrait }
+          - { id: api28_tablet_native_2560x1600, api: 28, arch: x86_64, target: default, profile: 'Nexus 10', width: 0, height: 0, density: 0, orientation: landscape }
+          - { id: api28_tablet_native_portrait_1600x2560, api: 28, arch: x86_64, target: default, profile: 'Nexus 10', width: 0, height: 0, density: 0, orientation: portrait }
+          - { id: api30_tablet_1600x2560, api: 30, arch: x86_64, target: google_apis, profile: 'Nexus 10', width: 1600, height: 2560, density: 320, orientation: landscape }
+          - { id: api30_tablet_1600x2560_portrait, api: 30, arch: x86_64, target: google_apis, profile: 'Nexus 10', width: 1600, height: 2560, density: 320, orientation: portrait }
+          - { id: api33_tablet_1200x2000, api: 33, arch: x86_64, target: google_apis, profile: 'Nexus 10', width: 1200, height: 2000, density: 280, orientation: landscape }
+          - { id: api33_tablet_1200x2000_portrait, api: 33, arch: x86_64, target: google_apis, profile: 'Nexus 10', width: 1200, height: 2000, density: 280, orientation: portrait }
+          - { id: api33_phone_notch_1440x2960, api: 33, arch: x86_64, target: google_apis, profile: pixel_3_xl, width: 1440, height: 2960, density: 560, orientation: portrait }
+          - { id: api34_foldable_unfolded_1840x2208, api: 34, arch: x86_64, target: google_apis, profile: 'Nexus 5', width: 1840, height: 2208, density: 420, orientation: portrait }
+    env:
+      APK_PATH: build-outputs/debug/app-debug.apk
+      TEST_APK_PATH: build-outputs/androidTest/debug/app-debug-androidTest.apk
+      DEVICE_ID: ${{ matrix.id }}
+      UI_WIDTH: ${{ matrix.width }}
+      UI_HEIGHT: ${{ matrix.height }}
+      UI_DENSITY: ${{ matrix.density }}
+      UI_ORIENTATION: ${{ matrix.orientation }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download APK pair
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: ui-apks
+          path: build-outputs
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Run UI tour on emulator
+        uses: reactivecircus/android-emulator-runner@8c07710601c4b0e50139034f86054e4b09abf601 # v2.33.0
+        with:
+          api-level: ${{ matrix.api }}
+          target: ${{ matrix.target }}
+          arch: ${{ matrix.arch }}
+          profile: ${{ matrix.profile }}
+          disable-animations: true
+          emulator-options: >-
+            -no-window -no-snapshot -gpu swiftshader_indirect
+            -no-boot-anim -camera-back none
+          script: |
+            set -e
+            bash tools/ui-screens/run_device.sh
+      - name: Upload device screenshots
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ui-screens-${{ matrix.id }}
+          path: ui-screens/${{ matrix.id }}/
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Upload emulator log
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ui-log-${{ matrix.id }}
+          path: |
+            ui-screens/${{ matrix.id }}/instrumentation.txt
+            ui-screens/${{ matrix.id }}/driver.txt
+            ui-screens/${{ matrix.id }}/device-info.txt
+          if-no-files-found: ignore
+          retention-days: 14

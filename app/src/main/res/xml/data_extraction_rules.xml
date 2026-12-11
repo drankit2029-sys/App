@@ -1,19 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Android 12+ backup + device-transfer rules: same story as
-     backup_rules.xml — metadata travels, raw audio stays on-device, and
-     crash breadcrumbs stay on-device so a restore never replays a stale
-     crash dialog or encoder downgrade. -->
+<!-- Android 12+ backup + device-transfer rules: all user recordings, library
+     metadata, WAL/SHM files, teleprompter scripts, preferences, and crash
+     breadcrumbs stay strictly on-device. -->
 <data-extraction-rules>
     <cloud-backup>
-        <exclude domain="external" path="takes" />
-        <exclude domain="file" path="takes" />
-        <exclude domain="file" path="takeone-crash.txt" />
-        <exclude domain="file" path="takeone-breadcrumbs.txt" />
+        <exclude domain="root" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="external" path="." />
     </cloud-backup>
     <device-transfer>
-        <exclude domain="external" path="takes" />
-        <exclude domain="file" path="takes" />
-        <exclude domain="file" path="takeone-crash.txt" />
-        <exclude domain="file" path="takeone-breadcrumbs.txt" />
+        <exclude domain="root" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="external" path="." />
     </device-transfer>
 </data-extraction-rules>

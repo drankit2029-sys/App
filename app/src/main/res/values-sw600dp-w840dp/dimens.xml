@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Tier 4: Wide Desktop / DAW-grade proportions (width >= 840dp) -->
+<resources>
+    <!-- Transport dock clearance on wide desktop -->
+    <dimen name="studio_bottom_padding">124dp</dimen>
+
+    <!-- Refined 24dp outer padding & spatial rhythm -->
+    <dimen name="studio_outer_pad_h">24dp</dimen>
+    <dimen name="studio_outer_pad_v">20dp</dimen>
+    <dimen name="studio_section_gap">20dp</dimen>
+    <dimen name="studio_panel_margin_h">24dp</dimen>
+    <dimen name="studio_recstrip_pad_start">24dp</dimen>
+    <dimen name="studio_recstrip_pad_end">24dp</dimen>
+
+    <!-- DAW-grade desktop inspector, transport dock & stage bounds -->
+    <dimen name="studio_sidebar_default_w">340dp</dimen>
+    <dimen name="studio_sidebar_min_w">280dp</dimen>
+    <dimen name="studio_inspector_width">380dp</dimen>
+    <dimen name="studio_transport_max_w">520dp</dimen>
+    <dimen name="studio_stage_max_w">760dp</dimen>
+
+    <!-- Balanced desktop header, waveform & button heights -->
+    <dimen name="studio_topbar_height">60dp</dimen>
+    <dimen name="studio_topbar_btn_size">48dp</dimen>
+    <dimen name="studio_topbar_pad_v">8dp</dimen>
+    <dimen name="studio_button_height">48dp</dimen>
+    <dimen name="studio_settings_height">48dp</dimen>
+    <dimen name="studio_status_max_w">200dp</dimen>
+    <dimen name="studio_db_meter_h">196dp</dimen>
+    <dimen name="studio_waveform_h">88dp</dimen>
+    <dimen name="studio_editor_strip_h">48dp</dimen>
+    <dimen name="studio_editor_chip_h">48dp</dimen>
+    <dimen name="studio_timer_size">42sp</dimen>
+
+    <!-- Library, FX & Dialog desktop scale -->
+    <dimen name="lib_header_pad_start">24dp</dimen>
+    <dimen name="lib_header_pad_end">20dp</dimen>
+    <dimen name="lib_title_size">28sp</dimen>
+    <dimen name="card_margin_h">20dp</dimen>
+    <dimen name="card_pad">16dp</dimen>
+    <dimen name="fx_header_btn_min_w">76dp</dimen>
+    <dimen name="fx_header_btn_pad_h">14dp</dimen>
+    <dimen name="fx_header_text_size">12sp</dimen>
+    <dimen name="dialog_pad">24dp</dimen>
+</resources>

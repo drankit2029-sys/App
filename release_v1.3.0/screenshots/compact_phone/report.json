@@ -1,0 +1,41 @@
+{
+  "deviceId": "compact_phone",
+  "manufacturer": "Google",
+  "model": "sdk_gphone64_x86_64",
+  "sdk": 36,
+  "displayWidth": 720,
+  "displayHeight": 1200,
+  "displayRotation": 0,
+  "densityDpi": 360,
+  "screenWidthDp": 320,
+  "screenHeightDp": 533,
+  "smallestScreenWidthDp": 320,
+  "orientation": "portrait",
+  "screenshots": [
+    "library\/01_library.png",
+    "library\/02_sort_menu.png",
+    "library\/03_search.png",
+    "library\/04_before_studio.png",
+    "studio\/01_main.png",
+    "studio\/02_recording_settings.png",
+    "studio\/03_teleprompter_editor.png",
+    "studio\/04_finish_take_modal.png",
+    "fx\/01_rack.png",
+    "fx\/02_presets_menu.png",
+    "fx\/03_tools_menu.png",
+    "fx\/04_add_effect_dialog.png",
+    "fx\/05_effect_added.png",
+    "fx\/06_effect_detail.png",
+    "system\/01_notification_overlay.png",
+    "system\/02_navigation_back.png"
+  ],
+  "issues": [],
+  "systemWindowInsets": {
+    "left": 0,
+    "top": 54,
+    "right": 0,
+    "bottom": 54
+  },
+  "notificationShadeOpened": true,
+  "passedBackNavigation": true
+}

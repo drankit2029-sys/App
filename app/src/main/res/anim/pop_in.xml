@@ -1,10 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <set xmlns:android="http://schemas.android.com/apk/res/android"
-    android:interpolator="@android:interpolator/overshoot">
+    android:interpolator="@android:interpolator/decelerate_cubic"
+    android:shareInterpolator="true">
     <scale
-        android:fromXScale="0.4" android:toXScale="1.0"
-        android:fromYScale="0.4" android:toYScale="1.0"
+        android:fromXScale="0.92" android:toXScale="1.0"
+        android:fromYScale="0.92" android:toYScale="1.0"
         android:pivotX="50%" android:pivotY="50%"
-        android:duration="320" />
-    <alpha android:fromAlpha="0.0" android:toAlpha="1.0" android:duration="200" />
+        android:duration="220" />
+    <alpha android:fromAlpha="0.0" android:toAlpha="1.0" android:duration="190" />
 </set>

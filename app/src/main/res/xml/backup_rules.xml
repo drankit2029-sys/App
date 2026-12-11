@@ -1,12 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Auto Backup (Android 6+): library metadata + prefs travel, bulky
-     device-local audio never does. Users re-add recordings via export.
-     Crash breadcrumbs stay on-device too: restoring a stale crash report
-     or unterminated breadcrumb would fire a false crash dialog or encoder
-     downgrade on the new device. -->
+<!-- Auto Backup (Android 6+): all user recordings, library metadata, WAL/SHM
+     files, teleprompter scripts, preferences, and crash breadcrumbs stay
+     strictly on-device. -->
 <full-backup-content>
-    <exclude domain="external" path="takes" />
-    <exclude domain="file" path="takes" />
-    <exclude domain="file" path="takeone-crash.txt" />
-    <exclude domain="file" path="takeone-breadcrumbs.txt" />
+    <exclude domain="root" path="." />
+    <exclude domain="file" path="." />
+    <exclude domain="database" path="." />
+    <exclude domain="sharedpref" path="." />
+    <exclude domain="external" path="." />
 </full-backup-content>

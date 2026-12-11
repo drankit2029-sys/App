@@ -1,0 +1,260 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/workspace_backdrop"
+    android:fitsSystemWindows="true">
+
+    <!-- Elevated Studio Two-Pane Workspace -->
+    <LinearLayout
+        android:id="@+id/twoPaneRow"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:clipChildren="false"
+        android:clipToPadding="false"
+        android:orientation="horizontal"
+        android:paddingLeft="10dp"
+        android:paddingTop="8dp"
+        android:paddingRight="10dp"
+        android:paddingBottom="10dp">
+
+        <!-- Left Pane: Elevated Rounded Library Card (resizable & fully collapsible) -->
+        <LinearLayout
+            android:id="@+id/libraryPane"
+            android:layout_width="360dp"
+            android:layout_height="match_parent"
+            android:background="@drawable/bg_pane_library"
+            android:clipToOutline="true"
+            android:elevation="4dp"
+            android:orientation="vertical"
+            android:outlineProvider="background">
+
+            <FrameLayout
+                android:id="@+id/container"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent" />
+        </LinearLayout>
+
+        <!-- Tactile Gutter: Invisible 22dp drag target + Pill Grip + Collapse/Expand Toggle -->
+        <FrameLayout
+            android:id="@+id/twoPaneDivider"
+            android:layout_width="22dp"
+            android:layout_height="match_parent"
+            android:clickable="true"
+            android:contentDescription="@string/pane_resize_desc"
+            android:focusable="true">
+
+            <!-- Subtle vertical guide line shown only softly in the center -->
+            <View
+                android:id="@+id/splitGuideLine"
+                android:layout_width="1dp"
+                android:layout_height="match_parent"
+                android:layout_gravity="center_horizontal"
+                android:layout_marginTop="28dp"
+                android:layout_marginBottom="28dp"
+                android:alpha="0.22"
+                android:background="@color/pane_border" />
+
+            <!-- Center grip pill + collapse button cluster -->
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="center"
+                android:gravity="center_horizontal"
+                android:orientation="vertical">
+
+                <!-- 1-tap Collapse / Expand Library toggle -->
+                <FrameLayout
+                    android:id="@+id/btnToggleLibrary"
+                    android:layout_width="20dp"
+                    android:layout_height="34dp"
+                    android:layout_marginBottom="10dp"
+                    android:background="@drawable/bg_collapse_pill"
+                    android:clickable="true"
+                    android:contentDescription="@string/pane_collapse_desc"
+                    android:elevation="3dp"
+                    android:focusable="true">
+
+                    <ImageView
+                        android:contentDescription="@null"
+                        android:importantForAccessibility="no"
+android:id="@+id/iconToggleLibrary"
+                        android:layout_width="14dp"
+                        android:layout_height="14dp"
+                        android:layout_gravity="center"
+                        android:src="@drawable/ic_panel_collapse" />
+                </FrameLayout>
+
+                <!-- Tactile Drag Handle Pill (glows accent red while dragging) -->
+                <View
+                    android:id="@+id/splitHandlePill"
+                    android:layout_width="4dp"
+                    android:layout_height="44dp"
+                    android:background="@drawable/bg_split_handle_idle" />
+            </LinearLayout>
+        </FrameLayout>
+
+        <!-- Right Pane: Elevated Rounded Studio Deck -->
+        <FrameLayout
+            android:id="@+id/studioPaneFrame"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:background="@drawable/bg_pane_studio"
+            android:clipToOutline="true"
+            android:elevation="6dp"
+            android:outlineProvider="background">
+
+            <!-- Studio fragment host + branded empty state -->
+            <FrameLayout
+                android:id="@+id/studioContainer"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent">
+
+                <FrameLayout
+                    android:id="@+id/studioEmpty"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:paddingBottom="92dp">
+
+                    <LinearLayout
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_gravity="center"
+                        android:gravity="center"
+                        android:orientation="vertical"
+                        android:paddingLeft="40dp"
+                        android:paddingRight="40dp">
+
+                        <FrameLayout
+                            android:layout_width="88dp"
+                            android:layout_height="88dp"
+                            android:background="@drawable/bg_studio_empty_badge">
+
+                            <ImageView
+                                android:contentDescription="@null"
+                                android:importantForAccessibility="no"
+android:layout_width="44dp"
+                                android:layout_height="44dp"
+                                android:layout_gravity="center"
+                                android:alpha="0.82"
+                                android:src="@drawable/ic_wave" />
+                        </FrameLayout>
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="20dp"
+                            android:fontFamily="sans-serif-medium"
+                            android:letterSpacing="0.01"
+                            android:text="@string/studio_title"
+                            android:textColor="@color/text_primary"
+                            android:textSize="24sp" />
+
+                        <TextView
+                            android:id="@+id/studioEmptyHint"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="8dp"
+                            android:gravity="center"
+                            android:lineSpacingExtra="3dp"
+                            android:maxWidth="300dp"
+                            android:text="@string/studio_empty_hint"
+                            android:textColor="@color/text_secondary"
+                            android:textSize="13.5sp" />
+                    </LinearLayout>
+                </FrameLayout>
+            </FrameLayout>
+
+            <!-- Docked Expand-Library Tab (visible only when Library is collapsed to 0dp) -->
+            <FrameLayout
+                android:id="@+id/btnExpandLibraryDock"
+                android:layout_width="24dp"
+                android:layout_height="52dp"
+                android:layout_gravity="start|center_vertical"
+                android:background="@drawable/bg_expand_library_tab"
+                android:clickable="true"
+                android:contentDescription="@string/pane_expand_desc"
+                android:elevation="8dp"
+                android:focusable="true"
+                android:visibility="gone">
+
+                <ImageView
+                    android:contentDescription="@null"
+                    android:importantForAccessibility="no"
+android:layout_width="16dp"
+                    android:layout_height="16dp"
+                    android:layout_gravity="center"
+                    android:src="@drawable/ic_panel_expand" />
+            </FrameLayout>
+
+            <!-- Transport FABs anchored directly beneath the Studio deck -->
+            <LinearLayout
+                android:id="@+id/studioFabBar"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_gravity="bottom|center_horizontal"
+                android:layout_marginBottom="16dp"
+                android:gravity="center"
+                android:orientation="horizontal">
+
+                <FrameLayout
+                    android:id="@+id/fabWrap"
+                    android:layout_width="88dp"
+                    android:layout_height="88dp"
+                    android:clickable="true"
+                    android:contentDescription="@string/cd_mic"
+                    android:focusable="true">
+
+                    <View
+                        android:id="@+id/fabHalo"
+                        android:layout_width="88dp"
+                        android:layout_height="88dp"
+                        android:layout_gravity="center"
+                        android:background="@drawable/fab_halo" />
+
+                    <FrameLayout
+                        android:id="@+id/fabCore"
+                        android:layout_width="64dp"
+                        android:layout_height="64dp"
+                        android:layout_gravity="center"
+                        android:background="@drawable/fab_core"
+                        android:elevation="6dp">
+
+                        <ImageView
+                            android:contentDescription="@null"
+                            android:importantForAccessibility="no"
+android:id="@+id/fabIcon"
+                            android:layout_width="28dp"
+                            android:layout_height="28dp"
+                            android:layout_gravity="center"
+                            android:src="@drawable/ic_mic" />
+                    </FrameLayout>
+                </FrameLayout>
+
+                <FrameLayout
+                    android:id="@+id/fabStopWrap"
+                    android:layout_width="64dp"
+                    android:layout_height="64dp"
+                    android:layout_gravity="center_vertical"
+                    android:layout_marginStart="14dp"
+                    android:background="@drawable/bg_round_btn"
+                    android:clickable="true"
+                    android:contentDescription="@string/action_stop"
+                    android:focusable="true"
+                    android:visibility="gone">
+
+                    <ImageView
+                        android:contentDescription="@null"
+                        android:importantForAccessibility="no"
+android:id="@+id/fabStopIcon"
+                        android:layout_width="26dp"
+                        android:layout_height="26dp"
+                        android:layout_gravity="center"
+                        android:src="@drawable/ic_circle_stop" />
+                </FrameLayout>
+            </LinearLayout>
+        </FrameLayout>
+    </LinearLayout>
+</FrameLayout>

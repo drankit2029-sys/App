@@ -1,16 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/cardRoot"
+    android:focusable="true"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
-    android:layout_marginLeft="16dp"
-    android:layout_marginTop="6dp"
-    android:layout_marginRight="16dp"
-    android:layout_marginBottom="6dp"
+    android:layout_marginStart="@dimen/card_margin_h"
+    android:layout_marginTop="5dp"
+    android:layout_marginEnd="@dimen/card_margin_h"
+    android:layout_marginBottom="5dp"
     android:background="@drawable/bg_card"
     android:foreground="@drawable/ripple_card"
     android:orientation="vertical"
-    android:padding="12dp">
+    android:padding="@dimen/card_pad">
 
     <!-- Main row -->
     <LinearLayout
@@ -21,32 +22,36 @@
 
         <ImageView
             android:id="@+id/selectBadge"
-            android:layout_width="26dp"
-            android:layout_height="26dp"
+            android:layout_width="22dp"
+            android:layout_height="22dp"
             android:layout_marginEnd="8dp"
+            android:importantForAccessibility="no"
             android:src="@drawable/ic_checked"
             android:visibility="gone" />
 
         <FrameLayout
             android:id="@+id/playBtn"
-            android:layout_width="46dp"
-            android:layout_height="46dp"
+            android:layout_width="@dimen/card_play_size"
+            android:layout_height="@dimen/card_play_size"
             android:background="@drawable/bg_round_btn"
             android:clickable="true"
-            android:focusable="true">
+            android:focusable="true"
+            android:foreground="@drawable/ripple_circle">
 
             <ImageView
                 android:id="@+id/playIcon"
-                android:layout_width="22dp"
-                android:layout_height="22dp"
+                android:layout_width="20dp"
+                android:layout_height="20dp"
                 android:layout_gravity="center"
+                android:importantForAccessibility="no"
                 android:src="@drawable/ic_play" />
         </FrameLayout>
 
         <LinearLayout
             android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginStart="12dp"
+            android:layout_marginStart="11dp"
+            android:layout_marginEnd="4dp"
             android:layout_weight="1"
             android:orientation="vertical">
 
@@ -56,70 +61,105 @@
                 android:layout_height="wrap_content"
                 android:ellipsize="end"
                 android:fontFamily="sans-serif-medium"
+                android:letterSpacing="-0.01"
                 android:maxLines="1"
                 android:textColor="@color/text_primary"
-                android:textSize="15sp" />
+                android:textSize="@dimen/card_title_size" />
 
-            <TextView
-                android:id="@+id/takeMeta"
+            <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
-                android:ellipsize="end"
-                android:maxLines="1"
-                android:textColor="@color/text_secondary"
-                android:textSize="12sp" />
-        </LinearLayout>
+                android:layout_marginTop="3dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
 
-        <TextView
-            android:id="@+id/formatBadge"
-            android:layout_width="wrap_content"
-            android:layout_height="26dp"
-            android:layout_marginStart="6dp"
-            android:background="@drawable/bg_chip"
-            android:gravity="center"
-            android:paddingLeft="9dp"
-            android:paddingRight="9dp"
-            android:textColor="@color/text_secondary"
-            android:textSize="10sp" />
+                <TextView
+                    android:id="@+id/formatBadge"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:minHeight="18dp"
+                    android:layout_marginEnd="6dp"
+                    android:background="@drawable/bg_badge"
+                    android:fontFamily="sans-serif-medium"
+                    android:gravity="center"
+                    android:letterSpacing="0.04"
+                    android:maxLines="1"
+                    android:paddingStart="6dp"
+                    android:paddingEnd="6dp"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="9.5sp" />
+
+                <TextView
+                    android:id="@+id/takeMeta"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:ellipsize="end"
+                    android:maxLines="1"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="@dimen/card_meta_size" />
+            </LinearLayout>
+        </LinearLayout>
 
         <ImageView
             android:id="@+id/favIcon"
-            android:layout_width="40dp"
-            android:layout_height="40dp"
-            android:background="?attr/selectableItemBackgroundBorderless"
+            android:layout_width="@dimen/card_action_size"
+            android:layout_height="@dimen/card_action_size"
+            android:background="@drawable/ripple_circle"
             android:clickable="true"
+            android:contentDescription="@string/fav_add"
             android:focusable="true"
-            android:padding="9dp"
+            android:padding="@dimen/card_action_pad"
             android:src="@drawable/ic_heart" />
 
         <ImageView
             android:id="@+id/chevron"
-            android:layout_width="30dp"
-            android:layout_height="30dp"
-            android:alpha="0.5"
-            android:background="?attr/selectableItemBackgroundBorderless"
+            android:layout_width="@dimen/card_action_size"
+            android:layout_height="@dimen/card_action_size"
+            android:alpha="1.0"
+            android:background="@drawable/ripple_circle"
             android:clickable="true"
+            android:contentDescription="@string/cd_edit"
             android:focusable="true"
-            android:padding="6dp"
-            android:src="@drawable/ic_chevron" />
+            android:padding="@dimen/card_action_pad"
+            android:src="@drawable/ic_wave" />
     </LinearLayout>
 
-    <!-- Expanded section: scrubber + actions -->
-    <LinearLayout
+    <!-- Background-conversion progress bar: visible on converting cards even when collapsed -->
+    <ProgressBar
+        android:id="@+id/convProgress"
+        style="?android:attr/progressBarStyleHorizontal"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:max="100"
+        android:progress="0"
+        android:progressBackgroundTint="@color/wave_idle"
+        android:progressTint="@color/record"
+        android:visibility="gone" />
+
+    <!-- Expanded section: clipping wrapper keeps scrubber + action pills at natural height during expand/collapse -->
+    <FrameLayout
         android:id="@+id/expanded"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:orientation="vertical"
+        android:clipChildren="true"
+        android:clipToPadding="true"
         android:visibility="gone">
+
+        <LinearLayout
+            android:id="@+id/expandedContent"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical">
 
         <View
             android:layout_width="match_parent"
             android:layout_height="1dp"
             android:layout_marginTop="10dp"
-            android:background="@color/divider" />
+            android:background="@color/border_subtle" />
 
-        <!-- Background-conversion status: only visible on converting cards -->
+        <!-- Background-conversion status: visible inside expanded section on converting cards -->
         <TextView
             android:id="@+id/convStatus"
             android:layout_width="match_parent"
@@ -132,18 +172,6 @@
             android:textSize="12sp"
             android:visibility="gone" />
 
-        <ProgressBar
-            android:id="@+id/convProgress"
-            style="?android:attr/progressBarStyleHorizontal"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:max="100"
-            android:progress="0"
-            android:progressTint="@color/record"
-            android:progressBackgroundTint="@color/wave_idle"
-            android:visibility="gone" />
-
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -153,35 +181,43 @@
 
             <TextView
                 android:id="@+id/curTime"
-                android:layout_width="44dp"
+                android:layout_width="wrap_content"
+                android:minWidth="40dp"
                 android:layout_height="wrap_content"
-                android:gravity="center"
-                android:text="00:00"
+                android:fontFamily="sans-serif-medium"
+                android:fontFeatureSettings="tnum"
+                android:gravity="start|center_vertical"
+                android:maxLines="1"
+                android:text="@string/timer_zero_short"
                 android:textColor="@color/text_secondary"
-                android:textSize="12sp" />
+                android:textSize="@dimen/card_meta_size" />
 
             <SeekBar
                 android:id="@+id/scrubber"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
+                android:minHeight="48dp"
                 android:layout_weight="1"
-                android:background="@null"
-                android:focusable="false"
+                android:background="@drawable/bg_scrubber_focus"
+                android:contentDescription="@string/cd_scrub"
                 android:max="10000"
                 android:progress="0"
-                android:progressTint="@color/record"
                 android:progressBackgroundTint="@color/wave_idle"
+                android:progressTint="@color/record"
                 android:splitTrack="false"
                 android:thumb="@drawable/bg_thumb" />
 
             <TextView
                 android:id="@+id/totalTime"
-                android:layout_width="44dp"
+                android:layout_width="wrap_content"
+                android:minWidth="40dp"
                 android:layout_height="wrap_content"
-                android:gravity="center"
-                android:text="00:00"
+                android:fontFeatureSettings="tnum"
+                android:gravity="end|center_vertical"
+                android:maxLines="1"
+                android:text="@string/timer_zero_short"
                 android:textColor="@color/text_secondary"
-                android:textSize="12sp" />
+                android:textSize="@dimen/card_meta_size" />
         </LinearLayout>
 
         <LinearLayout
@@ -194,6 +230,7 @@
                 android:id="@+id/btnRename"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
+                android:minHeight="48dp"
                 android:layout_marginEnd="4dp"
                 android:layout_weight="1"
                 android:background="@drawable/bg_action_btn"
@@ -201,28 +238,33 @@
                 android:focusable="true"
                 android:gravity="center"
                 android:orientation="horizontal"
-                android:padding="10dp">
+                android:padding="@dimen/card_exp_btn_pad"
+                android:foreground="@drawable/ripple_rounded_14">
 
                 <ImageView
-                    android:layout_width="17dp"
-                    android:layout_height="17dp"
-                    android:alpha="0.75"
+                    android:layout_width="15dp"
+                    android:layout_height="15dp"
+                    android:alpha="0.78"
+                    android:importantForAccessibility="no"
                     android:src="@drawable/ic_pencil" />
 
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginStart="7dp"
+                    android:layout_marginStart="5dp"
+                    android:ellipsize="end"
                     android:fontFamily="sans-serif-medium"
-                    android:text="Rename"
+                    android:maxLines="1"
+                    android:text="@string/action_rename"
                     android:textColor="@color/text_primary"
-                    android:textSize="13sp" />
+                    android:textSize="@dimen/card_exp_btn_text" />
             </LinearLayout>
 
             <LinearLayout
                 android:id="@+id/btnExport"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
+                android:minHeight="48dp"
                 android:layout_marginStart="4dp"
                 android:layout_marginEnd="4dp"
                 android:layout_weight="1"
@@ -232,28 +274,33 @@
                 android:focusable="true"
                 android:gravity="center"
                 android:orientation="horizontal"
-                android:padding="10dp">
+                android:padding="@dimen/card_exp_btn_pad"
+                android:foreground="@drawable/ripple_rounded_14">
 
                 <ImageView
-                    android:layout_width="17dp"
-                    android:layout_height="17dp"
-                    android:alpha="0.75"
+                    android:layout_width="15dp"
+                    android:layout_height="15dp"
+                    android:alpha="0.78"
+                    android:importantForAccessibility="no"
                     android:src="@drawable/ic_upload" />
 
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginStart="7dp"
+                    android:layout_marginStart="5dp"
+                    android:ellipsize="end"
                     android:fontFamily="sans-serif-medium"
-                    android:text="Export"
+                    android:maxLines="1"
+                    android:text="@string/action_export"
                     android:textColor="@color/text_primary"
-                    android:textSize="13sp" />
+                    android:textSize="@dimen/card_exp_btn_text" />
             </LinearLayout>
 
             <LinearLayout
                 android:id="@+id/btnDelete"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
+                android:minHeight="48dp"
                 android:layout_marginStart="4dp"
                 android:layout_weight="1"
                 android:background="@drawable/bg_action_btn_danger"
@@ -261,23 +308,28 @@
                 android:focusable="true"
                 android:gravity="center"
                 android:orientation="horizontal"
-                android:padding="10dp">
+                android:padding="@dimen/card_exp_btn_pad"
+                android:foreground="@drawable/ripple_rounded_14">
 
                 <ImageView
-                    android:layout_width="17dp"
-                    android:layout_height="17dp"
+                    android:layout_width="15dp"
+                    android:layout_height="15dp"
+                    android:importantForAccessibility="no"
                     android:src="@drawable/ic_trash" />
 
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginStart="7dp"
+                    android:layout_marginStart="5dp"
+                    android:ellipsize="end"
                     android:fontFamily="sans-serif-medium"
-                    android:text="Delete"
-                    android:textColor="@color/record"
-                    android:textSize="13sp" />
+                    android:maxLines="1"
+                    android:text="@string/action_delete"
+                    android:textColor="#FF8078"
+                    android:textSize="@dimen/card_exp_btn_text" />
             </LinearLayout>
         </LinearLayout>
-    </LinearLayout>
+            </LinearLayout>
+    </FrameLayout>
 
 </LinearLayout>

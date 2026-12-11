@@ -91,12 +91,14 @@
       <li><strong>Recordings, edits and exports never leave your device.</strong> All
         processing — recording, DSP, time stretch/pitch, noise removal, compression,
         normalization, conversion and export — runs locally.</li>
-      <li>Records are stored only in the app's private storage (scoped storage on
-        Android 10+). Uninstalling the app removes them, exactly like any other file
-        your device deletes.</li>
+      <li>Recordings are stored only in the app's private storage (scoped storage on
+        Android 10+). Deleting a take moves it to a hidden local Trash folder (so you
+        can undo right after) and automatically removes it permanently on the next app
+        launch after 7 days (or immediately if you clear app storage or uninstall,
+        which removes all takes and Trash).</li>
       <li><strong>Teleprompter scripts</strong> you write are stored locally and are never
         uploaded, backed up to Google Auto Backup, or transmitted anywhere.</li>
-      <li><strong>Exports</strong> (m4a/wav/flac/opus/amr/wav32) are saved to the folder
+      <li><strong>Exports</strong> (M4A, WAV16/WAV24/WAV32, FLAC, Opus &amp; AMR (Android 8.0+)) are saved to the folder
         you pick via the system file picker, or shared through the app you choose.
         TakeOne does not receive copies of exported files.</li>
       <li><strong>Auto Backup:</strong> TakeOne excludes all take files and library metadata
@@ -131,11 +133,12 @@
       <li><strong>All other regions</strong> — you can reset, limit, or delete
         your device's advertising ID at any time in Android
         <em>Settings → Privacy → Ads</em>.</li>
-      <li><strong>Data processed by Google AdMob SDK</strong> — to serve, measure, and
-        prevent fraud on ads, Google's Mobile Ads SDK may collect and transmit your device's
-        Advertising ID / App Set ID, approximate location inferred from your IP address,
-        ad interaction events, and SDK crash/performance diagnostics over encrypted HTTPS.
-        TakeOne itself does not operate any ad servers or read your advertising ID.</li>
+      <li><strong>Data processed by Google AdMob SDK</strong> — to serve, measure,
+        analyze ad performance, and prevent fraud on ads, Google's Mobile Ads SDK may collect
+        and transmit your device's Advertising ID / App Set ID, approximate location inferred
+        from your IP address, ad interaction events, and SDK crash/performance diagnostics
+        over encrypted HTTPS. TakeOne itself bundles no separate third-party analytics SDK,
+        operates no ad servers, and does not read your advertising ID.</li>
     </ul>
     <div class="callout">
       Learn more about how Google uses data in advertising in Google's
@@ -147,9 +150,9 @@
     <ul>
       <li>Crash stack traces and a small set of “breadcrumbs” are kept <strong>on your
         device</strong>. They are never uploaded automatically.</li>
-      <li>If a crash happens, the app may offer to share the log; the share sheet
-        always shows you the full contents first, paths are redacted, and breadcrumbs
-        are capped at 64 KB and overwritten on the next crash.</li>
+      <li>If a crash happens, the app asks for your confirmation before opening the
+        Android share sheet with a path-redacted text copy of the log; breadcrumbs
+        are capped at 64 KB and crash logs are overwritten on the next crash.</li>
       <li>You can share or dismiss the crash prompt when shown; crash logs also expire automatically after 7 days or when you clear app storage / uninstall TakeOne.</li>
     </ul>
 
@@ -171,8 +174,11 @@
     <ul>
       <li>Revoke mic permission any time: <span class="mono">Settings → Apps → TakeOne → Permissions</span>.</li>
       <li>Change or withdraw ad consent (in regulated regions): <span class="mono">TakeOne → Privacy &amp; Data → Privacy &amp; ad choices</span>, or reset/limit ad tracking in Android <span class="mono">Settings → Privacy → Ads</span>.</li>
-      <li>Delete everything: uninstall the app or clear its storage in system settings —
-        takes, scripts, preferences and crash logs are deleted.</li>
+      <li>Delete individual takes or everything: deleting a take moves it to a hidden
+        local Trash folder and automatically removes it permanently on the next app
+        launch after 7 days (or immediately if you clear app storage or uninstall). To
+        delete everything immediately, uninstall the app or clear its storage in system
+        settings — all takes, Trash, scripts, preferences and crash logs are deleted.</li>
     </ul>
 
     <h2>8. Changes and contact</h2>

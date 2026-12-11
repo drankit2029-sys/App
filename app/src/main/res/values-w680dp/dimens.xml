@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Tier 3: Compact Desktop / Two-Pane defaults (width >= 680dp) -->
+<resources>
+    <!-- Transport FABs sit at the bottom of the Studio pane in two-pane mode. -->
+    <dimen name="studio_bottom_padding">124dp</dimen>
+
+    <!-- Generous 20dp horizontal breathing room (preserves compact vertical budget on short landscape phones) -->
+    <dimen name="studio_outer_pad_h">20dp</dimen>
+    <dimen name="studio_section_gap">16dp</dimen>
+    <dimen name="studio_panel_margin_h">20dp</dimen>
+    <dimen name="studio_recstrip_pad_start">20dp</dimen>
+    <dimen name="studio_recstrip_pad_end">20dp</dimen>
+
+    <!-- Refined two-pane sidebar, header & stage defaults -->
+    <dimen name="studio_topbar_height">56dp</dimen>
+    <dimen name="studio_status_max_w">160dp</dimen>
+    <dimen name="studio_sidebar_default_w">310dp</dimen>
+    <dimen name="studio_sidebar_min_w">260dp</dimen>
+    <dimen name="studio_inspector_width">340dp</dimen>
+    <dimen name="studio_transport_max_w">480dp</dimen>
+    <dimen name="studio_stage_max_w">700dp</dimen>
+
+    <!-- Library & FX header refinement -->
+    <dimen name="lib_header_pad_start">22dp</dimen>
+    <dimen name="lib_header_pad_end">16dp</dimen>
+    <dimen name="card_margin_h">18dp</dimen>
+    <dimen name="card_pad">14dp</dimen>
+    <dimen name="fx_header_btn_min_w">72dp</dimen>
+    <dimen name="fx_header_btn_pad_h">12dp</dimen>
+</resources>

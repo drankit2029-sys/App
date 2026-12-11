@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Tier 3: Tablet defaults (smallest width >= 600dp) -->
+<resources>
+    <!-- Transport FABs overlay the bottom of Studio on large screens. -->
+    <dimen name="studio_bottom_padding">124dp</dimen>
+
+    <!-- Generous 20dp tablet breathing room -->
+    <dimen name="studio_outer_pad_h">20dp</dimen>
+    <dimen name="studio_outer_pad_v">16dp</dimen>
+    <dimen name="studio_section_gap">16dp</dimen>
+    <dimen name="studio_panel_margin_h">20dp</dimen>
+    <dimen name="studio_recstrip_pad_start">20dp</dimen>
+    <dimen name="studio_recstrip_pad_end">20dp</dimen>
+
+    <!-- Comfortable tablet headers, sidebar & stage geometry -->
+    <dimen name="studio_topbar_height">56dp</dimen>
+    <dimen name="studio_topbar_btn_size">48dp</dimen>
+    <dimen name="studio_topbar_pad_v">8dp</dimen>
+    <dimen name="studio_button_height">48dp</dimen>
+    <dimen name="studio_status_max_w">140dp</dimen>
+    <dimen name="studio_sidebar_default_w">300dp</dimen>
+    <dimen name="studio_sidebar_min_w">260dp</dimen>
+    <dimen name="studio_inspector_width">340dp</dimen>
+    <dimen name="studio_transport_max_w">460dp</dimen>
+    <dimen name="studio_stage_max_w">680dp</dimen>
+
+    <!-- Expanded vertical proportions for tablets -->
+    <dimen name="studio_db_meter_h">184dp</dimen>
+    <dimen name="studio_waveform_h">76dp</dimen>
+    <dimen name="studio_editor_strip_h">48dp</dimen>
+    <dimen name="studio_editor_chip_h">48dp</dimen>
+
+    <!-- Library & Dialogs -->
+    <dimen name="lib_header_pad_start">24dp</dimen>
+    <dimen name="lib_header_pad_end">16dp</dimen>
+    <dimen name="lib_title_size">28sp</dimen>
+    <dimen name="card_margin_h">20dp</dimen>
+    <dimen name="card_pad">14dp</dimen>
+    <dimen name="dialog_pad">24dp</dimen>
+</resources>

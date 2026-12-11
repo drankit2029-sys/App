@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Least privilege: crash sharing reads only the crash files, take sharing
+     reads only the takes directories and temporary shared snapshots. -->
 <paths>
-    <external-files-path name="takes" path="." />
-    <files-path name="internal" path="." />
-    <cache-path name="cache" path="." />
+    <external-files-path name="takes" path="takes/" />
+    <files-path name="takes_internal" path="takes/" />
+    <cache-path name="shared_cache" path="shared/" />
+    <files-path name="redacted" path="crash/" />
 </paths>

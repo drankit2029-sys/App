@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="a11y_settings_row_desc">Recording settings: %1$s, %2$s</string>
+    <string name="a11y_storage_error_title">Storage error</string>
+    <string name="a11y_storage_error_msg">Not enough storage space or unable to write audio file.</string>
+    <string name="a11y_waveform_empty">Audio waveform, empty</string>
+    <string name="a11y_waveform_desc">Audio waveform, playhead at %1$s of %2$s</string>
+    <string name="a11y_waveform_desc_with_sel">Audio waveform, playhead at %1$s of %2$s, selected %3$s to %4$s</string>
+    <string name="a11y_tele_value_desc">%1$s, %2$s</string>
+</resources>

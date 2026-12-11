@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Smooth bottom fade scrim for TeleprompterView matching bg_panel_studio bottom color. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <gradient
+        android:angle="270"
+        android:startColor="#000D1017"
+        android:endColor="@color/fx_rack_bg_bottom"
+        android:type="linear" />
+    <corners
+        android:bottomLeftRadius="19dp"
+        android:bottomRightRadius="19dp" />
+</shape>

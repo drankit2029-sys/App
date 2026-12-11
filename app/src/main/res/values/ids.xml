@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item name="tag_color_anim" type="id" />
+    <item name="tag_tint_anim" type="id" />
+    <item name="tag_ad_height_anim" type="id" />
+    <item name="tag_fx_enabled" type="id" />
+    <item name="tag_chip_bg" type="id" />
+    <item name="tag_chip_color" type="id" />
+    <item name="tag_fade_visible" type="id" />
+    <item name="a11y_action_prev_band" type="id" />
+    <item name="a11y_action_next_band" type="id" />
+    <item name="a11y_action_prev_point" type="id" />
+    <item name="a11y_action_next_point" type="id" />
+    <item name="a11y_action_freq_down" type="id" />
+    <item name="a11y_action_freq_up" type="id" />
+    <item name="a11y_action_ratio_down" type="id" />
+    <item name="a11y_action_ratio_up" type="id" />
+    <item name="a11y_action_add_point" type="id" />
+    <item name="a11y_action_remove_point" type="id" />
+</resources>

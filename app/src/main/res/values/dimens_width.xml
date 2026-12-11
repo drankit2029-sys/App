@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Tier 1: Compact-width defaults (< 360dp, e.g. 480x720 @ 240dpi = 320dp wide) -->
+<resources>
+    <!-- Responsive horizontal rhythm -->
+    <dimen name="studio_outer_pad_h">10dp</dimen>
+    <dimen name="studio_section_gap">8dp</dimen>
+
+    <!-- Library header -->
+    <dimen name="lib_header_pad_start">14dp</dimen>
+    <dimen name="lib_header_pad_end">10dp</dimen>
+    <dimen name="lib_title_size">20sp</dimen>
+    <dimen name="lib_subtitle_size">11.5sp</dimen>
+    <dimen name="lib_header_btn_size">48dp</dimen>
+    <dimen name="lib_header_btn_pad">11dp</dimen>
+    <dimen name="lib_header_btn_gap">4dp</dimen>
+
+    <!-- Take card row -->
+    <dimen name="card_margin_h">10dp</dimen>
+    <dimen name="card_pad">10dp</dimen>
+    <dimen name="card_play_size">48dp</dimen>
+    <dimen name="card_action_size">48dp</dimen>
+    <dimen name="card_action_pad">10dp</dimen>
+    <dimen name="card_title_size">14sp</dimen>
+    <dimen name="card_meta_size">11sp</dimen>
+    <dimen name="card_exp_btn_pad">7dp</dimen>
+    <dimen name="card_exp_btn_text">11.5sp</dimen>
+
+    <!-- Studio header -->
+    <dimen name="studio_status_max_w">112dp</dimen>
+    <dimen name="studio_panel_margin_h">10dp</dimen>
+    <dimen name="studio_recstrip_pad_start">10dp</dimen>
+    <dimen name="studio_recstrip_pad_end">10dp</dimen>
+    <dimen name="fx_header_btn_min_w">48dp</dimen>
+    <dimen name="fx_header_btn_pad_h">7dp</dimen>
+    <dimen name="fx_header_text_size">10.5sp</dimen>
+</resources>

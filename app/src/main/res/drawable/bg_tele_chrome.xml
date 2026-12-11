@@ -1,11 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Scrim behind the overlaid prompter controls so the chrome stays legible
-     over the script without hiding it. -->
-<shape xmlns:android="http://schemas.android.com/apk/res/android"
-    android:shape="rectangle">
+<!-- Deep obsidian scrim behind overlaid prompter controls for crisp contrast. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
     <gradient
         android:angle="270"
-        android:endColor="#CC101418"
-        android:startColor="#00101418"
+        android:startColor="#E60D1016"
+        android:centerColor="#A60D1016"
+        android:endColor="#000D1016"
         android:type="linear" />
+    <corners
+        android:topLeftRadius="21dp"
+        android:topRightRadius="21dp" />
 </shape>
