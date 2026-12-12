@@ -2554,7 +2554,7 @@ public class ProEntitlementManagerTest {
         assertTrue("Legacy Play Billing SERVICE_TIMEOUT (-3) must be treated as transient",
                 ProEntitlementManager.isTransientAckFailure(-3));
 
-        gateway.acknowledgeResultOverride = GatewayResult.of(-3, "legacy SERVICE_TIMEOUT");
+        gateway.acknowledgeResultOverride = BillingGateway.GatewayResult.of(-3, "legacy SERVICE_TIMEOUT");
         gateway.subsPurchases = Collections.singletonList(
                 subPurchase(ProSkuCatalog.SKU_ANNUAL, "tok_ack_legacy_timeout", true, false, false, null));
 
