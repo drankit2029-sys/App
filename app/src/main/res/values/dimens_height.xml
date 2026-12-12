@@ -33,7 +33,7 @@
     <dimen name="lib_empty_pad_bottom">96dp</dimen>
 
     <!-- Dialogs -->
-    <dimen name="dialog_pad">14dp</dimen>
+    <dimen name="dialog_pad">16dp</dimen>
     <dimen name="dialog_title_size">16sp</dimen>
     <dimen name="dialog_pill_pad_v">8dp</dimen>
 </resources>

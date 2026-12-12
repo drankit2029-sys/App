@@ -379,7 +379,7 @@ final class FxPreviewPeaks {
                     .order(ByteOrder.LITTLE_ENDIAN);
 
             // Warm the chain's filter/envelope state just before the region.
-            int preRoll = (int) Math.min(Dsp.CROSSFADE_FRAMES, start);
+            int preRoll = (int) Math.min(Dsp.crossfadeFrameCount(effSampleRate), start);
             if (preRoll > 0) {
                 raf.seek(h.dataStart + (start - preRoll) * ch * 4L);
                 raf.readFully(rawBuf, 0, preRoll * ch * 4);
@@ -550,7 +550,7 @@ final class FxPreviewPeaks {
         int regionBuckets = Math.max(1, bEnd - bStart);
         int sampleCount = Math.min(regionBuckets, 240);
         int winFrames = 2048;
-        int preRollMax = Math.min(Dsp.CROSSFADE_FRAMES, 512);
+        int preRollMax = Math.min(Dsp.crossfadeFrameCount(h.sampleRate), 512);
         int readCap = preRollMax + winFrames;
         byte[] rawBuf = new byte[readCap * ch * 4];
         float[] fBuf = new float[readCap * ch];

@@ -124,7 +124,7 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
      */
     private boolean acquirePlaybackFocus() {
         try {
-            if (RecordingEngine.get().state == RecordingEngine.State.RECORDING) {
+            if (RecordingEngine.get().isStartingOrRecording()) {
                 // Playing back through the speaker straight into an open mic.
                 return false;
             }

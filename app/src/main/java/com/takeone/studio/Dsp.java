@@ -278,6 +278,13 @@ public final class Dsp {
         return new WavHeader(audioFormat, ch, sr, bits, dataStart, dataBytes);
     }
 
+    /** Convenience overload parsing a WAV header directly from a {@link File}. */
+    public static WavHeader parseWavHeader(File f) throws Exception {
+        try (RandomAccessFile r = new RandomAccessFile(f, "r")) {
+            return parseWavHeader(r);
+        }
+    }
+
     /**
      * Writes floats little-endian in bounded chunks. {@link RandomAccessFile}
      * {@code writeFloat} is big-endian, which silently byte-swaps every
@@ -301,6 +308,24 @@ public final class Dsp {
 
     /** 240 frames @ 48 kHz = 5.0 ms raised-cosine crossfade window. */
     public static final int CROSSFADE_FRAMES = 240;
+
+    /** Sample-rate-scaled ~5 ms crossfade window (220 @ 44.1 kHz, 240 @ 48 kHz, 480 @ 96 kHz). */
+    public static int crossfadeFrameCount(int sampleRate) {
+        int sr = sampleRate > 0 ? sampleRate : 48000;
+        return Math.max(64, sr / 200);
+    }
+
+    /** Sample-rate-scaled 10 ms end-of-take tolerance (441 @ 44.1 kHz, 480 @ 48 kHz, 960 @ 96 kHz). */
+    public static int endToleranceFrames(int sampleRate) {
+        int sr = sampleRate > 0 ? sampleRate : 48000;
+        return Math.max(1, sr / 100);
+    }
+
+    /** Sample-rate-scaled 25 ms end-of-take playhead tolerance (1102 @ 44.1 kHz, 1200 @ 48 kHz, 2400 @ 96 kHz). */
+    public static int endPlayheadToleranceFrames(int sampleRate) {
+        int sr = sampleRate > 0 ? sampleRate : 48000;
+        return Math.max(1, sr / 40);
+    }
 
     /**
      * Packs {@code n} floats into little-endian bytes for a direct file

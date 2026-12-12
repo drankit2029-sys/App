@@ -86,8 +86,10 @@ public final class ConversionJobs {
      * Largest unencoded backlog still worth draining inline (~1.5s of audio),
      * which encodes in well under the budget above.
      */
-    private static final long MAX_INLINE_TAIL_FRAMES =
-            RecordingEngine.SAMPLE_RATE * 3L / 2L;
+    private static long maxInlineTailFrames(int sampleRate) {
+        int sr = sampleRate > 0 ? sampleRate : RecordingEngine.DEFAULT_SAMPLE_RATE;
+        return sr * 3L / 2L;
+    }
 
     static final Object EXECUTION_LOCK = new Object();
     private static volatile String executingJobId = null;
@@ -500,26 +502,26 @@ public final class ConversionJobs {
         SaveFormat fmt = SaveFormat.of(
                 format != null ? format.id : SaveFormat.AUTO.id);
         RecordPreset effPreset = preset != null ? preset : RecordPreset.MEMO;
+        RecordingEngine e = RecordingEngine.get();
+        // Read geometry from `raw` before disk-space estimation so mono takes
+        // under stereo presets and 44.1/96 kHz takes use exact rates/channels.
+        int ch = Math.max(1, e.channels);
+        int sr = e.sessionSampleRate > 0 ? e.sessionSampleRate : RecordingEngine.DEFAULT_SAMPLE_RATE;
+        long bytes = e.dataBytes;
+        try {
+            FormatConverter.WavInfo info = FormatConverter.readFloatWav(raw);
+            ch = Math.max(1, info.channels);
+            if (info.sampleRate > 0) sr = info.sampleRate;
+            bytes = info.dataBytes;
+        } catch (Exception ignored) {}
         long estBytes = (Math.max(durationMs, 1000) / 60000L + 1)
-                * fmt.bytesPerMinute(effPreset);
+                * fmt.bytesPerMinute(effPreset, sr, ch);
         File effDir = RecordingEngine.takesDir(ctx);
         if (!RecordingEngine.hasDiskRoom(effDir, estBytes + estBytes / 4)) {
             throw new IllegalStateException(
                     "Not enough free storage to save (need about "
                             + ((estBytes * 5 / 4) / (1024L * 1024L)) + " MB)");
         }
-        RecordingEngine e = RecordingEngine.get();
-        // AUDIT-3-02 fix: read the geometry from the `raw` file itself.
-        // The engine may be idle/cleared (dataBytes 0, channels back to its
-        // 2 default) at enqueue time, which recorded framesTotal = 1 and the
-        // wrong channel count for a mono take.
-        int ch = Math.max(1, e.channels);
-        long bytes = e.dataBytes;
-        try {
-            FormatConverter.WavInfo info = FormatConverter.readFloatWav(raw);
-            ch = Math.max(1, info.channels);
-            bytes = info.dataBytes;
-        } catch (Exception ignored) {}
         long framesTotal = Math.max(1, bytes / 4 / ch);
         long rawLength = raw.length();
         String partPath = ConversionJob.partFor(raw).getAbsolutePath();
@@ -538,6 +540,7 @@ public final class ConversionJobs {
                     preset != null ? preset.id : RecordPreset.MEMO.id,
                     format != null ? format.id : SaveFormat.AUTO.id,
                     ch,
+                    sr,
                     preset != null ? preset.aacBitrate : 128000,
                     Math.max(durationMs, 1000),
                     framesTotal);
@@ -631,7 +634,7 @@ public final class ConversionJobs {
                     File raw = new File(job.rawPath);
                     if (raw.exists()) {
                         RecordingEngine.writePendingMarker(raw, job.title,
-                                Math.max(1, job.channels));
+                                Math.max(1, job.channels), job.sampleRate);
                     }
                 }
             } catch (Exception ignored) {}
@@ -690,7 +693,7 @@ public final class ConversionJobs {
                         File raw = new File(job.rawPath);
                         if (raw.exists()) {
                             RecordingEngine.writePendingMarker(raw, job.title,
-                                    Math.max(1, job.channels));
+                                    Math.max(1, job.channels), job.sampleRate);
                         }
                     }
                 } catch (Exception ignored) {}
@@ -867,7 +870,7 @@ public final class ConversionJobs {
                 File raw = new File(job.rawPath);
                 if (raw.exists()) {
                     RecordingEngine.writePendingMarker(raw, job.title,
-                            Math.max(1, job.channels));
+                            Math.max(1, job.channels), job.sampleRate);
                 }
             }
         } catch (Exception ignored) {}
@@ -1211,7 +1214,7 @@ public final class ConversionJobs {
                     CrashLog.breadcrumb(ctx, "dispatchSave wav32 fx bake failed: " + ex);
                     try {
                         RecordingEngine.writePendingMarker(raw, title,
-                                Math.max(1, e.channels));
+                                Math.max(1, e.channels), e.sessionSampleRate);
                     } catch (Exception ignored2) {}
                     throw new IllegalStateException(
                             "effect chain could not be applied; take was not saved",
@@ -1349,7 +1352,7 @@ public final class ConversionJobs {
                 CrashLog.breadcrumb(ctx, "dispatchSave fx bake failed: " + ex);
                 try {
                     RecordingEngine.writePendingMarker(raw, title,
-                            Math.max(1, e.channels));
+                            Math.max(1, e.channels), e.sessionSampleRate);
                 } catch (Exception ignored2) {}
                 throw new IllegalStateException(
                         "effect chain could not be applied; take was not saved",
@@ -1381,10 +1384,12 @@ public final class ConversionJobs {
         // it reports progress after its first chunk while nearly the whole
         // take is still unencoded. Only drain inline when the real backlog is
         // tiny; otherwise skip straight to the worker with no stall at all.
+        int rawSampleRate = e.sessionSampleRate > 0
+                ? e.sessionSampleRate : RecordingEngine.DEFAULT_SAMPLE_RATE;
         boolean canAdoptInline = sess != null && sess.healthy()
-                && sess.matches(preset, format)
+                && sess.matches(preset, format, rawSampleRate)
                 && sess.framesEncoded() > 0
-                && sess.unencodedFrames() <= MAX_INLINE_TAIL_FRAMES;
+                && sess.unencodedFrames() <= maxInlineTailFrames(rawSampleRate);
         if (canAdoptInline) {
             try {
                 if (!sess.finish(ADOPT_DRAIN_BUDGET_MS)) {

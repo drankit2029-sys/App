@@ -2,14 +2,12 @@ package com.takeone.studio;
 
 import android.Manifest;
 import android.app.Notification;
-import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
-import android.content.pm.ServiceInfo;
 import android.media.AudioManager;
 import android.os.Build;
 import android.os.Handler;
@@ -54,8 +52,8 @@ public class RecordingService extends Service {
 
     private static final String CHANNEL = "takeone_recording";
     private static final int NOTIF_ID = 41;
-    /** Focus losses inside this window after a (re)start are spurious. */
-    private static final long FOCUS_GRACE_MS = 1200;
+    /** Focus losses inside this window after a (re)start are spurious (covers worst-case BT handshake + Step 5 settle). */
+    private static final long FOCUS_GRACE_MS = 2000L;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private boolean ticking;
@@ -64,6 +62,9 @@ public class RecordingService extends Service {
     private long lastToggleAt;
     private volatile long lastPctPush;
     private long captureStartedAt;
+    private volatile boolean inFlightServiceStart;
+    private volatile boolean pendingServiceStartCancelled;
+    private volatile long serviceStartToken = 0L;
 
     private static volatile RecordingService activeInstance;
     private volatile boolean destroyed;
@@ -147,6 +148,25 @@ public class RecordingService extends Service {
         exec.allowCoreThreadTimeOut(true);
         return exec;
     }
+    // Dedicated non-daemon single-thread executor for start/resume handshakes
+    // so an in-flight BT/AudioRecord start never head-of-line blocks PAUSE_EXEC.
+    private static final java.util.concurrent.ExecutorService START_EXEC =
+            createStartExecutor();
+
+    private static java.util.concurrent.ExecutorService createStartExecutor() {
+        java.util.concurrent.ThreadPoolExecutor exec =
+                new java.util.concurrent.ThreadPoolExecutor(
+                        1, 1, 5L, java.util.concurrent.TimeUnit.SECONDS,
+                        new java.util.concurrent.LinkedBlockingQueue<>(),
+                        r -> {
+                            Thread t = new Thread(r, "takeone-rec-start");
+                            t.setDaemon(false);
+                            return t;
+                        });
+        exec.allowCoreThreadTimeOut(true);
+        return exec;
+    }
+
     private static final java.util.concurrent.ExecutorService IO_EXEC =
             java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
                 Thread t = new Thread(r, "takeone-rec-io");
@@ -160,7 +180,7 @@ public class RecordingService extends Service {
             s.handler.post(() -> {
                 if (s.destroyed || activeInstance != s) return;
                 RecordingEngine e = RecordingEngine.get();
-                if (e.state != RecordingEngine.State.RECORDING) {
+                if (!e.isStartingOrRecording() && !s.inFlightServiceStart) {
                     s.releaseWakeLock();
                     s.abandonFocus();
                 }
@@ -173,7 +193,7 @@ public class RecordingService extends Service {
         // Best-effort: true while the engine holds an active capture session.
         RecordingEngine e = RecordingEngine.get();
         return e.hasSession()
-                && (e.state == RecordingEngine.State.RECORDING
+                && (e.isStartingOrRecording()
                 || e.state == RecordingEngine.State.PAUSED);
     }
 
@@ -208,7 +228,7 @@ public class RecordingService extends Service {
         String a = intent.getAction();
         if (ACTION_RESTORE_NOTIF.equals(a)) {
             RecordingEngine e = RecordingEngine.get();
-            if (e.hasSession() && (e.state == RecordingEngine.State.RECORDING
+            if (e.hasSession() && (e.isStartingOrRecording()
                     || e.state == RecordingEngine.State.PAUSED)) {
                 if (!startFg()) {
                     return START_NOT_STICKY;
@@ -234,7 +254,9 @@ public class RecordingService extends Service {
                         ? R.string.msg_call_active
                         : R.string.msg_speaker_engaged));
                 RecordingEngine e = RecordingEngine.get();
-                if (e.state == RecordingEngine.State.RECORDING) {
+                if (e.isStartingOrRecording() || inFlightServiceStart) {
+                    pendingServiceStartCancelled = true;
+                    e.cancelInFlightStartIfAny();
                     PAUSE_EXEC.execute(() -> {
                         try {
                             e.pauseCapture();
@@ -267,7 +289,9 @@ public class RecordingService extends Service {
         // FGS timeout racing a trim): pause cleanly before leaving so the
         // WAV header and the .pending recovery marker stay consistent.
         RecordingEngine e = RecordingEngine.get();
-        if (e.state == RecordingEngine.State.RECORDING) {
+        if (e.isStartingOrRecording() || inFlightServiceStart) {
+            pendingServiceStartCancelled = true;
+            e.cancelInFlightStartIfAny();
             PAUSE_EXEC.execute(() -> {
                 try {
                     e.pauseCapture();
@@ -287,6 +311,7 @@ public class RecordingService extends Service {
     }
 
     /** Android 14 (API 34) foreground service timeout callback. */
+    @androidx.annotation.RequiresApi(android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
     @Override
     public void onTimeout(int startId) {
         handleForegroundServiceTimeout();
@@ -299,6 +324,7 @@ public class RecordingService extends Service {
      * intact on disk and stops the foreground service before the system
      * enforces {@code ForegroundServiceDidNotStopInTimeException}.
      */
+    @androidx.annotation.RequiresApi(android.os.Build.VERSION_CODES.VANILLA_ICE_CREAM)
     @Override
     public void onTimeout(int startId, int fgsType) {
         handleForegroundServiceTimeout();
@@ -307,7 +333,9 @@ public class RecordingService extends Service {
 
     private void handleForegroundServiceTimeout() {
         RecordingEngine e = RecordingEngine.get();
-        if (e.state == RecordingEngine.State.RECORDING) {
+        if (e.isStartingOrRecording() || inFlightServiceStart) {
+            pendingServiceStartCancelled = true;
+            e.cancelInFlightStartIfAny();
             PAUSE_EXEC.execute(() -> {
                 try {
                     e.pauseCapture();
@@ -336,8 +364,9 @@ public class RecordingService extends Service {
             if (am != null) {
                 int mode = am.getMode();
                 if (mode == AudioManager.MODE_IN_CALL
-                        || mode == AudioManager.MODE_IN_COMMUNICATION
-                        || mode == AudioManager.MODE_RINGTONE) {
+                        || mode == AudioManager.MODE_RINGTONE
+                        || (mode == AudioManager.MODE_IN_COMMUNICATION
+                                && !HardwareApiManager.get().isTakeOneOwnedCommunicationMode())) {
                     return true;
                 }
             }
@@ -349,6 +378,7 @@ public class RecordingService extends Service {
      * Requests audio focus and returns true only if granted.
      * If a call or exclusive speaker session rejects focus, returns false.
      */
+    @android.annotation.SuppressLint("NewApi")
     private boolean registerFocus() {
         try {
             if (isCallActive(this)) return false;
@@ -364,14 +394,20 @@ public class RecordingService extends Service {
                     if (focus == AudioManager.AUDIOFOCUS_LOSS
                             || focus == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
                             || focus == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
-                        if (SystemClock.elapsedRealtime() - captureStartedAt
-                                < FOCUS_GRACE_MS) {
+                        boolean isTransient = (focus == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
+                                || focus == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK);
+                        if (isTransient
+                                && !isCallActive(RecordingService.this)
+                                && SystemClock.elapsedRealtime() - captureStartedAt
+                                        < FOCUS_GRACE_MS) {
                             return;
                         }
                         handler.post(() -> {
                             if (destroyed || activeInstance != this) return;
                             RecordingEngine e = RecordingEngine.get();
-                            if (e.state == RecordingEngine.State.RECORDING) {
+                            if (e.isStartingOrRecording() || inFlightServiceStart) {
+                                pendingServiceStartCancelled = true;
+                                e.cancelInFlightStartIfAny();
                                 releaseWakeLock();
                                 abandonFocus();
                                 boolean call = isCallActive(RecordingService.this);
@@ -396,7 +432,7 @@ public class RecordingService extends Service {
                     audioManager, focusListener, handler,
                     AudioManager.AUDIOFOCUS_GAIN,
                     android.media.AudioAttributes.CONTENT_TYPE_SPEECH);
-            if (android.os.Build.VERSION.SDK_INT
+            if (HardwareApiManager.sdkInt()
                     >= android.os.Build.VERSION_CODES.O
                     && token instanceof android.media.AudioFocusRequest) {
                 focusReq26 = (android.media.AudioFocusRequest) token;
@@ -427,7 +463,9 @@ public class RecordingService extends Service {
         lastToggleAt = now;
         RecordingEngine e = RecordingEngine.get();
         try {
-            if (e.state == RecordingEngine.State.RECORDING) {
+            if (e.isStartingOrRecording() || inFlightServiceStart) {
+                pendingServiceStartCancelled = true;
+                e.cancelInFlightStartIfAny();
                 releaseWakeLock();
                 abandonFocus();
                 PAUSE_EXEC.execute(() -> {
@@ -454,32 +492,92 @@ public class RecordingService extends Service {
                 }
                 final Context appCtx = getApplicationContext();
                 final int audioSource = RecordPreset.load(this).audioSource;
-                PAUSE_EXEC.execute(() -> {
-                    if (destroyed || activeInstance != this) return;
+                final long myStartToken = ++serviceStartToken;
+                inFlightServiceStart = true;
+                pendingServiceStartCancelled = false;
+                START_EXEC.execute(() -> {
                     try {
-                        e.resumeCapture(appCtx, audioSource);
+                        if (destroyed || activeInstance != this
+                                || pendingServiceStartCancelled
+                                || myStartToken != serviceStartToken) {
+                            handler.post(() -> {
+                                if (destroyed || activeInstance != this) return;
+                                if (myStartToken == serviceStartToken
+                                        && !e.isStartingOrRecording()) {
+                                    abandonFocus();
+                                }
+                                refreshNotif(true);
+                            });
+                            return;
+                        }
+                        final boolean isPro = ProEntitlementManager.get(appCtx).isPro();
+                        AudioInputDevice selected = AudioInputCatalog.get(appCtx)
+                                .getSelectedDeviceForCapture(isPro);
+                        if (selected.isBluetooth()
+                                && !PermissionsHelper.hasBluetoothConnectPermission(appCtx)) {
+                            // Skip BT routing cleanly when BLUETOOTH_CONNECT is not granted;
+                            // RecordingEngine also enforces this guard internally.
+                            AudioInputCatalog.get(appCtx).refresh();
+                        }
+                        final long startedGen = e.resumeCapture(appCtx, audioSource);
                         handler.post(() -> {
                             if (destroyed || activeInstance != this) {
-                                PAUSE_EXEC.execute(e::pauseCapture);
+                                if (startedGen >= 0L && e.currentCaptureGen() == startedGen) {
+                                    PAUSE_EXEC.execute(() -> e.pauseCaptureIfGen(startedGen));
+                                }
                                 return;
                             }
+                            boolean wasCancelled = (myStartToken != serviceStartToken)
+                                    || pendingServiceStartCancelled;
+                            if (wasCancelled && startedGen >= 0L) {
+                                if (e.currentCaptureGen() == startedGen) {
+                                    e.cancelInFlightStartIfGen(startedGen);
+                                    PAUSE_EXEC.execute(() -> e.pauseCaptureIfGen(startedGen));
+                                    abandonFocus();
+                                }
+                                refreshNotif(true);
+                                return;
+                            }
+                            if (wasCancelled || startedGen < 0L) {
+                                if (myStartToken == serviceStartToken
+                                        && !e.isStartingOrRecording()) {
+                                    abandonFocus();
+                                }
+                                if (!wasCancelled && startedGen < 0L) {
+                                    String err = e.consumeCaptureError(RecordingService.this);
+                                    if (err != null) toast(err);
+                                }
+                                refreshNotif(true);
+                                return;
+                            }
+                            captureStartedAt = SystemClock.elapsedRealtime();
                             acquireWakeLock();
                             refreshNotif(true);
                         });
                     } catch (SecurityException se) {
                         handler.post(() -> {
                             if (destroyed || activeInstance != this) return;
-                            abandonFocus();
+                            if (myStartToken == serviceStartToken
+                                    && !e.isStartingOrRecording()) {
+                                abandonFocus();
+                            }
                             toast(getString(R.string.msg_need_mic));
                             refreshNotif(true);
                         });
                     } catch (Exception ex) {
                         handler.post(() -> {
                             if (destroyed || activeInstance != this) return;
-                            abandonFocus();
+                            if (myStartToken == serviceStartToken
+                                    && !e.isStartingOrRecording()) {
+                                abandonFocus();
+                            }
                             toast(getString(R.string.couldnt_save));
                             refreshNotif(true);
                         });
+                    } finally {
+                        if (myStartToken == serviceStartToken) {
+                            inFlightServiceStart = false;
+                        }
                     }
                 });
                 return;
@@ -508,6 +606,10 @@ public class RecordingService extends Service {
             return;
         }
         if (!e.tryBeginSaving()) return;
+        if (e.isStartingOrRecording() || inFlightServiceStart) {
+            pendingServiceStartCancelled = true;
+            e.cancelInFlightStartIfAny();
+        }
         busy = true;
         RecordPreset curPreset = RecordPreset.load(this);
         SaveFormat curSave = SaveFormat.load(this);
@@ -631,6 +733,10 @@ public class RecordingService extends Service {
         if (busy) return;
         RecordingEngine e = RecordingEngine.get();
         if (!e.tryBeginSaving()) return;
+        if (e.isStartingOrRecording() || inFlightServiceStart) {
+            pendingServiceStartCancelled = true;
+            e.cancelInFlightStartIfAny();
+        }
         busy = true;
         try {
             new Thread(() -> {
@@ -688,7 +794,7 @@ public class RecordingService extends Service {
     private boolean startFg() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
                 != PackageManager.PERMISSION_GRANTED) {
-            if (Build.VERSION.SDK_INT < 34) {
+            if (HardwareApiManager.sdkInt() < 34) {
                 try {
                     startForeground(NOTIF_ID, buildNotif());
                 } catch (Throwable ignored) {}
@@ -730,7 +836,7 @@ public class RecordingService extends Service {
             RecordingEngine e = RecordingEngine.get();
             if (!e.hasSession() && !busy) return;
             String name = e.takeName != null ? e.takeName : getString(R.string.app_name);
-            boolean paused = e.state != RecordingEngine.State.RECORDING;
+            boolean paused = !e.isStartingOrRecording();
             RecordPreset preset = RecordPreset.load(this);
             String presetTitle = getString(preset.titleRes);
             long durMs = e.durationMs();
@@ -792,7 +898,7 @@ public class RecordingService extends Service {
     private Notification buildNotif() {
         RecordingEngine e = RecordingEngine.get();
         String name = e.takeName != null ? e.takeName : getString(R.string.app_name);
-        boolean paused = e.state != RecordingEngine.State.RECORDING;
+        boolean paused = !e.isStartingOrRecording();
         RecordPreset preset = RecordPreset.load(this);
         String presetTitle = getString(preset.titleRes);
         long durMs = e.durationMs();
@@ -842,7 +948,7 @@ public class RecordingService extends Service {
         b.setOngoing(true);
         b.setOnlyAlertOnce(true);
         b.setSilent(true);
-        if (cachedRestoreIntent != null && Build.VERSION.SDK_INT < 34) {
+        if (cachedRestoreIntent != null && HardwareApiManager.sdkInt() < 34) {
             b.setDeleteIntent(cachedRestoreIntent);
         }
         // Native SystemUI Chronometer ticks in real time on the system UI
@@ -935,7 +1041,7 @@ public class RecordingService extends Service {
             // exceeds 1 update/sec.
             RecordingEngine e = RecordingEngine.get();
             long delay = 1000L;
-            if (e.state == RecordingEngine.State.RECORDING) {
+            if (e.isStartingOrRecording()) {
                 long rem = 1000L - (e.durationMs() % 1000L);
                 delay = Math.max(200L, Math.min(1000L, rem));
             }

@@ -83,21 +83,36 @@ public final class FxTelemetry {
         return LAST_GR_DB.get() / 10f;
     }
 
-    /** Copies the tail of a preview block into the ring (mono downmix). */
+    private static int lastSampleRate = DspChain.SAMPLE_RATE;
+
+    /** Copies the tail of a preview block into the ring (mono downmix) at the default sample rate. */
     public static void push(float[] buf, int frames, int channels) {
+        push(buf, frames, channels, DspChain.SAMPLE_RATE);
+    }
+
+    /** Copies the tail of a preview block into the ring (mono downmix) at the specified sample rate. */
+    public static void push(float[] buf, int frames, int channels, int sampleRate) {
         if (!isEnabled() || buf == null || frames <= 0) return;
         int ch = Math.max(1, Math.min(2, channels));
-        int n = Math.min(frames, FFT_SIZE);
-        int start = frames - n;
+        int safeFrames = Math.min(frames, buf.length / ch);
+        if (safeFrames <= 0) return;
+        int sr = sampleRate > 0 ? sampleRate : DspChain.SAMPLE_RATE;
+        int n = Math.min(safeFrames, FFT_SIZE);
+        int start = safeFrames - n;
         synchronized (LOCK) {
             int p = writePos;
             for (int f = 0; f < n; f++) {
                 float s = 0f;
-                for (int c = 0; c < ch; c++) s += buf[(start + f) * ch + c];
-                RING[p] = s / ch;
+                for (int c = 0; c < ch; c++) {
+                    float sample = buf[(start + f) * ch + c];
+                    s += Float.isFinite(sample) ? sample : 0f;
+                }
+                float avg = s / ch;
+                RING[p] = Float.isFinite(avg) ? avg : 0f;
                 p = (p + 1) & (FFT_SIZE - 1);
             }
             writePos = p;
+            lastSampleRate = sr;
             fresh = true;
             lastPushUptimeMs = android.os.SystemClock.uptimeMillis();
         }
@@ -123,11 +138,12 @@ public final class FxTelemetry {
             }
             Dsp.fft(RE, IM, false);
             int half = FFT_SIZE / 2;
+            int sr = lastSampleRate > 0 ? lastSampleRate : DspChain.SAMPLE_RATE;
             for (int b = 0; b < BANDS; b++) {
                 double f0 = 30.0 * Math.pow(16000.0 / 30.0, b / (double) BANDS);
                 double f1 = 30.0 * Math.pow(16000.0 / 30.0, (b + 1) / (double) BANDS);
-                int k0 = (int) Math.max(1, f0 * FFT_SIZE / DspChain.SAMPLE_RATE);
-                int k1 = (int) Math.min(half - 1, f1 * FFT_SIZE / DspChain.SAMPLE_RATE);
+                int k0 = (int) Math.min(half - 1, Math.max(1, f0 * FFT_SIZE / sr));
+                int k1 = (int) Math.min(half - 1, f1 * FFT_SIZE / sr);
                 float mag = 0f;
                 for (int k = k0; k <= Math.max(k0, k1); k++) {
                     float m = (float) Math.sqrt(RE[k] * RE[k] + IM[k] * IM[k]);

@@ -139,8 +139,60 @@
         </LinearLayout>
 
         <!-- Preset Changer Button on the top right -->
+        <!-- Input Source Selector Pill Chip (Wide / Tablet) -->
+        <LinearLayout
+            android:id="@+id/inputSourceBtn"
+            android:layout_width="wrap_content"
+            android:layout_height="48dp"
+            android:layout_marginEnd="6dp"
+            android:background="@drawable/bg_input_chip"
+            android:clickable="true"
+            android:contentDescription="@string/cd_input_source_default"
+            android:focusable="true"
+            android:foreground="@drawable/ripple_pill_20"
+            android:gravity="center_vertical"
+            android:minWidth="48dp"
+            android:minHeight="48dp"
+            android:orientation="horizontal"
+            android:paddingStart="12dp"
+            android:paddingEnd="12dp">
+
+            <ImageView
+                android:id="@+id/inputSourceIcon"
+                android:layout_width="18dp"
+                android:layout_height="18dp"
+                android:layout_marginEnd="6dp"
+                android:importantForAccessibility="no"
+                android:src="@drawable/ic_mic" />
+
+            <TextView
+                android:id="@+id/inputSourceLabel"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:ellipsize="end"
+                android:fontFamily="sans-serif-medium"
+                android:maxLines="1"
+                android:maxWidth="136dp"
+                android:text="@string/input_default_name"
+                android:textColor="@color/text_primary"
+                android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/inputSourceRate"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:text="@string/input_rate_48000"
+                android:textColor="@color/text_secondary"
+                android:textSize="12sp" />
+        </LinearLayout>
+
         <LinearLayout
             android:id="@+id/settingsRow"
+            android:minWidth="48dp"
+            android:minHeight="48dp"
             android:layout_width="wrap_content"
             android:layout_height="@dimen/studio_settings_height"
             android:background="@drawable/bg_search"
@@ -203,6 +255,67 @@
         android:layout_width="match_parent"
         android:layout_height="1dp"
         android:background="@color/divider_hairline" />
+    <!-- Non-Blocking Hot-Plug / Lapsed-Pro / Monitor Kill-Switch Status Banner -->
+    <LinearLayout
+        android:id="@+id/inputStatusBanner"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginStart="12dp"
+        android:layout_marginTop="6dp"
+        android:layout_marginEnd="12dp"
+        android:accessibilityLiveRegion="polite"
+        android:background="@drawable/bg_input_banner"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingStart="12dp"
+        android:paddingTop="6dp"
+        android:paddingEnd="6dp"
+        android:paddingBottom="6dp"
+        android:visibility="gone">
+
+        <TextView
+            android:id="@+id/inputBannerText"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:lineSpacingMultiplier="1.15"
+            android:textColor="@color/text_primary"
+            android:textSize="12sp" />
+
+        <TextView
+            android:id="@+id/inputBannerAction"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:background="@drawable/bg_btn_ghost"
+            android:clickable="true"
+            android:focusable="true"
+            android:fontFamily="sans-serif-medium"
+            android:foreground="@drawable/ripple_rounded_16"
+            android:gravity="center"
+            android:minWidth="48dp"
+            android:minHeight="48dp"
+            android:paddingStart="12dp"
+            android:paddingEnd="12dp"
+            android:text="@string/input_hotplug_switch_cta"
+            android:textColor="@color/text_primary"
+            android:textSize="12sp"
+            android:visibility="gone" />
+
+        <ImageView
+            android:id="@+id/inputBannerDismiss"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:clickable="true"
+            android:contentDescription="@string/a11y_dismiss_banner"
+            android:focusable="true"
+            android:foreground="@drawable/ripple_circle"
+            android:minWidth="48dp"
+            android:minHeight="48dp"
+            android:padding="14dp"
+            android:src="@drawable/ic_close" />
+    </LinearLayout>
+
 
     <!-- Teleprompter: always present (switched with Effects screen via FX button) -->
     <FrameLayout
@@ -605,8 +718,7 @@
             android:layout_width="8dp"
             android:layout_height="128dp"
             android:importantForAccessibility="no" />
-
-        <LinearLayout
+<LinearLayout
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_marginStart="12dp"
@@ -620,11 +732,37 @@
                 android:gravity="center_vertical"
                 android:orientation="horizontal">
 
-                <com.takeone.studio.WaveformView
-                    android:id="@+id/waveform"
+                <FrameLayout
                     android:layout_width="0dp"
-                    android:layout_height="64dp"
-                    android:layout_weight="1" />
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1">
+
+                    <com.takeone.studio.WaveformView
+                        android:id="@+id/waveform"
+                        android:layout_width="match_parent"
+                        android:layout_height="64dp" />
+
+                    <TextView
+            android:id="@+id/clipBadge"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="top|start"
+            android:layout_marginStart="4dp"
+                        android:layout_marginTop="4dp"
+            android:accessibilityLiveRegion="polite"
+            android:background="@drawable/bg_clip_badge"
+            android:contentDescription="@string/a11y_clip_detected"
+            android:fontFamily="sans-serif-medium"
+            android:letterSpacing="0.05"
+            android:paddingStart="5dp"
+            android:paddingTop="2dp"
+            android:paddingEnd="5dp"
+            android:paddingBottom="2dp"
+            android:text="@string/clip_badge_label"
+            android:textColor="@color/text_primary"
+            android:textSize="12sp"
+            android:visibility="gone" />
+                </FrameLayout>
 
                 <LinearLayout
                     android:layout_width="wrap_content"

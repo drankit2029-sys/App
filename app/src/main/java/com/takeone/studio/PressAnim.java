@@ -230,6 +230,7 @@ public final class PressAnim {
                 case MotionEvent.ACTION_DOWN:
                     // A disabled or non-clickable control must not give press feedback.
                     if (!view.isEnabled() || !view.isClickable()) return false;
+                    if (!areAnimatorsEnabled(view.getContext())) return false;
                     pressed[0] = true;
                     view.animate().cancel();
                     view.animate()
@@ -279,6 +280,7 @@ public final class PressAnim {
             switch (ev.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
                     if (!view.isEnabled() || !view.isClickable()) return false;
+                    if (!areAnimatorsEnabled(view.getContext())) return false;
                     pressed[0] = true;
                     view.animate().cancel();
                     view.animate()
@@ -309,7 +311,7 @@ public final class PressAnim {
      * Small confirmation pulse for icons — crisp rise and silky settle.
      */
     public static void nudge(View v, float peak) {
-        if (v == null) return;
+        if (v == null || !areAnimatorsEnabled(v.getContext())) return;
         v.animate().cancel();
         v.animate().scaleX(peak).scaleY(peak)
                 .setDuration(PRESS_DOWN_MS)
@@ -325,6 +327,13 @@ public final class PressAnim {
     /** One-shot entrance pop used for dialog icons and split transport buttons. */
     public static void pop(View v) {
         if (v == null) return;
+        if (!areAnimatorsEnabled(v.getContext())) {
+            v.animate().cancel();
+            v.setScaleX(1f);
+            v.setScaleY(1f);
+            v.setAlpha(1f);
+            return;
+        }
         v.animate().cancel();
         v.setScaleX(0.86f);
         v.setScaleY(0.86f);
@@ -341,7 +350,7 @@ public final class PressAnim {
      * with a crisp rise and smooth studio deceleration settle.
      */
     public static void pulse(View v, float peak, long totalDurationMs) {
-        if (v == null) return;
+        if (v == null || !areAnimatorsEnabled(v.getContext())) return;
         long clamped = Math.max(100L, totalDurationMs);
         long upMs = Math.max(40L, Math.round(clamped * 0.40f));
         long downMs = Math.max(60L, clamped - upMs);
@@ -366,6 +375,13 @@ public final class PressAnim {
     public static void reveal(View v, float startScale, float targetAlpha, long durationMs) {
         if (v == null) return;
         v.animate().cancel();
+        if (!areAnimatorsEnabled(v.getContext())) {
+            v.setScaleX(1f);
+            v.setScaleY(1f);
+            v.setAlpha(targetAlpha);
+            v.setVisibility(View.VISIBLE);
+            return;
+        }
         v.setScaleX(startScale);
         v.setScaleY(startScale);
         v.setAlpha(0f);

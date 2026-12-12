@@ -327,6 +327,18 @@ public final class FormatConverter {
      * Shared float-WAV -> encoder -> muxer pipeline. Negative aacProfile skips
      * the AAC profile key (Opus/Vorbis don't take one).
      */
+    private static int resolveEncoderSampleRate(MediaCodec enc, String mime, int requestedRate) {
+        try {
+            android.media.MediaCodecInfo.CodecCapabilities caps =
+                    enc.getCodecInfo().getCapabilitiesForType(mime);
+            if (caps != null && caps.getAudioCapabilities() != null
+                    && !caps.getAudioCapabilities().isSampleRateSupported(requestedRate)) {
+                return RecordingEngine.DEFAULT_SAMPLE_RATE;
+            }
+        } catch (Throwable ignored) {}
+        return requestedRate;
+    }
+
     private static void encodeMuxed(File src, File dst, String mime, int bitrate,
                                     int muxerFormat, int aacProfile,
                                     Progress cb) throws Exception {
@@ -335,13 +347,6 @@ public final class FormatConverter {
         final int sr = info.sampleRate;
         final long totalSamples = info.dataBytes / 4; // interleaved samples
         final long totalFrames = totalSamples / Math.max(1, ch);
-
-        MediaFormat fmt = MediaFormat.createAudioFormat(mime, sr, ch);
-        fmt.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
-        if (aacProfile >= 0) {
-            fmt.setInteger(MediaFormat.KEY_AAC_PROFILE, aacProfile);
-        }
-        fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 262144);
 
         MediaCodec enc = null;
         MediaMuxer muxer = null;
@@ -352,8 +357,32 @@ public final class FormatConverter {
         RandomAccessFile r = null;
         try {
             enc = MediaCodec.createEncoderByType(mime);
-            enc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            int targetRate = resolveEncoderSampleRate(enc, mime, sr);
+            MediaFormat fmt = MediaFormat.createAudioFormat(mime, targetRate, ch);
+            fmt.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
+            if (aacProfile >= 0) {
+                fmt.setInteger(MediaFormat.KEY_AAC_PROFILE, aacProfile);
+            }
+            fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 262144);
+            try {
+                enc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            } catch (IllegalArgumentException | MediaCodec.CodecException ce) {
+                if (targetRate == RecordingEngine.DEFAULT_SAMPLE_RATE) {
+                    throw ce;
+                }
+                try { enc.release(); } catch (Throwable ignored) {}
+                targetRate = RecordingEngine.DEFAULT_SAMPLE_RATE;
+                fmt = MediaFormat.createAudioFormat(mime, targetRate, ch);
+                fmt.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
+                if (aacProfile >= 0) {
+                    fmt.setInteger(MediaFormat.KEY_AAC_PROFILE, aacProfile);
+                }
+                fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 262144);
+                enc = MediaCodec.createEncoderByType(mime);
+                enc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            }
             enc.start();
+            final boolean resampling = (targetRate != sr);
             muxer = new MediaMuxer(dst.getAbsolutePath(), muxerFormat);
             r = new RandomAccessFile(src, "r");
             r.seek(info.dataStart);
@@ -364,7 +393,19 @@ public final class FormatConverter {
             byte[] in = new byte[chunk * ch * 4];
             java.nio.FloatBuffer fb = ByteBuffer.wrap(in)
                     .order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
+            StreamingResampler resampler = null;
+            float[] resIn = null;
+            float[] resOut = null;
+            if (resampling) {
+                resampler = new StreamingResampler();
+                resampler.prepare(sr, targetRate, ch);
+                resIn = new float[chunk * ch];
+                resOut = new float[Math.max(chunk * 4, 65536) * ch];
+            }
             long framesDone = 0;
+            long fedOutFrames = 0;
+            boolean resamplerFlushed = !resampling;
+            int smallBufRetries = 0;
             boolean inputEos = false;
             boolean outEos = false;
             int lastPct = -1;
@@ -379,13 +420,119 @@ public final class FormatConverter {
                         long framesLeft = totalFrames - framesDone;
                         // Never read more file bytes than the codec buffer fits.
                         int maxByBuf = dstBuf.remaining() / 2 / Math.max(1, ch);
-                        int wantFrames = (int) Math.min(chunk,
-                                Math.min(framesLeft, maxByBuf));
-                        if (wantFrames <= 0 && framesLeft > 0) {
-                            // Codec buffer unexpectedly small: retry next round.
-                            enc.queueInputBuffer(idx, 0, 0, 0, 0);
-                        } else if (wantFrames <= 0) {
-                            enc.queueInputBuffer(idx, 0, 0, 0,
+                        if (framesLeft > 0) {
+                            if (resampling) {
+                                if (maxByBuf <= 16) {
+                                    smallBufRetries++;
+                                    if (smallBufRetries > 16) {
+                                        throw new java.io.IOException(
+                                                "MediaCodec input buffer too small for resampling: " + maxByBuf);
+                                    }
+                                    enc.queueInputBuffer(idx, 0, 0, 0, 0);
+                                } else {
+                                    smallBufRetries = 0;
+                                    int safeCap = Math.max(1, maxByBuf - 16);
+                                    int maxInForBuf = Math.max(1,
+                                            (int) Math.floor(safeCap * (double) sr / targetRate));
+                                    int wantFrames = (int) Math.min(chunk,
+                                            Math.min(framesLeft, maxInForBuf));
+                                    int wantBytes = wantFrames * ch * 4;
+                                    r.readFully(in, 0, wantBytes);
+                                    fb.clear();
+                                    fb.get(resIn, 0, wantFrames * ch);
+                                    if (resOut.length < maxByBuf * ch) {
+                                        resOut = new float[maxByBuf * ch];
+                                    }
+                                    int outFrames = resampler.process(resIn, wantFrames, resOut);
+                                    framesDone += wantFrames;
+                                    long pts = fedOutFrames * 1_000_000L / targetRate;
+                                    if (outFrames <= 0) {
+                                        enc.queueInputBuffer(idx, 0, 0, pts, 0);
+                                    } else {
+                                        int clampedOut = Math.min(outFrames, maxByBuf);
+                                        int outShorts = clampedOut * ch;
+                                        java.nio.ShortBuffer sb = dstBuf
+                                                .order(ByteOrder.LITTLE_ENDIAN)
+                                                .asShortBuffer();
+                                        toInt16(java.nio.FloatBuffer.wrap(resOut, 0, outShorts),
+                                                outShorts, sb);
+                                        dstBuf.position(0);
+                                        dstBuf.limit(outShorts * 2);
+                                        enc.queueInputBuffer(idx, 0, outShorts * 2, pts, 0);
+                                        fedOutFrames += clampedOut;
+                                    }
+                                    if (cb != null) {
+                                        int pct = (int) (framesDone * 100
+                                                / Math.max(1, totalFrames));
+                                        if (pct != lastPct) {
+                                            lastPct = pct;
+                                            cb.onProgress(pct);
+                                        }
+                                    }
+                                }
+                            } else {
+                                int wantFrames = (int) Math.min(chunk,
+                                        Math.min(framesLeft, maxByBuf));
+                                if (wantFrames <= 0) {
+                                    // Codec buffer unexpectedly small: retry next round.
+                                    enc.queueInputBuffer(idx, 0, 0, 0, 0);
+                                } else {
+                                    int wantBytes = wantFrames * ch * 4;
+                                    r.readFully(in, 0, wantBytes);
+                                    int shorts = wantFrames * ch;
+                                    java.nio.ShortBuffer sb = dstBuf
+                                            .order(ByteOrder.LITTLE_ENDIAN)
+                                            .asShortBuffer();
+                                    toInt16(fb, shorts, sb);
+                                    dstBuf.position(0);
+                                    dstBuf.limit(shorts * 2);
+                                    long pts = fedOutFrames * 1_000_000L / targetRate;
+                                    enc.queueInputBuffer(
+                                            idx, 0, shorts * 2, pts, 0);
+                                    framesDone += wantFrames;
+                                    fedOutFrames += wantFrames;
+                                    if (cb != null) {
+                                        int pct = (int) (framesDone * 100
+                                                / Math.max(1, totalFrames));
+                                        if (pct != lastPct) {
+                                            lastPct = pct;
+                                            cb.onProgress(pct);
+                                        }
+                                    }
+                                }
+                            }
+                        } else if (!resamplerFlushed) {
+                            if (maxByBuf <= 0) {
+                                enc.queueInputBuffer(idx, 0, 0, 0, 0);
+                            } else {
+                                if (resOut.length < maxByBuf * ch) {
+                                    resOut = new float[maxByBuf * ch];
+                                }
+                                int flushed = resampler.flush(resOut, maxByBuf);
+                                long pts = fedOutFrames * 1_000_000L / targetRate;
+                                if (flushed > 0) {
+                                    int outShorts = flushed * ch;
+                                    java.nio.ShortBuffer sb = dstBuf
+                                            .order(ByteOrder.LITTLE_ENDIAN)
+                                            .asShortBuffer();
+                                    toInt16(java.nio.FloatBuffer.wrap(resOut, 0, outShorts),
+                                            outShorts, sb);
+                                    dstBuf.position(0);
+                                    dstBuf.limit(outShorts * 2);
+                                    enc.queueInputBuffer(idx, 0, outShorts * 2, pts, 0);
+                                    fedOutFrames += flushed;
+                                } else {
+                                    resamplerFlushed = true;
+                                    enc.queueInputBuffer(idx, 0, 0, pts,
+                                            MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                                    inputEos = true;
+                                    drainDeadline = SystemClock.elapsedRealtime()
+                                            + DRAIN_TIMEOUT_MS;
+                                }
+                            }
+                        } else {
+                            long pts = fedOutFrames * 1_000_000L / targetRate;
+                            enc.queueInputBuffer(idx, 0, 0, pts,
                                     MediaCodec.BUFFER_FLAG_END_OF_STREAM);
                             inputEos = true;
                             // All audio is queued, so the progress bar is
@@ -396,28 +543,6 @@ public final class FormatConverter {
                             // after the bar completes.
                             drainDeadline = SystemClock.elapsedRealtime()
                                     + DRAIN_TIMEOUT_MS;
-                        } else {
-                            int wantBytes = wantFrames * ch * 4;
-                            r.readFully(in, 0, wantBytes);
-                            int shorts = wantFrames * ch;
-                            java.nio.ShortBuffer sb = dstBuf
-                                    .order(ByteOrder.LITTLE_ENDIAN)
-                                    .asShortBuffer();
-                            toInt16(fb, shorts, sb);
-                            dstBuf.position(0);
-                            dstBuf.limit(shorts * 2);
-                            long pts = framesDone * 1_000_000L / sr;
-                            enc.queueInputBuffer(
-                                    idx, 0, shorts * 2, pts, 0);
-                            framesDone += wantFrames;
-                            if (cb != null) {
-                                int pct = (int) (framesDone * 100
-                                        / Math.max(1, totalFrames));
-                                if (pct != lastPct) {
-                                    lastPct = pct;
-                                    cb.onProgress(pct);
-                                }
-                            }
                         }
                     }
                 }
@@ -1124,16 +1249,30 @@ public final class FormatConverter {
         final int sr = info.sampleRate;
         final long totalFrames = info.dataBytes / 4 / Math.max(1, ch);
 
-        MediaFormat fmt = MediaFormat.createAudioFormat("audio/flac", sr, ch);
-        fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 262144);
         MediaCodec enc = null;
         java.io.FileOutputStream out = null;
         boolean ok = false;
         Throwable caught = null;
         try {
             enc = MediaCodec.createEncoderByType("audio/flac");
-            enc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            int targetRate = resolveEncoderSampleRate(enc, "audio/flac", sr);
+            MediaFormat fmt = MediaFormat.createAudioFormat("audio/flac", targetRate, ch);
+            fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 262144);
+            try {
+                enc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            } catch (IllegalArgumentException | MediaCodec.CodecException ce) {
+                if (targetRate == RecordingEngine.DEFAULT_SAMPLE_RATE) {
+                    throw ce;
+                }
+                try { enc.release(); } catch (Throwable ignored) {}
+                targetRate = RecordingEngine.DEFAULT_SAMPLE_RATE;
+                fmt = MediaFormat.createAudioFormat("audio/flac", targetRate, ch);
+                fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 262144);
+                enc = MediaCodec.createEncoderByType("audio/flac");
+                enc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            }
             enc.start();
+            final boolean resampling = (targetRate != sr);
             out = new java.io.FileOutputStream(dst);
             // No magic here: FlacHeader.write() emits "fLaC" with the
             // STREAMINFO block once the encoder publishes its config.
@@ -1149,8 +1288,20 @@ public final class FormatConverter {
             byte[] in = new byte[chunk * ch * 4];
             java.nio.FloatBuffer fb = ByteBuffer.wrap(in)
                     .order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
+            StreamingResampler resampler = null;
+            float[] resIn = null;
+            float[] resOut = null;
+            if (resampling) {
+                resampler = new StreamingResampler();
+                resampler.prepare(sr, targetRate, ch);
+                resIn = new float[chunk * ch];
+                resOut = new float[Math.max(chunk * 4, 65536) * ch];
+            }
             MediaCodec.BufferInfo bi = new MediaCodec.BufferInfo();
             long framesDone = 0;
+            long fedOutFrames = 0;
+            boolean resamplerFlushed = !resampling;
+            int smallBufRetries = 0;
             boolean inEos = false;
             boolean outEos = false;
             int lastPct = -1;
@@ -1165,30 +1316,106 @@ public final class FormatConverter {
                             dstBuf.clear();
                             long framesLeft = totalFrames - framesDone;
                             int maxByBuf = dstBuf.remaining() / 2 / Math.max(1, ch);
-                            int wantFrames = (int) Math.min(chunk,
-                                    Math.min(framesLeft, maxByBuf));
-                            if (wantFrames <= 0 && framesLeft > 0) {
-                                enc.queueInputBuffer(idx, 0, 0, 0, 0);
-                            } else if (wantFrames <= 0) {
-                                enc.queueInputBuffer(idx, 0, 0, 0,
+                            if (framesLeft > 0) {
+                                if (resampling) {
+                                    if (maxByBuf <= 16) {
+                                        smallBufRetries++;
+                                        if (smallBufRetries > 16) {
+                                            throw new java.io.IOException(
+                                                    "MediaCodec input buffer too small for resampling: " + maxByBuf);
+                                        }
+                                        enc.queueInputBuffer(idx, 0, 0, 0, 0);
+                                    } else {
+                                        smallBufRetries = 0;
+                                        int safeCap = Math.max(1, maxByBuf - 16);
+                                        int maxInForBuf = Math.max(1,
+                                                (int) Math.floor(safeCap * (double) sr / targetRate));
+                                        int wantFrames = (int) Math.min(chunk,
+                                                Math.min(framesLeft, maxInForBuf));
+                                        int wantBytes = wantFrames * ch * 4;
+                                        r.readFully(in, 0, wantBytes);
+                                        fb.clear();
+                                        fb.get(resIn, 0, wantFrames * ch);
+                                        if (resOut.length < maxByBuf * ch) {
+                                            resOut = new float[maxByBuf * ch];
+                                        }
+                                        int outFrames = resampler.process(resIn, wantFrames, resOut);
+                                        framesDone += wantFrames;
+                                        long pts = fedOutFrames * 1_000_000L / targetRate;
+                                        if (outFrames <= 0) {
+                                            enc.queueInputBuffer(idx, 0, 0, pts, 0);
+                                        } else {
+                                            int clampedOut = Math.min(outFrames, maxByBuf);
+                                            int outShorts = clampedOut * ch;
+                                            java.nio.ShortBuffer sb = dstBuf
+                                                    .order(ByteOrder.LITTLE_ENDIAN)
+                                                    .asShortBuffer();
+                                            toInt16(java.nio.FloatBuffer.wrap(resOut, 0, outShorts),
+                                                    outShorts, sb);
+                                            dstBuf.position(0);
+                                            dstBuf.limit(outShorts * 2);
+                                            enc.queueInputBuffer(idx, 0, outShorts * 2, pts, 0);
+                                            fedOutFrames += clampedOut;
+                                        }
+                                    }
+                                } else {
+                                    int wantFrames = (int) Math.min(chunk,
+                                            Math.min(framesLeft, maxByBuf));
+                                    if (wantFrames <= 0) {
+                                        enc.queueInputBuffer(idx, 0, 0, 0, 0);
+                                    } else {
+                                        int wantBytes = wantFrames * ch * 4;
+                                        r.readFully(in, 0, wantBytes);
+                                        int shorts = wantFrames * ch;
+                                        java.nio.ShortBuffer sb = dstBuf
+                                                .order(ByteOrder.LITTLE_ENDIAN)
+                                                .asShortBuffer();
+                                        toInt16(fb, shorts, sb);
+                                        dstBuf.position(0);
+                                        dstBuf.limit(shorts * 2);
+                                        long pts = fedOutFrames * 1_000_000L / targetRate;
+                                        enc.queueInputBuffer(idx, 0, shorts * 2, pts, 0);
+                                        framesDone += wantFrames;
+                                        fedOutFrames += wantFrames;
+                                    }
+                                }
+                            } else if (!resamplerFlushed) {
+                                if (maxByBuf <= 0) {
+                                    enc.queueInputBuffer(idx, 0, 0, 0, 0);
+                                } else {
+                                    if (resOut.length < maxByBuf * ch) {
+                                        resOut = new float[maxByBuf * ch];
+                                    }
+                                    int flushed = resampler.flush(resOut, maxByBuf);
+                                    long pts = fedOutFrames * 1_000_000L / targetRate;
+                                    if (flushed > 0) {
+                                        int outShorts = flushed * ch;
+                                        java.nio.ShortBuffer sb = dstBuf
+                                                .order(ByteOrder.LITTLE_ENDIAN)
+                                                .asShortBuffer();
+                                        toInt16(java.nio.FloatBuffer.wrap(resOut, 0, outShorts),
+                                                outShorts, sb);
+                                        dstBuf.position(0);
+                                        dstBuf.limit(outShorts * 2);
+                                        enc.queueInputBuffer(idx, 0, outShorts * 2, pts, 0);
+                                        fedOutFrames += flushed;
+                                    } else {
+                                        resamplerFlushed = true;
+                                        enc.queueInputBuffer(idx, 0, 0, pts,
+                                                MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                                        inEos = true;
+                                        drainDeadline = SystemClock.elapsedRealtime()
+                                                + DRAIN_TIMEOUT_MS;
+                                    }
+                                }
+                            } else {
+                                long pts = fedOutFrames * 1_000_000L / targetRate;
+                                enc.queueInputBuffer(idx, 0, 0, pts,
                                         MediaCodec.BUFFER_FLAG_END_OF_STREAM);
                                 inEos = true;
                                 // Progress is already 100%; bound the drain.
                                 drainDeadline = SystemClock.elapsedRealtime()
                                         + DRAIN_TIMEOUT_MS;
-                            } else {
-                                int wantBytes = wantFrames * ch * 4;
-                                r.readFully(in, 0, wantBytes);
-                                int shorts = wantFrames * ch;
-                                java.nio.ShortBuffer sb = dstBuf
-                                        .order(ByteOrder.LITTLE_ENDIAN)
-                                        .asShortBuffer();
-                                toInt16(fb, shorts, sb);
-                                dstBuf.position(0);
-                                dstBuf.limit(shorts * 2);
-                                long pts = framesDone * 1_000_000L / sr;
-                                enc.queueInputBuffer(idx, 0, shorts * 2, pts, 0);
-                                framesDone += wantFrames;
                             }
                         }
                     }
@@ -1254,7 +1481,7 @@ public final class FormatConverter {
             try {
                 RandomAccessFile rr = new RandomAccessFile(dst, "rw");
                 try {
-                    FlacHeader.patchTotalSamples(rr, totalFrames);
+                    FlacHeader.patchTotalSamples(rr, resampling ? fedOutFrames : totalFrames);
                 } finally {
                     rr.close();
                 }

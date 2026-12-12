@@ -7,4 +7,20 @@
     <string name="a11y_waveform_desc">Audio waveform, playhead at %1$s of %2$s</string>
     <string name="a11y_waveform_desc_with_sel">Audio waveform, playhead at %1$s of %2$s, selected %3$s to %4$s</string>
     <string name="a11y_tele_value_desc">%1$s, %2$s</string>
+    <string name="a11y_input_source_desc">Audio input: %1$s, %2$s kilohertz</string>
+    <string name="a11y_input_locked_recording">Locked while recording</string>
+    <string name="a11y_rate_locked_fmt">Locked at %1$s while take has recorded audio</string>
+    <string name="a11y_pro_feature_suffix">%1$s, TakeOne Pro feature</string>
+    <string name="a11y_state_locked">Locked</string>
+    <string name="a11y_state_selected">Selected</string>
+    <string name="a11y_state_unavailable">Unavailable</string>
+    <string name="a11y_gain_unity">0.0 decibels, unity gain</string>
+    <string name="a11y_gain_db_fmt">%1$s decibels</string>
+    <string name="a11y_clip_detected">Audio input clipping detected</string>
+    <string name="a11y_dismiss_banner">Dismiss notice</string>
+    <string name="cd_input_source_default">Audio input: System Default, 48 kilohertz</string>
+    <string name="a11y_input_device_row_desc">%1$s, %2$s</string>
+    <string name="a11y_mic_field_dim_neutral">Normal field zoom</string>
+    <string name="a11y_mic_field_dim_wide_fmt">Wide field zoom, %1$d percent</string>
+    <string name="a11y_mic_field_dim_narrow_fmt">Narrow field zoom, %1$d percent</string>
 </resources>

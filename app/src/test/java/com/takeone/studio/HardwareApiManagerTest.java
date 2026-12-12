@@ -202,4 +202,143 @@ public class HardwareApiManagerTest {
         // Period is 32 samples, so 64 + 2*32 = 128 has correlation 1.0
         assertEquals(128, best);
     }
+
+    @Test
+    public void safeMonitoringOutputRejectsUnsafeOutputsAndEnforcesFourTierPriority() {
+        HardwareApiManager mgr = HardwareApiManager.get();
+        Context ctx = ApplicationProvider.getApplicationContext();
+        android.media.AudioManager am =
+                (android.media.AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+
+        // Unsafe outputs must all be rejected
+        int[] unsafeTypes = {
+                android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
+                android.media.AudioDeviceInfo.TYPE_BUILTIN_EARPIECE,
+                android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+                android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                android.media.AudioDeviceInfo.TYPE_BLE_HEADSET,
+                android.media.AudioDeviceInfo.TYPE_HDMI
+        };
+        java.util.List<android.media.AudioDeviceInfo> unsafeList = new java.util.ArrayList<>();
+        for (int type : unsafeTypes) {
+            android.media.AudioDeviceInfo dev =
+                    org.robolectric.shadows.AudioDeviceInfoBuilder.newBuilder()
+                            .setType(type)
+                            .build();
+            assertFalse("Expected unsafe monitoring output rejected for type " + type,
+                    mgr.isSafeMonitoringOutput(dev));
+            unsafeList.add(dev);
+        }
+
+        org.robolectric.shadows.ShadowAudioManager shadowAm = org.robolectric.Shadows.shadowOf(am);
+        shadowAm.setOutputDevices(unsafeList);
+        org.junit.Assert.assertNull("Unsafe-only outputs must return null",
+                mgr.findBestSafeMonitoringOutput(am));
+
+        // 4-tier priority: USB_HEADSET > USB_DEVICE > WIRED_HEADSET > WIRED_HEADPHONES
+        android.media.AudioDeviceInfo wiredPhones =
+                org.robolectric.shadows.AudioDeviceInfoBuilder.newBuilder()
+                        .setType(android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES).build();
+        android.media.AudioDeviceInfo wiredHeadset =
+                org.robolectric.shadows.AudioDeviceInfoBuilder.newBuilder()
+                        .setType(android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET).build();
+        android.media.AudioDeviceInfo usbDev =
+                org.robolectric.shadows.AudioDeviceInfoBuilder.newBuilder()
+                        .setType(android.media.AudioDeviceInfo.TYPE_USB_DEVICE).build();
+        android.media.AudioDeviceInfo usbHeadset =
+                org.robolectric.shadows.AudioDeviceInfoBuilder.newBuilder()
+                        .setType(android.media.AudioDeviceInfo.TYPE_USB_HEADSET).build();
+
+        shadowAm.setOutputDevices(java.util.Arrays.asList(wiredPhones));
+        assertEquals(android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+                mgr.findBestSafeMonitoringOutput(am).getType());
+
+        shadowAm.setOutputDevices(java.util.Arrays.asList(wiredPhones, wiredHeadset));
+        assertEquals(android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                mgr.findBestSafeMonitoringOutput(am).getType());
+
+        shadowAm.setOutputDevices(java.util.Arrays.asList(wiredPhones, wiredHeadset, usbDev));
+        assertEquals(android.media.AudioDeviceInfo.TYPE_USB_DEVICE,
+                mgr.findBestSafeMonitoringOutput(am).getType());
+
+        shadowAm.setOutputDevices(java.util.Arrays.asList(
+                wiredPhones, wiredHeadset, usbDev, usbHeadset));
+        assertEquals(android.media.AudioDeviceInfo.TYPE_USB_HEADSET,
+                mgr.findBestSafeMonitoringOutput(am).getType());
+    }
+
+    @Test
+    @Config(sdk = 34)
+    public void isSafeMonitoringOutputRejectsBuiltinSpeakerSafe() {
+        android.media.AudioDeviceInfo safeSpeaker =
+                org.robolectric.shadows.AudioDeviceInfoBuilder.newBuilder()
+                        .setType(android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE).build();
+        assertFalse("TYPE_BUILTIN_SPEAKER_SAFE must not be treated as safe headphone monitoring output",
+                HardwareApiManager.get().isSafeMonitoringOutput(safeSpeaker));
+    }
+
+    @Test
+    @Config(sdk = 29)
+    public void api24To30BluetoothRouteAbortsDuringActiveCallWithoutStartingSco() {
+        Context ctx = ApplicationProvider.getApplicationContext();
+        android.media.AudioManager am =
+                (android.media.AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+        org.robolectric.shadows.ShadowAudioManager shadowAm = org.robolectric.Shadows.shadowOf(am);
+        android.media.AudioDeviceInfo btSco =
+                org.robolectric.shadows.AudioDeviceInfoBuilder.newBuilder()
+                        .setType(android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO).build();
+        shadowAm.setIsBluetoothScoAvailableOffCall(true);
+        shadowAm.setInputDevices(java.util.Collections.singletonList(btSco));
+        am.setMode(android.media.AudioManager.MODE_IN_CALL);
+        AudioInputDevice selected = new AudioInputDevice.Builder()
+                .setDeviceId(42)
+                .setAndroidDeviceType(android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO)
+                .setCategory(AudioInputDevice.Category.BLUETOOTH_SCO)
+                .setDisplayName("BT Headset")
+                .build();
+        HardwareApiManager.BtRouteSession session = HardwareApiManager.get().routeBluetoothForCapture(
+                ctx, am, selected, 250L, () -> true);
+        org.junit.Assert.assertNotNull(session);
+        assertTrue("Active call must return callActiveAborted on API 24-30",
+                session.callActiveAborted);
+        assertFalse("startBluetoothSco must not be called during MODE_IN_CALL",
+                am.isBluetoothScoOn());
+    }
+
+    @Test
+    @Config(sdk = 34)
+    public void api31PlusBluetoothRouteAbortsDuringActiveCallWithoutSettingCommDevice() {
+        Context ctx = ApplicationProvider.getApplicationContext();
+        android.media.AudioManager am =
+                (android.media.AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+        org.robolectric.shadows.ShadowAudioManager shadowAm = org.robolectric.Shadows.shadowOf(am);
+        org.robolectric.Shadows.shadowOf((android.app.Application) ctx)
+                .grantPermissions(android.Manifest.permission.BLUETOOTH_CONNECT);
+        android.media.AudioDeviceInfo btSco =
+                org.robolectric.shadows.AudioDeviceInfoBuilder.newBuilder()
+                        .setType(android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO).build();
+        shadowAm.setInputDevices(java.util.Collections.singletonList(btSco));
+        shadowAm.setAvailableCommunicationDevices(java.util.Collections.singletonList(btSco));
+        AudioInputDevice selected = new AudioInputDevice.Builder()
+                .setDeviceId(43)
+                .setAndroidDeviceType(android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO)
+                .setCategory(AudioInputDevice.Category.BLUETOOTH_SCO)
+                .setDisplayName("BT Headset")
+                .build();
+        for (int callMode : new int[]{
+                android.media.AudioManager.MODE_IN_CALL,
+                android.media.AudioManager.MODE_RINGTONE,
+                android.media.AudioManager.MODE_IN_COMMUNICATION}) {
+            am.setMode(callMode);
+            HardwareApiManager.BtRouteSession session =
+                    HardwareApiManager.get().routeBluetoothForCapture(
+                            ctx, am, selected, 250L, () -> true);
+            org.junit.Assert.assertNotNull(session);
+            assertTrue("Active call mode " + callMode + " must abort API 31+ BT routing",
+                    session.callActiveAborted);
+            org.junit.Assert.assertNull("setCommunicationDevice must not hijack active call",
+                    am.getCommunicationDevice());
+        }
+        am.setMode(android.media.AudioManager.MODE_NORMAL);
+    }
 }

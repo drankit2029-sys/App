@@ -607,7 +607,7 @@ public final class AdMobManager {
             return true;
         }
         try {
-            if (RecordingEngine.get().state == RecordingEngine.State.RECORDING) {
+            if (RecordingEngine.get().isStartingOrRecording()) {
                 return true;
             }
         } catch (Throwable ignored) {}
@@ -1851,7 +1851,7 @@ public final class AdMobManager {
         boundLibraryHideForUiMode = hideForUiMode;
         if (container == null) return;
         boolean studioOrRecording = studioActive
-                || RecordingEngine.get().state == RecordingEngine.State.RECORDING;
+                || RecordingEngine.get().isStartingOrRecording();
         boolean shouldShow = canRequestAds() && !hideForUiMode
                 && !libraryPaused
                 && !showingFullScreenAd
@@ -2283,7 +2283,7 @@ public final class AdMobManager {
         if (showingFullScreenAd || audioPlaybackActive) return true;
         try {
             RecordingEngine engine = RecordingEngine.get();
-            if (engine.state == RecordingEngine.State.RECORDING
+            if (engine.isStartingOrRecording()
                     && !engine.isSaving()) {
                 return true;
             }

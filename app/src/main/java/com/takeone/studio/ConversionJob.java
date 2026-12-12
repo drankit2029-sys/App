@@ -38,6 +38,7 @@ public final class ConversionJob {
     public final String presetId;
     public final String formatId;
     public final int channels;
+    public final int sampleRate;
     public final int bitrate;
     public final long durationMs;
     public final long framesTotal;
@@ -101,6 +102,15 @@ public final class ConversionJob {
                          String partPath, String presetId, String formatId,
                          int channels, int bitrate, long durationMs,
                          long framesTotal) {
+        this(jobId, title, rawPath, partPath, presetId, formatId,
+                channels, RecordingEngine.DEFAULT_SAMPLE_RATE, bitrate,
+                durationMs, framesTotal);
+    }
+
+    public ConversionJob(String jobId, String title, String rawPath,
+                         String partPath, String presetId, String formatId,
+                         int channels, int sampleRate, int bitrate,
+                         long durationMs, long framesTotal) {
         this.jobId = jobId;
         this.title = title;
         this.rawPath = rawPath;
@@ -108,6 +118,7 @@ public final class ConversionJob {
         this.presetId = presetId;
         this.formatId = formatId;
         this.channels = channels;
+        this.sampleRate = sampleRate > 0 ? sampleRate : RecordingEngine.DEFAULT_SAMPLE_RATE;
         this.bitrate = bitrate;
         this.durationMs = durationMs;
         this.framesTotal = framesTotal;
@@ -151,6 +162,7 @@ public final class ConversionJob {
             o.put("presetId", presetId);
             o.put("formatId", formatId);
             o.put("channels", channels);
+            o.put("sampleRate", sampleRate);
             o.put("bitrate", bitrate);
             o.put("durationMs", durationMs);
             o.put("framesTotal", framesTotal);
@@ -245,6 +257,7 @@ public final class ConversionJob {
                     o.optString("presetId", "memo"),
                     o.optString("formatId", "auto"),
                     o.optInt("channels", 2),
+                    o.optInt("sampleRate", RecordingEngine.DEFAULT_SAMPLE_RATE),
                     o.optInt("bitrate", 128000),
                     o.optLong("durationMs", 0),
                     o.optLong("framesTotal", 0));

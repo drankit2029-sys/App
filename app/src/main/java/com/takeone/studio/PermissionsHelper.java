@@ -1,6 +1,7 @@
 package com.takeone.studio;
 
 import android.Manifest;
+import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
@@ -52,6 +53,7 @@ public final class PermissionsHelper {
                 == PackageManager.PERMISSION_GRANTED;
     }
 
+    @SuppressLint("InlinedApi")
     public static boolean hasNotificationPermission(@Nullable Context ctx) {
         if (ctx == null) return false;
         if (HardwareApiManager.sdkInt() < 33) {
@@ -61,6 +63,7 @@ public final class PermissionsHelper {
                 == PackageManager.PERMISSION_GRANTED;
     }
 
+    @SuppressLint("InlinedApi")
     public static boolean hasBluetoothConnectPermission(@Nullable Context ctx) {
         if (ctx == null) return false;
         if (HardwareApiManager.sdkInt() < 31) {
@@ -79,6 +82,16 @@ public final class PermissionsHelper {
             return false;
         }
         return isPermanentlyDenied(ctx, Manifest.permission.RECORD_AUDIO);
+    }
+
+    @SuppressLint("InlinedApi")
+    public static boolean isBluetoothPermanentlyDenied(@Nullable Context ctx) {
+        if (ctx == null) return false;
+        if (hasBluetoothConnectPermission(ctx)) {
+            onPermissionGranted(ctx, Manifest.permission.BLUETOOTH_CONNECT);
+            return false;
+        }
+        return isPermanentlyDenied(ctx, Manifest.permission.BLUETOOTH_CONNECT);
     }
 
     public static boolean isPermanentlyDenied(@Nullable Context ctx, @Nullable String perm) {
@@ -154,6 +167,7 @@ public final class PermissionsHelper {
     }
 
     @Nullable
+    @SuppressLint("InlinedApi")
     private static String optionalDeclinedKey(@Nullable String perm) {
         if (perm == null || perm.isEmpty()) return null;
         if (Manifest.permission.POST_NOTIFICATIONS.equals(perm)) {
@@ -171,8 +185,8 @@ public final class PermissionsHelper {
      * Opens TakeOne's Android App Details Settings page, always suppressing the
      * next App Open Ad so returning from Settings never interrupts the user.
      */
-    public static void openAppSettings(@Nullable Context ctx) {
-        if (ctx == null) return;
+    public static boolean openAppSettings(@Nullable Context ctx) {
+        if (ctx == null) return false;
         try {
             AdMobManager.get(ctx).suppressNextAppOpen();
         } catch (Exception ignored) {}
@@ -183,6 +197,7 @@ public final class PermissionsHelper {
                 intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             }
             ctx.startActivity(intent);
+            return true;
         } catch (Exception ignored) {
             try {
                 AdMobManager.get(ctx).clearSuppressNextAppOpen();
@@ -190,6 +205,7 @@ public final class PermissionsHelper {
             try {
                 Toast.makeText(ctx, R.string.perm_settings_open_failed, Toast.LENGTH_SHORT).show();
             } catch (Exception ignoredToast) {}
+            return false;
         }
     }
 
@@ -235,6 +251,7 @@ public final class PermissionsHelper {
     }
 
     @NonNull
+    @SuppressLint("InlinedApi")
     public static OptionsSheet.PermissionConfig buildNotificationsConfig(
             @NonNull Context ctx,
             @Nullable Runnable onRequestSystemPermission,
@@ -262,6 +279,38 @@ public final class PermissionsHelper {
             @NonNull Context ctx,
             @Nullable Runnable onRequestSystemPermission,
             @Nullable Runnable onSecondary) {
+        return buildBluetoothConfig(ctx, false, onRequestSystemPermission, null, onSecondary);
+    }
+
+    @NonNull
+    @SuppressLint("InlinedApi")
+    public static OptionsSheet.PermissionConfig buildBluetoothConfig(
+            @NonNull Context ctx,
+            boolean permanentlyDenied,
+            @Nullable Runnable onRequestSystemPermission,
+            @Nullable Runnable onOpenSettings,
+            @Nullable Runnable onSecondary) {
+        return buildBluetoothConfig(
+                ctx, permanentlyDenied, !permanentlyDenied,
+                onRequestSystemPermission, onOpenSettings, onSecondary);
+    }
+
+    @NonNull
+    @SuppressLint("InlinedApi")
+    public static OptionsSheet.PermissionConfig buildBluetoothConfig(
+            @NonNull Context ctx,
+            boolean permanentlyDenied,
+            boolean dismissOnPrimary,
+            @Nullable Runnable onRequestSystemPermission,
+            @Nullable Runnable onOpenSettings,
+            @Nullable Runnable onSecondary) {
+        List<String> steps = Arrays.asList(
+                ctx.getString(R.string.perm_bt_step_1),
+                ctx.getString(R.string.perm_bt_step_2),
+                ctx.getString(R.string.perm_bt_step_3));
+        Runnable settingsAction = onOpenSettings != null
+                ? onOpenSettings
+                : () -> openAppSettings(ctx);
         return new OptionsSheet.PermissionConfig.Builder(OptionsSheet.PermissionType.BLUETOOTH)
                 .iconRes(R.drawable.ic_bluetooth)
                 .title(ctx.getString(R.string.perm_bt_title))
@@ -271,8 +320,18 @@ public final class PermissionsHelper {
                         ctx.getString(R.string.perm_bt_callout_body))
                 .primaryLabel(ctx.getString(R.string.perm_bt_cta))
                 .secondaryLabel(ctx.getString(R.string.perm_bt_secondary))
-                .dismissOnPrimary(true)
+                .startsPermanentlyDenied(permanentlyDenied)
+                .deniedState(
+                        ctx.getString(R.string.perm_bt_denied_title),
+                        ctx.getString(R.string.perm_bt_denied_body),
+                        ctx.getString(R.string.perm_mic_steps_header),
+                        steps,
+                        ctx.getString(R.string.perm_bt_denied_cta),
+                        ctx.getString(R.string.perm_bt_denied_secondary),
+                        ctx.getString(R.string.perm_bt_denied_announce))
+                .dismissOnPrimary(dismissOnPrimary)
                 .onRequestSystemPermission(onRequestSystemPermission)
+                .onOpenSettings(settingsAction)
                 .onSecondary(() -> {
                     markOptionalDeclined(ctx, Manifest.permission.BLUETOOTH_CONNECT);
                     if (onSecondary != null) onSecondary.run();

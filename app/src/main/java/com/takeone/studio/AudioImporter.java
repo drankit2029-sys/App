@@ -1,5 +1,6 @@
 package com.takeone.studio;
 
+import android.annotation.SuppressLint;
 import android.content.Context;
 import android.media.MediaCodec;
 import android.media.MediaExtractor;
@@ -101,7 +102,7 @@ public final class AudioImporter {
     private AudioImporter() {}
 
     /**
-     * True when {@code src} is already a 48 kHz 32-bit IEEE float mono/stereo
+     * True when {@code src} is already a 44.1 / 48 / 96 kHz 32-bit IEEE float mono/stereo
      * WAV, so preparing an edit session is a straight byte copy rather than a
      * format conversion.
      */
@@ -110,7 +111,7 @@ public final class AudioImporter {
         try (RandomAccessFile r = new RandomAccessFile(src, "r")) {
             Dsp.WavHeader h = Dsp.parseWavHeader(r);
             return h.audioFormat == 3 && h.bits == 32
-                    && h.sampleRate == RecordingEngine.SAMPLE_RATE
+                    && RecordingEngine.isSupportedSessionRate(h.sampleRate)
                     && (h.channels == 1 || h.channels == 2)
                     && h.dataStart == 44L
                     && Math.max(0, r.length() - h.dataStart) > 0;
@@ -448,7 +449,7 @@ public final class AudioImporter {
             // mono); callers attach the session with these exact channels.
             FormatConverter.WavInfo info = FormatConverter.readFloatWav(dst);
             if (info.channels < 1 || info.channels > 2
-                    || info.sampleRate != RecordingEngine.SAMPLE_RATE) {
+                    || !RecordingEngine.isSupportedSessionRate(info.sampleRate)) {
                 throw new IllegalStateException("bad import channels/rate");
             }
             if (info.dataBytes <= 0) {
@@ -562,18 +563,18 @@ public final class AudioImporter {
             if (dataBytes <= 0 || dataBytes > onDisk) dataBytes = onDisk;
             long totalSrcFrames = dataBytes / bytesPerSample / ch;
             if (totalSrcFrames <= 0) throw new IllegalStateException("empty wav");
-            // Fast path: source is already 48 kHz 32-bit IEEE float WAV.
+            // Fast path: source is already a 44.1 / 48 / 96 kHz 32-bit IEEE float WAV.
             // Copy raw payload bytes directly without unpacking floats or
             // running Dsp.Resampler.
             if (h.audioFormat == 3 && h.bits == 32
-                    && sr == RecordingEngine.SAMPLE_RATE) {
+                    && RecordingEngine.isSupportedSessionRate(sr)) {
                 long payloadBytes = totalSrcFrames * ch * 4L;
                 if (payloadBytes > MAX_IMPORT_BYTES) {
                     throw new IOException("Decoded audio exceeds maximum allowed size");
                 }
                 try (RandomAccessFile w = new RandomAccessFile(dst, "rw")) {
                     w.setLength(0);
-                    w.write(RecordingEngine.wavHeader(ch, payloadBytes));
+                    w.write(RecordingEngine.wavHeader(ch, sr, payloadBytes));
                     java.nio.channels.FileChannel srcCh = r.getChannel();
                     java.nio.channels.FileChannel dstCh = w.getChannel();
                     dstCh.position(44L);
@@ -617,22 +618,23 @@ public final class AudioImporter {
                     long actual = Math.max(0L, w.length() - 44L);
                     if (actual != payloadBytes) {
                         w.seek(0);
-                        w.write(RecordingEngine.wavHeader(ch, actual));
+                        w.write(RecordingEngine.wavHeader(ch, sr, actual));
                     }
                 }
                 return;
             }
             // Mono stays mono; foreign rates are resampled to the session
             // rate instead of being stamped with a lying header.
-            boolean needResample = (sr != RecordingEngine.SAMPLE_RATE);
+            boolean needResample = !RecordingEngine.isSupportedSessionRate(sr);
+            int dstRate = needResample ? RecordingEngine.DEFAULT_SAMPLE_RATE : sr;
             Dsp.Resampler resampler = needResample
-                    ? new Dsp.Resampler(sr, RecordingEngine.SAMPLE_RATE, ch)
+                    ? new Dsp.Resampler(sr, dstRate, ch)
                     : null;
             RandomAccessFile w = new RandomAccessFile(dst, "rw");
             boolean exceededLimit = false;
             try {
                 w.setLength(0);
-                w.write(RecordingEngine.wavHeader(ch, 0));
+                w.write(RecordingEngine.wavHeader(ch, dstRate, 0));
                 // Seek explicitly to the parsed data chunk start (NEW-01).
                 r.seek(h.dataStart);
                 byte[] in = new byte[32768 * 2 * 4];
@@ -717,7 +719,7 @@ public final class AudioImporter {
                     }
                 }
                 w.seek(0);
-                w.write(RecordingEngine.wavHeader(ch, payloadBytes));
+                w.write(RecordingEngine.wavHeader(ch, dstRate, payloadBytes));
             } finally {
                 try {
                     w.close();
@@ -735,6 +737,7 @@ public final class AudioImporter {
     }
 
 
+    @SuppressLint("InlinedApi")
     private static int pcmBytesPerSample(int encoding) {
         switch (encoding) {
             case android.media.AudioFormat.ENCODING_PCM_8BIT:
@@ -749,6 +752,7 @@ public final class AudioImporter {
         }
     }
 
+    @SuppressLint("InlinedApi")
     private static float readPcmSample(ByteBuffer b, int encoding) {
         switch (encoding) {
             case android.media.AudioFormat.ENCODING_PCM_8BIT:
@@ -794,7 +798,7 @@ public final class AudioImporter {
             try {
                 srcCh = trackFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
             } catch (Exception ignored) {}
-            int srcRate = RecordingEngine.SAMPLE_RATE;
+            int srcRate = RecordingEngine.DEFAULT_SAMPLE_RATE;
             try {
                 srcRate = trackFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE);
             } catch (Exception ignored) {}
@@ -813,7 +817,7 @@ public final class AudioImporter {
             // lying 48 kHz header.
             int outCh = Math.max(1, Math.min(2, srcCh));
             Dsp.Resampler resampler =
-                    new Dsp.Resampler(srcRate, RecordingEngine.SAMPLE_RATE,
+                    new Dsp.Resampler(srcRate, RecordingEngine.DEFAULT_SAMPLE_RATE,
                             outCh);
 
             MediaCodec dec = MediaCodec.createDecoderByType(mime);
@@ -832,7 +836,7 @@ public final class AudioImporter {
             boolean exceededLimit = false;
             try {
                 w.setLength(0);
-                w.write(RecordingEngine.wavHeader(outCh, 0));
+                w.write(RecordingEngine.wavHeader(outCh, RecordingEngine.DEFAULT_SAMPLE_RATE, 0));
                 float[] fbuf = new float[16384 * 2];
                 MediaCodec.BufferInfo bi = new MediaCodec.BufferInfo();
                 boolean inEos = false;
@@ -981,7 +985,7 @@ public final class AudioImporter {
                                 srcRate = newRate;
                                 outCh = Math.max(1, Math.min(2, srcCh));
                                 resampler = new Dsp.Resampler(srcRate,
-                                        RecordingEngine.SAMPLE_RATE, outCh);
+                                        RecordingEngine.DEFAULT_SAMPLE_RATE, outCh);
                             }
                         } catch (IllegalStateException ise) {
                             throw ise;
@@ -1004,7 +1008,7 @@ public final class AudioImporter {
                     throw new IllegalStateException("decode produced no audio");
                 }
                 w.seek(0);
-                w.write(RecordingEngine.wavHeader(outCh, payloadBytes));
+                w.write(RecordingEngine.wavHeader(outCh, RecordingEngine.DEFAULT_SAMPLE_RATE, payloadBytes));
             } finally {
                 try {
                     w.close();

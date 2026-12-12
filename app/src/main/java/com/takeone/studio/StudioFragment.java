@@ -21,7 +21,9 @@ import android.view.LayoutInflater;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.ImageView;
 import android.widget.TextView;
+import androidx.core.view.ViewCompat;
 import android.widget.Toast;
 
 import androidx.activity.result.ActivityResultLauncher;
@@ -278,10 +280,34 @@ public class StudioFragment extends Fragment {
         }
     }
     private volatile boolean studioIoBusy = false;
+    private int pendingEmptySessionSampleRate = 0;
+    private boolean pendingEmptySessionChannelSync = false;
+    private volatile boolean inFlightStart = false;
+    private volatile boolean pendingStartCancelled = false;
+    private long startToken = 0L;
+    private Runnable pendingPostCancelAction = null;
+    private boolean btRationaleBeforeAsk = false;
+    private long btAskStartedAtMs = 0L;
     private boolean applyingFx = false;
     private boolean editOpRunning = false;
     private android.app.Dialog activeProgressDialog;
     private android.app.Dialog activeModalDialog;
+    private View inputSourceBtn;
+    private ImageView inputSourceIcon;
+    private TextView inputSourceLabel;
+    private TextView inputSourceRate;
+    private TextView clipBadge;
+    private boolean clipBadgeHiding = false;
+    private View inputStatusBanner;
+    private boolean bannerHiding;
+    private TextView inputBannerText;
+    private TextView inputBannerAction;
+    private View inputBannerDismiss;
+    private static final long CLIP_ANNOUNCE_COOLDOWN_MS = 3000L;
+    private long lastClipAnnounceElapsedMs = -CLIP_ANNOUNCE_COOLDOWN_MS;
+    private boolean lastKnownProEntitlement = false;
+    private AudioInputCatalog.Listener catalogListener;
+    private ProEntitlementManager.EntitlementListener studioProListener;
     /**
      * Peak (dBFS) of the frozen FX apply target, measured off the UI thread
      * when the rack opens. Amplify uses it to keep Gain and New Peak in step.
@@ -517,7 +543,7 @@ public class StudioFragment extends Fragment {
                             long cur = engine.liveInterpolatedFrames();
                             float rawPk = engine.lastRawPeak();
                             if (cur > 0 && cur != lastPushedCursorFrame
-                                    && (rawPk > 0f || cur - lastPushedCursorFrame >= 2400L)) {
+                                    && (rawPk > 0f || cur - lastPushedCursorFrame >= Math.max(1L, engine.sessionSampleRate / 20L))) {
                                 lastPushedCursorFrame = cur;
                                 waveform.updateLiveFromFrames(
                                         rawPk, cur,
@@ -564,6 +590,7 @@ public class StudioFragment extends Fragment {
     private boolean nameAsked;
     private boolean saving; // save/discard sequence running
     private RecordingEngine.State lastPaintedState;
+    private boolean lastPaintedInFlightStart = false;
     private String lastPaintedName = "\0";
     private boolean lastWaveLive;
 
@@ -617,6 +644,9 @@ public class StudioFragment extends Fragment {
     private OptionsSheet.PermissionSheetHandle activePermissionSheet;
     private Runnable pendingPermissionAction;
     private Runnable pendingOptionalAction;
+    private Runnable pendingBtGrantedAction;
+    private @Nullable String pendingBtSelectDeviceKey;
+    private boolean inputPickerOpen;
     private boolean micWasRationaleBeforeAsk;
     private long micLaunchAtMs;
 
@@ -624,6 +654,7 @@ public class StudioFragment extends Fragment {
     private Bundle pendingSavedState;
 
     @Override
+    @android.annotation.SuppressLint("InlinedApi")
     public void onCreate(@Nullable Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         pendingSavedState = savedInstanceState != null ? new Bundle(savedInstanceState) : null;
@@ -674,9 +705,9 @@ public class StudioFragment extends Fragment {
                         PermissionsHelper.markOptionalDeclined(
                                 ctx, Manifest.permission.POST_NOTIFICATIONS);
                     }
-                    dismissActivePermissionSheet();
                     Runnable action = pendingOptionalAction;
                     pendingOptionalAction = null;
+                    dismissActivePermissionSheet();
                     if (action != null) {
                         ensureBluetoothThenRun(action);
                     }
@@ -685,16 +716,53 @@ public class StudioFragment extends Fragment {
                 new ActivityResultContracts.RequestPermission(), granted -> {
                     if (!isAdded()) return;
                     Context ctx = requireContext();
+                    Runnable btGrantedAction = pendingBtGrantedAction;
+                    pendingBtGrantedAction = null;
+                    Runnable action = pendingOptionalAction;
+                    pendingOptionalAction = null;
                     if (Boolean.TRUE.equals(granted)) {
                         PermissionsHelper.onPermissionGranted(
                                 ctx, Manifest.permission.BLUETOOTH_CONNECT);
+                        AudioInputCatalog.get(ctx).refresh();
+                        updateInputSourceChip();
+                        final String savedBtKey = pendingBtSelectDeviceKey;
+                        dismissActivePermissionSheet();
+                        if (btGrantedAction != null) {
+                            btGrantedAction.run();
+                        } else if (savedBtKey != null) {
+                            selectBluetoothDeviceByKey(savedBtKey);
+                        }
                     } else {
+                        boolean permDenied = PermissionsHelper.evaluatePermanentDenialAfterResult(
+                                ctx,
+                                Manifest.permission.BLUETOOTH_CONNECT,
+                                false,
+                                btRationaleBeforeAsk,
+                                shouldShowRequestPermissionRationale(
+                                        Manifest.permission.BLUETOOTH_CONNECT),
+                                android.os.SystemClock.elapsedRealtime() - btAskStartedAtMs);
                         PermissionsHelper.markOptionalDeclined(
                                 ctx, Manifest.permission.BLUETOOTH_CONNECT);
+                        if (permDenied
+                                && ("bt_select".equals(permSheetKind) || btGrantedAction != null)) {
+                            if (activePermissionSheet != null
+                                    && activePermissionSheet.getDialog() != null
+                                    && activePermissionSheet.getDialog().isShowing()) {
+                                pendingBtGrantedAction = btGrantedAction;
+                                permSheetDenied = true;
+                                activePermissionSheet.transitionToPermanentlyDenied();
+                            } else {
+                                final String savedKey = pendingBtSelectDeviceKey;
+                                requestBluetoothPermissionForExplicitSelection(
+                                        savedKey,
+                                        btGrantedAction != null
+                                                ? btGrantedAction
+                                                : () -> selectBluetoothDeviceByKey(savedKey));
+                            }
+                        } else {
+                            dismissActivePermissionSheet();
+                        }
                     }
-                    dismissActivePermissionSheet();
-                    Runnable action = pendingOptionalAction;
-                    pendingOptionalAction = null;
                     if (action != null) {
                         action.run();
                     }
@@ -896,6 +964,20 @@ public class StudioFragment extends Fragment {
         statusDot = v.findViewById(R.id.statusDot);
         waveform = v.findViewById(R.id.waveform);
         dbMeter = v.findViewById(R.id.dbMeter);
+        clipBadge = v.findViewById(R.id.clipBadge);
+        if (clipBadge != null) {
+            ViewCompat.setAccessibilityLiveRegion(
+                    clipBadge, ViewCompat.ACCESSIBILITY_LIVE_REGION_POLITE);
+        }
+        inputSourceBtn = v.findViewById(R.id.inputSourceBtn);
+        inputSourceIcon = v.findViewById(R.id.inputSourceIcon);
+        inputSourceLabel = v.findViewById(R.id.inputSourceLabel);
+        inputSourceRate = v.findViewById(R.id.inputSourceRate);
+        inputStatusBanner = v.findViewById(R.id.inputStatusBanner);
+        inputBannerText = v.findViewById(R.id.inputBannerText);
+        inputBannerAction = v.findViewById(R.id.inputBannerAction);
+        inputBannerDismiss = v.findViewById(R.id.inputBannerDismiss);
+        setupPhase2InputUi();
         settingsRow = v.findViewById(R.id.settingsRow);
         settingsName = v.findViewById(R.id.settingsName);
         settingsSub = v.findViewById(R.id.settingsSub);
@@ -1124,10 +1206,10 @@ public class StudioFragment extends Fragment {
                     if (waveform != null) {
                         waveform.setSelectionLocked(false);
                     }
-                    RawFloatPlayer.warmUpSpeaker(engine.channels);
+                    RawFloatPlayer.warmUpSpeaker(engine.sessionSampleRate, engine.channels);
                     long cur = engine.cursorFrames();
                     userScrolledWhilePaused =
-                            cur < engine.totalFrames() - 480;
+                            cur < engine.totalFrames() - Dsp.endToleranceFrames(engine.sessionSampleRate);
                 }
                 paintEditorStrip();
                 paintFxPanelControls();
@@ -1230,7 +1312,7 @@ public class StudioFragment extends Fragment {
             @Override
             public void onScrollStarted() {
                 if (!isSessionEditable()) return;
-                RawFloatPlayer.warmUpSpeaker(engine.channels);
+                RawFloatPlayer.warmUpSpeaker(engine.sessionSampleRate, engine.channels);
                 engine.warmUpMic(requireContext(), preset.audioSource, engine.channels);
             }
 
@@ -1260,7 +1342,7 @@ public class StudioFragment extends Fragment {
                     userScrolledWhilePaused = true;
                     timerText.setText(formatTimer(
                             fxPreviewPlayheadFrame * 1000L
-                                    / RecordingEngine.SAMPLE_RATE));
+                                    / Math.max(1, engine.sessionSampleRate)));
                     paintEditorStrip();
                     paintFxPanelControls();
                     return;
@@ -1280,7 +1362,7 @@ public class StudioFragment extends Fragment {
                 // the end is still recognised by the 480-frame tolerance in
                 // resumeTake()/syncStudioFabIcon(), which is all this flag is for.
                 if (!replaceModeArmed
-                        && (fraction >= 0.995f || targetFrame >= totalFrames - 480)) {
+                        && (fraction >= 0.995f || targetFrame >= totalFrames - Dsp.endToleranceFrames(engine.sessionSampleRate))) {
                     userScrolledWhilePaused = false;
                 } else {
                     userScrolledWhilePaused = true;
@@ -1322,6 +1404,9 @@ public class StudioFragment extends Fragment {
                                     : prettyBase(raw),
                             attachCh, RecordingEngine.payloadBytesOf(raw));
                 }
+                if (waveform != null && engine.hasSession()) {
+                    waveform.setSampleRate(engine.sessionSampleRate);
+                }
                 pendingName = engine.takeName;
                 autostart = args.getBoolean("autostart", false);
                 editSourceId = args.getLong("edit_source_id", -1);
@@ -1342,6 +1427,9 @@ public class StudioFragment extends Fragment {
             args.remove("recover_raw");
         }
         if (!attached && engine.hasSession()) {
+            if (waveform != null) {
+                waveform.setSampleRate(engine.sessionSampleRate);
+            }
             pendingName = engine.takeName;
             if (engine.rawFile != null && EditLink.matches(requireContext(),
                     engine.rawFile.getAbsolutePath())) {
@@ -1424,6 +1512,8 @@ public class StudioFragment extends Fragment {
         boolean restoredFxDeleteAllOpen = false;
         String restoredPermSheetKind = null;
         boolean restoredPermSheetDenied = false;
+        String restoredPermBtDeviceKey = null;
+        boolean restoredInputPickerOpen = false;
         boolean restoredTeleControlsExpanded = false;
         int restoredFxScrollY = 0;
         boolean restoredTeleEditorOpen = false;
@@ -1461,6 +1551,12 @@ public class StudioFragment extends Fragment {
             restoredFxDeleteAllOpen = effectiveState.getBoolean("stu_fx_delete_all_open", false);
             restoredPermSheetKind = effectiveState.getString("stu_perm_sheet_kind", null);
             restoredPermSheetDenied = effectiveState.getBoolean("stu_perm_sheet_denied", false);
+            restoredPermBtDeviceKey = effectiveState.getString("stu_perm_bt_device_key", null);
+            btRationaleBeforeAsk = effectiveState.getBoolean("stu_bt_rationale_before_ask", false);
+            btAskStartedAtMs = effectiveState.getLong("stu_bt_ask_started_ms", 0L);
+            micWasRationaleBeforeAsk = effectiveState.getBoolean("stu_mic_rationale_before_ask", false);
+            micLaunchAtMs = effectiveState.getLong("stu_mic_launch_at_ms", 0L);
+            restoredInputPickerOpen = effectiveState.getBoolean("stu_input_picker_open", false);
             restoredTeleControlsExpanded = effectiveState.getBoolean("stu_tele_controls_expanded", false);
             restoredFxScrollY = effectiveState.getInt("stu_fx_scroll_y", 0);
             restoredTeleEditorOpen = effectiveState.getBoolean("stu_tele_editor_open", false);
@@ -1585,7 +1681,7 @@ public class StudioFragment extends Fragment {
             final String draft = restoredNameDialogDraft;
             v.post(() -> askForName(draft));
         } else if (attached && autostart
-                && engine.state != RecordingEngine.State.RECORDING) {
+                && !engine.isStartingOrRecording()) {
             // Crash recovery: reopen directly in the recording state.
             v.post(() -> {
                 if (!isAdded()) return;
@@ -1674,26 +1770,44 @@ public class StudioFragment extends Fragment {
                 showFxDeleteAllConfirm();
             });
         }
-        if (restoredPermSheetKind != null) {
-            final String pKind = restoredPermSheetKind;
-            final boolean pDenied = restoredPermSheetDenied;
+        if (restoredInputPickerOpen) {
             v.post(() -> {
                 if (!isAdded() || getView() == null) return;
+                openInputPickerSheet();
+            });
+        }
+        if (restoredPermSheetKind != null) {
+            permSheetKind = restoredPermSheetKind;
+            permSheetDenied = restoredPermSheetDenied;
+            if (restoredPermBtDeviceKey != null) {
+                pendingBtSelectDeviceKey = restoredPermBtDeviceKey;
+            }
+            final String pKind = restoredPermSheetKind;
+            final String pBtKey = restoredPermBtDeviceKey;
+            v.post(() -> {
+                if (!isAdded() || getView() == null) return;
+                if (!pKind.equals(permSheetKind) || activePermissionSheet != null) return;
+                boolean curDenied = permSheetDenied;
                 if ("mic".equals(pKind)) {
-                    showMicPermissionModal(pDenied, this::beginCapture);
+                    showMicPermissionModal(curDenied, this::beginCapture);
                 } else if ("notif".equals(pKind)) {
                     ensureOptionalPermissionsThenRun(this::beginCapture);
                 } else if ("bt".equals(pKind)) {
                     ensureBluetoothThenRun(this::beginCapture);
+                } else if ("bt_select".equals(pKind)) {
+                    requestBluetoothPermissionForExplicitSelection(
+                            pBtKey, () -> selectBluetoothDeviceByKey(pBtKey));
                 } else if ("restricted".equals(pKind)) {
-                    OptionsSheet.PermissionConfig rCfg = pDenied
+                    OptionsSheet.PermissionConfig rCfg = curDenied
                             ? PermissionsHelper.buildMicInUseRestrictionConfig(
                                     requireContext(), () -> activePermissionSheet = null)
                             : PermissionsHelper.buildActiveCallRestrictionConfig(
                                     requireContext(), () -> activePermissionSheet = null);
-                    showRestrictionModal(rCfg, pDenied);
+                    showRestrictionModal(rCfg, curDenied);
                 }
             });
+        } else if (restoredPermBtDeviceKey != null) {
+            pendingBtSelectDeviceKey = restoredPermBtDeviceKey;
         }
         if (tvDialogKey != null && !tvDialogKey.startsWith("fx_modal:")) {
             v.post(() -> {
@@ -1784,6 +1898,14 @@ public class StudioFragment extends Fragment {
                 out.putString("stu_perm_sheet_kind", permSheetKind);
                 out.putBoolean("stu_perm_sheet_denied", permSheetDenied);
             }
+            if (pendingBtSelectDeviceKey != null) {
+                out.putString("stu_perm_bt_device_key", pendingBtSelectDeviceKey);
+            }
+            out.putBoolean("stu_bt_rationale_before_ask", btRationaleBeforeAsk);
+            out.putLong("stu_bt_ask_started_ms", btAskStartedAtMs);
+            out.putBoolean("stu_mic_rationale_before_ask", micWasRationaleBeforeAsk);
+            out.putLong("stu_mic_launch_at_ms", micLaunchAtMs);
+            out.putBoolean("stu_input_picker_open", inputPickerOpen);
             out.putBoolean("stu_tele_controls_expanded",
                     teleControls != null && teleControls.getVisibility() == View.VISIBLE);
             out.putInt("stu_fx_scroll_y", fxScroll != null ? fxScroll.getScrollY() : 0);
@@ -1942,6 +2064,14 @@ public class StudioFragment extends Fragment {
             outState.putString("stu_perm_sheet_kind", permSheetKind);
             outState.putBoolean("stu_perm_sheet_denied", permSheetDenied);
         }
+        if (pendingBtSelectDeviceKey != null) {
+            outState.putString("stu_perm_bt_device_key", pendingBtSelectDeviceKey);
+        }
+        outState.putBoolean("stu_bt_rationale_before_ask", btRationaleBeforeAsk);
+        outState.putLong("stu_bt_ask_started_ms", btAskStartedAtMs);
+        outState.putBoolean("stu_mic_rationale_before_ask", micWasRationaleBeforeAsk);
+        outState.putLong("stu_mic_launch_at_ms", micLaunchAtMs);
+        outState.putBoolean("stu_input_picker_open", inputPickerOpen);
         outState.putBoolean("stu_tele_controls_expanded",
                 teleControls != null && teleControls.getVisibility() == View.VISIBLE);
         outState.putInt("stu_fx_scroll_y", fxScroll != null ? fxScroll.getScrollY() : 0);
@@ -2058,6 +2188,7 @@ public class StudioFragment extends Fragment {
     }
 
     @Override
+    @android.annotation.SuppressLint("InlinedApi")
     public void onResume() {
         super.onResume();
         previewWasPlayingBeforePause = false;
@@ -2072,6 +2203,7 @@ public class StudioFragment extends Fragment {
         RecordingEngine.get().resetLiveInterpolation();
         lastPushedCursorFrame = -1L;
         if (engine.state == RecordingEngine.State.RECORDING && waveform != null) {
+            waveform.setSampleRate(engine.sessionSampleRate);
             RecordingEngine.LivePeaksSnapshot snap = engine.snapshotLivePeaks();
             if (snap != null && snap.overviewCount > 0) {
                 waveform.adoptLivePeaksSnapshot(snap);
@@ -2083,6 +2215,33 @@ public class StudioFragment extends Fragment {
         if (!telePaused) scheduleTeleFrame();
         paint();
         activity().syncFabWithEngine();
+        if (isAdded()) {
+            Context resumeCtx = requireContext();
+            if (HardwareApiManager.sdkInt() >= 31) {
+                if (PermissionsHelper.hasBluetoothConnectPermission(resumeCtx)) {
+                    PermissionsHelper.onPermissionGranted(
+                            resumeCtx, Manifest.permission.BLUETOOTH_CONNECT);
+                    Runnable btAct = pendingBtGrantedAction;
+                    pendingBtGrantedAction = null;
+                    String savedBtKey = pendingBtSelectDeviceKey;
+                    pendingBtSelectDeviceKey = null;
+                    if ("bt".equals(permSheetKind) || "bt_select".equals(permSheetKind)) {
+                        dismissActivePermissionSheet();
+                    }
+                    AudioInputCatalog.get(resumeCtx).refresh();
+                    updateInputSourceChip();
+                    if (btAct != null) {
+                        btAct.run();
+                    } else if (savedBtKey != null) {
+                        selectBluetoothDeviceByKey(savedBtKey);
+                    }
+                } else if ((pendingBtGrantedAction != null || pendingBtSelectDeviceKey != null)
+                        && activePermissionSheet == null) {
+                    pendingBtGrantedAction = null;
+                    pendingBtSelectDeviceKey = null;
+                }
+            }
+        }
         if (pendingPermissionAction != null && isAdded()) {
             Context ctx = requireContext();
             if (PermissionsHelper.hasMicPermission(ctx)) {
@@ -2219,8 +2378,44 @@ public class StudioFragment extends Fragment {
             activePermissionSheet = null;
             dismissingModalForDestroy = false;
         }
+        Context appCtxDestroy = getContext() != null
+                ? getContext().getApplicationContext() : null;
+        if (appCtxDestroy != null && catalogListener != null) {
+            try {
+                AudioInputCatalog.get(appCtxDestroy).removeListener(catalogListener);
+            } catch (Exception ignored) {}
+        }
+        catalogListener = null;
+        if (appCtxDestroy != null && studioProListener != null) {
+            try {
+                ProEntitlementManager.get(appCtxDestroy).removeListener(studioProListener);
+            } catch (Exception ignored) {}
+        }
+        studioProListener = null;
+        if (engine != null) {
+            engine.setRoutingFallbackListener(null);
+        }
+        inputSourceBtn = null;
+        inputSourceIcon = null;
+        inputSourceLabel = null;
+        inputSourceRate = null;
+        if (clipBadge != null) {
+            clipBadge.animate().withEndAction(null).cancel();
+        }
+        if (inputStatusBanner != null) {
+            inputStatusBanner.animate().withEndAction(null).cancel();
+        }
+        clipBadge = null;
+        clipBadgeHiding = false;
+        inputStatusBanner = null;
+        bannerHiding = false;
+        inputBannerText = null;
+        inputBannerAction = null;
+        inputBannerDismiss = null;
+        pendingPostCancelAction = null;
         pendingPermissionAction = null;
         pendingOptionalAction = null;
+        pendingBtGrantedAction = null;
         doneReceiver = null;
         super.onDestroyView();
     }
@@ -2386,7 +2581,7 @@ public class StudioFragment extends Fragment {
 
     private void showRenameModal(@Nullable String initialDraft) {
         if (!isAdded() || getView() == null) return;
-        if (engine.state == RecordingEngine.State.RECORDING) {
+        if (engine.isStartingOrRecording()) {
             Toast.makeText(requireContext(), R.string.studio_recording_hint,
                     Toast.LENGTH_SHORT).show();
             return;
@@ -2517,7 +2712,7 @@ public class StudioFragment extends Fragment {
                 final Exception finalErr = err;
                 final String finalName = newName;
                 completionHandler.post(() -> {
-                    studioIoBusy = false;
+                    releaseStudioIoAndDrain();
                     if (!isAdded() || getView() == null) return;
                     if (finalErr != null) {
                         Toast.makeText(requireContext(),
@@ -2531,7 +2726,7 @@ public class StudioFragment extends Fragment {
                     }
                 });
             })) {
-                studioIoBusy = false;
+                releaseStudioIoAndDrain();
             }
         });
 
@@ -2616,12 +2811,15 @@ public class StudioFragment extends Fragment {
                                 // recording OR when an attached session
                                 // already holds recorded audio on disk
                                 // (whose channel geometry is fixed).
-                                if (engine.state
-                                        == RecordingEngine.State.RECORDING
+                                if (inFlightStart
+                                        || engine.isStartingOrRecording()
+                                        || engine.isInSubSession()
                                         || (engine.hasSession()
                                         && engine.dataBytes > 0)) {
                                     try {
-                                        PressAnim.nudge(settingsRow, 1.02f);
+                                        if (PressAnim.areAnimatorsEnabled(requireContext())) {
+                                            PressAnim.nudge(settingsRow, 1.02f);
+                                        }
                                         OptionsSheet.showResult(requireContext(), false,
                                                 getString(R.string.preset_locked_title), null, null);
                                     } catch (Exception ignored) {}
@@ -2629,8 +2827,10 @@ public class StudioFragment extends Fragment {
                                 }
                                 preset = pick;
                                 preset.save(requireContext());
+                                syncEmptySessionChannelsIfNeeded();
                                 paint();
-                                if (settingsRow != null) {
+                                if (settingsRow != null
+                                        && PressAnim.areAnimatorsEnabled(requireContext())) {
                                     PressAnim.nudge(settingsRow, 1.04f);
                                 }
                             }));
@@ -2640,9 +2840,19 @@ public class StudioFragment extends Fragment {
 
             @Override
             public List<OptionsSheet.Chip> formats() {
+                Context ctx = requireContext();
+                boolean isPro = ProEntitlementManager.get(ctx).isPro();
+                AudioInputCatalog cat = AudioInputCatalog.get(ctx);
+                int activeRate = (engine != null && engine.hasSession() && (engine.dataBytes > 0 || engine.isInSubSession()))
+                        ? engine.sessionSampleRate
+                        : cat.getEffectiveSessionSampleRate(isPro);
+                int activeCh = (engine != null && engine.hasSession() && (engine.dataBytes > 0 || engine.isInSubSession()))
+                        ? Math.max(1, engine.channels)
+                        : (cat.getEffectiveInputChannelMode(isPro) == AudioInputDevice.InputChannelMode.AUTO_STEREO
+                                ? preset.channels : 1);
                 List<OptionsSheet.Chip> chips = new ArrayList<>();
                 for (SaveFormat f : SaveFormat.values()) {
-                    if (!f.available(requireContext())) continue;
+                    if (!f.available(ctx)) continue;
                     final SaveFormat pick = f;
                     String label = f == SaveFormat.AUTO
                             ? getString(R.string.save_auto)
@@ -2653,7 +2863,7 @@ public class StudioFragment extends Fragment {
                     SaveFormat shown = f == SaveFormat.AUTO ? f.effective(preset)
                             : f;
                     chips.add(OptionsSheet.Chip.of(label,
-                            shown.sizePerMinuteLabel(requireContext(), preset),
+                            shown.sizePerMinuteLabel(ctx, preset, activeRate, activeCh),
                             f == saveFormat,
                             () -> {
                                 if (saving) {
@@ -2708,7 +2918,7 @@ public class StudioFragment extends Fragment {
             if (activeModalDialog == d) {
                 activeModalDialog = null;
             }
-            if (!dismissingModalForDestroy) {
+            if (!dismissingModalForDestroy && viewAlive.get()) {
                 recordingSettingsOpen = false;
             }
         });
@@ -2725,6 +2935,38 @@ public class StudioFragment extends Fragment {
     }
 
     private String micCapabilityLine() {
+        Context ctx = getContext();
+        if (ctx != null) {
+            boolean isPro = ProEntitlementManager.get(ctx).isPro();
+            AudioInputCatalog cat = AudioInputCatalog.get(ctx);
+            AudioInputDevice sel = cat.getSelectedDeviceForCapture(isPro);
+            android.media.AudioDeviceInfo routed = engine != null
+                    ? engine.getActiveRoutedDevice() : null;
+            String routedName = extractRoutedDeviceName(routed);
+            String devName;
+            if (routedName != null) {
+                devName = routedName;
+            } else if (isPro && sel != null && !sel.isAutoDefault()
+                    && sel.displayName != null && !sel.displayName.isEmpty()) {
+                devName = sel.displayName;
+            } else {
+                devName = getString(R.string.input_default_name);
+            }
+            int sr = (engine != null && engine.hasSession() && (engine.dataBytes > 0 || engine.isInSubSession()))
+                    ? engine.sessionSampleRate
+                    : cat.getEffectiveSessionSampleRate(isPro);
+            String rateShort = InputPickerSheet.formatSampleRateShort(sr);
+            android.text.BidiFormatter bidi = android.text.BidiFormatter.getInstance();
+            if (isPro && routed != null && routedName != null) {
+                String catTag = categoryTagForRoutedDevice(ctx, routed,
+                        sel != null ? sel.category : AudioInputDevice.Category.AUTO_DEFAULT);
+                if (!catTag.equalsIgnoreCase(devName)) {
+                    return getString(R.string.input_active_badge_pro_fmt,
+                            bidi.unicodeWrap(catTag), bidi.unicodeWrap(devName), rateShort);
+                }
+            }
+            return getString(R.string.input_active_badge_fmt, bidi.unicodeWrap(devName), rateShort);
+        }
         int n = MicSupport.physicalMicCount(audioManager);
         if (n >= 2) return getString(R.string.mic_stereo_ok, n);
         if (n == 1) return getString(R.string.mic_mono_only);
@@ -3674,6 +3916,7 @@ public class StudioFragment extends Fragment {
     private boolean isSessionEditable() {
         return engine.hasSession()
                 && !engine.isSaving()
+                && !engine.isStartingOrRecording()
                 && engine.dataBytes > 0
                 && (engine.state == RecordingEngine.State.PAUSED
                         || engine.state == RecordingEngine.State.IDLE);
@@ -3685,7 +3928,7 @@ public class StudioFragment extends Fragment {
      */
     private boolean ensurePausedForEditing() {
         if (!isAdded()) return false;
-        if (engine.state == RecordingEngine.State.RECORDING) {
+        if (engine.isStartingOrRecording()) {
             Toast.makeText(requireContext(),
                     R.string.err_pause_to_edit,
                     Toast.LENGTH_SHORT).show();
@@ -3736,7 +3979,7 @@ public class StudioFragment extends Fragment {
             askForName();
             return;
         }
-        if (engine.state == RecordingEngine.State.RECORDING) {
+        if (engine.isStartingOrRecording() || inFlightStart) {
             pauseTake();
         } else if (isSessionEditable()) {
             resumeTake();
@@ -3750,7 +3993,7 @@ public class StudioFragment extends Fragment {
         long totalFrames = engine.totalFrames();
         long curFrames = engine.cursorFrames();
         if (waveform != null && totalFrames > 0) {
-            if (!userScrolledWhilePaused && curFrames >= totalFrames - 480) {
+            if (!userScrolledWhilePaused && curFrames >= totalFrames - Dsp.endToleranceFrames(engine.sessionSampleRate)) {
                 curFrames = totalFrames;
                 waveform.setPlayheadFraction(1f);
             } else {
@@ -3761,7 +4004,7 @@ public class StudioFragment extends Fragment {
                 }
             }
         }
-        boolean atEnd = (curFrames >= totalFrames - 480);
+        boolean atEnd = (curFrames >= totalFrames - Dsp.endToleranceFrames(engine.sessionSampleRate));
         boolean hasSel = !replaceModeArmed && waveform != null && waveform.hasSelection();
 
         // 0) Effects mode: the FX rack is open, so the transport plays the
@@ -3770,7 +4013,7 @@ public class StudioFragment extends Fragment {
         if (fxPanelOpen) {
             if (fxRenderedPreviewWaveLoaded
                     && fxRenderedPreviewTotalFrames > 0) {
-                if (fxPreviewPlayheadFrame >= fxRenderedPreviewEndFrame - 480
+                if (fxPreviewPlayheadFrame >= fxRenderedPreviewEndFrame - Dsp.endToleranceFrames(engine.sessionSampleRate)
                         || fxPreviewPlayheadFrame < fxRenderedPreviewStartFrame) {
                     fxPreviewPlayheadFrame = fxRenderedPreviewStartFrame;
                     if (waveform != null) {
@@ -3782,7 +4025,7 @@ public class StudioFragment extends Fragment {
             } else if (totalFrames > 0) {
                 long targetStart = Math.round(fxApplyTargetStart * totalFrames);
                 long targetEnd = Math.round(fxApplyTargetEnd * totalFrames);
-                if (curFrames >= targetEnd - 480 || curFrames < targetStart) {
+                if (curFrames >= targetEnd - Dsp.endToleranceFrames(engine.sessionSampleRate) || curFrames < targetStart) {
                     curFrames = targetStart;
                     engine.seekCursorFrame(curFrames);
                     if (waveform != null) {
@@ -3849,16 +4092,24 @@ public class StudioFragment extends Fragment {
 
     /** Split stop button: pause, then ask save vs discard in a styled modal. */
     public void onStopPressed() {
-        if (saving || studioIoBusy) return;
+        if (saving) return;
         if (!engine.hasSession()) return;
-        if (engine.state == RecordingEngine.State.RECORDING) {
+        if ((engine.isStartingOrRecording() || inFlightStart) && studioIoBusy) {
+            pendingStartCancelled = true;
+            engine.cancelInFlightStartIfAny();
+            pendingPostCancelAction = this::onStopPressed;
+            return;
+        }
+        if (studioIoBusy) return;
+        if (engine.isStartingOrRecording()) {
+            engine.cancelInFlightStartIfAny();
             studioIoBusy = true;
             if (!executeStudioIo(() -> {
                 try {
                     engine.pauseCapture();
                 } catch (Exception ignored) {}
                 completionHandler.post(() -> {
-                    studioIoBusy = false;
+                    releaseStudioIoAndDrain();
                     if (!isAdded() || getView() == null) return;
                     setTelePaused(true);
                     if (waveform != null) waveform.setReplacingInPlace(false);
@@ -3878,7 +4129,7 @@ public class StudioFragment extends Fragment {
                     continueStopAfterPause();
                 });
             })) {
-                studioIoBusy = false;
+                releaseStudioIoAndDrain();
             }
             return;
         }
@@ -3936,7 +4187,7 @@ public class StudioFragment extends Fragment {
             activeModalDialog = dialog;
             dialog.setOnDismissListener(d -> {
                 if (activeModalDialog == d) activeModalDialog = null;
-                if (!dismissingModalForDestroy) stopModalOpen = false;
+                if (!dismissingModalForDestroy && viewAlive.get()) stopModalOpen = false;
             });
             return;
         }
@@ -3952,7 +4203,7 @@ public class StudioFragment extends Fragment {
         activeModalDialog = dialog;
         dialog.setOnDismissListener(d -> {
             if (activeModalDialog == d) activeModalDialog = null;
-            if (!dismissingModalForDestroy) stopModalOpen = false;
+            if (!dismissingModalForDestroy && viewAlive.get()) stopModalOpen = false;
         });
     }
 
@@ -3978,15 +4229,25 @@ public class StudioFragment extends Fragment {
             return true;
         }
         if (inSelectAndReplaceEditor) {
-            if (engine.state == RecordingEngine.State.RECORDING) {
-                if (studioIoBusy) return true;
+            if (engine.isStartingOrRecording() || inFlightStart) {
+                if (studioIoBusy) {
+                    pendingStartCancelled = true;
+                    engine.cancelInFlightStartIfAny();
+                    pendingPostCancelAction = () -> {
+                        if (isAdded() && getView() != null) {
+                            closeSelectAndReplaceSubEditor(false);
+                        }
+                    };
+                    return true;
+                }
+                engine.cancelInFlightStartIfAny();
                 studioIoBusy = true;
                 if (!executeStudioIo(() -> {
                     try {
                         engine.pauseCapture();
                     } catch (Exception ignored) {}
                     completionHandler.post(() -> {
-                        studioIoBusy = false;
+                        releaseStudioIoAndDrain();
                         if (!isAdded() || getView() == null) return;
                         setTelePaused(true);
                         paint();
@@ -3994,7 +4255,7 @@ public class StudioFragment extends Fragment {
                         closeSelectAndReplaceSubEditor(false);
                     });
                 })) {
-                    studioIoBusy = false;
+                    releaseStudioIoAndDrain();
                 }
                 return true;
             }
@@ -4010,6 +4271,8 @@ public class StudioFragment extends Fragment {
         // immediately without nagging.
         if (editSourceId != -1
                 && engine.state == RecordingEngine.State.IDLE
+                && !engine.isStartingOrRecording()
+                && !inFlightStart
                 && engine.dataBytes == initialSessionBytes
                 && !dspBakedToRaw
                 && !engine.isInPlaceEdited()
@@ -4040,7 +4303,7 @@ public class StudioFragment extends Fragment {
         }
         // Switch straight to background recording / Library with no modal.
         MainActivity act = activity();
-        boolean wasRecording = engine.state == RecordingEngine.State.RECORDING;
+        boolean wasRecording = engine.isStartingOrRecording() || inFlightStart;
         act.exitStudio();
         if (wasRecording) {
             OptionsSheet.showTopPopup(act, act.getString(R.string.studio_bg_recording));
@@ -4055,9 +4318,12 @@ public class StudioFragment extends Fragment {
     private void dismissActivePermissionSheet() {
         OptionsSheet.PermissionSheetHandle handle = activePermissionSheet;
         activePermissionSheet = null;
-        if (!dismissingModalForDestroy) {
+        if (!dismissingModalForDestroy && viewAlive.get()) {
             permSheetKind = null;
             permSheetDenied = false;
+            pendingBtGrantedAction = null;
+            pendingOptionalAction = null;
+            pendingBtSelectDeviceKey = null;
         }
         if (handle != null) {
             handle.dismiss();
@@ -4075,7 +4341,7 @@ public class StudioFragment extends Fragment {
                 if (activePermissionSheet == handle) {
                     activePermissionSheet = null;
                 }
-                if (!dismissingModalForDestroy) {
+                if (!dismissingModalForDestroy && viewAlive.get()) {
                     permSheetKind = null;
                     permSheetDenied = false;
                 }
@@ -4142,7 +4408,7 @@ public class StudioFragment extends Fragment {
                 },
                 () -> {
                     activePermissionSheet = null;
-                    if (!dismissingModalForDestroy) {
+                    if (!dismissingModalForDestroy && viewAlive.get()) {
                         permSheetKind = null;
                         permSheetDenied = false;
                     }
@@ -4195,20 +4461,32 @@ public class StudioFragment extends Fragment {
     private void ensureBluetoothThenRun(@NonNull Runnable onReady) {
         if (!isAdded()) return;
         Context ctx = requireContext();
-        if (HardwareApiManager.sdkInt() >= 31
+        boolean isPro = ProEntitlementManager.get(ctx).isPro();
+        AudioInputDevice selected = AudioInputCatalog.get(ctx).getSelectedDeviceForCapture(isPro);
+        boolean explicitNonBt = selected != null
+                && selected.category != AudioInputDevice.Category.AUTO_DEFAULT
+                && selected.category != AudioInputDevice.Category.BLUETOOTH_BLE
+                && selected.category != AudioInputDevice.Category.BLUETOOTH_SCO;
+        if (!explicitNonBt
+                && HardwareApiManager.sdkInt() >= 31
                 && HardwareApiManager.get().findBluetoothInputDevice(audioManager) != null
                 && !PermissionsHelper.hasBluetoothConnectPermission(ctx)
                 && !PermissionsHelper.isOptionalDeclined(
-                        ctx, Manifest.permission.BLUETOOTH_CONNECT)) {
+                        ctx, Manifest.permission.BLUETOOTH_CONNECT)
+                && !PermissionsHelper.isBluetoothPermanentlyDenied(ctx)) {
             dismissActivePermissionSheet();
             pendingOptionalAction = onReady;
             OptionsSheet.setAnchorView(getView());
             OptionsSheet.PermissionConfig cfg = PermissionsHelper.buildBluetoothConfig(
                     ctx,
+                    false,
                     () -> {
                         if (!isAdded()) return;
                         activePermissionSheet = null;
                         try {
+                            btRationaleBeforeAsk = shouldShowRequestPermissionRationale(
+                                    Manifest.permission.BLUETOOTH_CONNECT);
+                            btAskStartedAtMs = android.os.SystemClock.elapsedRealtime();
                             btPermission.launch(Manifest.permission.BLUETOOTH_CONNECT);
                         } catch (Exception ignored) {
                             Runnable act = pendingOptionalAction;
@@ -4216,6 +4494,7 @@ public class StudioFragment extends Fragment {
                             if (act != null) act.run();
                         }
                     },
+                    null,
                     () -> {
                         activePermissionSheet = null;
                         Runnable act = pendingOptionalAction;
@@ -4231,15 +4510,132 @@ public class StudioFragment extends Fragment {
         onReady.run();
     }
 
+    @Nullable
+    static AudioInputDevice matchDeviceByKeyOrBluetoothFallback(
+            @NonNull List<AudioInputDevice> devices,
+            @Nullable String deviceKey) {
+        if (deviceKey == null || deviceKey.isEmpty()) return null;
+        // 1. Exact inputDeviceKey match
+        for (AudioInputDevice d : devices) {
+            if (deviceKey.equals(d.inputDeviceKey)) {
+                return d;
+            }
+        }
+        // 2. Category + androidDeviceType prefix fallback (handles redacted -> unredacted BT key)
+        String[] parts = deviceKey.split("\\|", -1);
+        if (parts.length >= 2) {
+            String catName = parts[0];
+            int parsedType = -1;
+            try {
+                parsedType = Integer.parseInt(parts[1]);
+            } catch (NumberFormatException ignored) {}
+            for (AudioInputDevice d : devices) {
+                if (d.category.name().equals(catName)
+                        && (parsedType < 0 || d.androidDeviceType == parsedType)) {
+                    return d;
+                }
+            }
+        }
+        // 3. Last resort for Bluetooth keys: first enumerated Bluetooth input
+        if (deviceKey.startsWith("BLUETOOTH_")) {
+            for (AudioInputDevice d : devices) {
+                if (d.isBluetooth()) {
+                    return d;
+                }
+            }
+        }
+        return null;
+    }
+
+    private void selectBluetoothDeviceByKey(@Nullable String deviceKey) {
+        if (!isAdded()) return;
+        AudioInputCatalog refreshedCatalog = AudioInputCatalog.get(requireContext());
+        refreshedCatalog.refresh();
+        AudioInputDevice matched = matchDeviceByKeyOrBluetoothFallback(
+                refreshedCatalog.getDevices(), deviceKey);
+        if (matched != null) {
+            refreshedCatalog.selectDevice(matched);
+        }
+        updateInputSourceChip();
+        if (inputSourceBtn != null
+                && PressAnim.areAnimatorsEnabled(requireContext())) {
+            PressAnim.nudge(inputSourceBtn, 1.04f);
+        }
+    }
+
+    @android.annotation.SuppressLint("InlinedApi")
+    private void requestBluetoothPermissionForExplicitSelection(@Nullable String deviceKey,
+                                                                @NonNull Runnable onGranted) {
+        if (!isAdded()) return;
+        Context ctx = requireContext();
+        if (HardwareApiManager.sdkInt() < 31
+                || ContextCompat.checkSelfPermission(ctx, Manifest.permission.BLUETOOTH_CONNECT)
+                        == PackageManager.PERMISSION_GRANTED) {
+            onGranted.run();
+            return;
+        }
+        dismissActivePermissionSheet();
+        boolean permanentlyDenied = PermissionsHelper.isBluetoothPermanentlyDenied(ctx);
+        pendingBtSelectDeviceKey = deviceKey;
+        pendingBtGrantedAction = () -> {
+            pendingBtSelectDeviceKey = null;
+            onGranted.run();
+        };
+        OptionsSheet.setAnchorView(getView());
+        OptionsSheet.PermissionConfig cfg = PermissionsHelper.buildBluetoothConfig(
+                ctx,
+                permanentlyDenied,
+                false,
+                () -> {
+                    if (!isAdded()) return;
+                    try {
+                        btRationaleBeforeAsk = shouldShowRequestPermissionRationale(
+                                Manifest.permission.BLUETOOTH_CONNECT);
+                        btAskStartedAtMs = android.os.SystemClock.elapsedRealtime();
+                        btPermission.launch(Manifest.permission.BLUETOOTH_CONNECT);
+                    } catch (Exception ignored) {
+                        pendingBtGrantedAction = null;
+                        pendingBtSelectDeviceKey = null;
+                        dismissActivePermissionSheet();
+                    }
+                },
+                () -> {
+                    if (!PermissionsHelper.openAppSettings(ctx)) {
+                        pendingBtGrantedAction = null;
+                        pendingBtSelectDeviceKey = null;
+                    }
+                },
+                () -> {
+                    activePermissionSheet = null;
+                    permSheetKind = null;
+                    permSheetDenied = false;
+                    pendingBtGrantedAction = null;
+                    pendingBtSelectDeviceKey = null;
+                });
+        OptionsSheet.PermissionSheetHandle handle = OptionsSheet.showPermissionSheet(ctx, cfg);
+        trackPermissionSheet(handle, "bt_select", permanentlyDenied);
+    }
+
     private void beginCapture() {
         if (!isAdded() || saving || engine.isSaving()) return;
         if (engine.hasSession()) {
             startOrResumeCapture();
             return;
         }
-        // New session: dual-mic check first so a stereo preset on single-mic
-        // hardware warns, then records mono instead of failing.
-        if (preset.wantsStereo() && MicSupport.dualAbsent(audioManager)) {
+        Context ctx = requireContext();
+        boolean isPro = ProEntitlementManager.get(ctx).isPro();
+        AudioInputCatalog catalog = AudioInputCatalog.get(ctx);
+        AudioInputDevice.InputChannelMode chMode = catalog.getEffectiveInputChannelMode(isPro);
+        int effectiveOutCh = (chMode == AudioInputDevice.InputChannelMode.AUTO_STEREO)
+                ? preset.channels : 1;
+        AudioInputDevice sel = catalog.getSelectedDeviceForCapture(isPro);
+        boolean isExternalMic = sel != null
+                && (sel.category == AudioInputDevice.Category.USB_INTERFACE
+                || sel.category == AudioInputDevice.Category.WIRED_HEADSET
+                || sel.category == AudioInputDevice.Category.BLUETOOTH_BLE
+                || sel.category == AudioInputDevice.Category.BLUETOOTH_SCO);
+        // New session: dual-mic check only when recording stereo on built-in mics.
+        if (effectiveOutCh == 2 && !isExternalMic && MicSupport.dualAbsent(audioManager)) {
             if (activeModalDialog != null) {
                 try { activeModalDialog.dismiss(); } catch (Exception ignored) {}
                 activeModalDialog = null;
@@ -4258,24 +4654,27 @@ public class StudioFragment extends Fragment {
             }
             return;
         }
-        createSessionAndStart(preset.channels);
+        createSessionAndStart(effectiveOutCh);
     }
 
     private void createSessionAndStart(int outChannels) {
         if (!isAdded() || saving || studioIoBusy) return;
         final Context appCtx = requireContext().getApplicationContext();
         final String name = pendingName != null ? pendingName : nextTakeName();
+        final int effectiveSessionRate = ProEntitlementManager.get(appCtx).isPro()
+                ? AudioInputCatalog.get(appCtx).getSelectedSampleRate()
+                : RecordingEngine.DEFAULT_SAMPLE_RATE;
         studioIoBusy = true;
         if (!executeStudioIo(() -> {
             Exception failure = null;
             try {
-                engine.startNewSession(appCtx, name, outChannels);
+                engine.startNewSession(appCtx, name, outChannels, effectiveSessionRate);
             } catch (Exception e) {
                 failure = e;
             }
             final Exception err = failure;
             completionHandler.post(() -> {
-                studioIoBusy = false;
+                releaseStudioIoAndDrain();
                 if (!isAdded() || getView() == null) return;
                 if (err != null) {
                     Toast.makeText(requireContext(), getString(R.string.err_start_recording),
@@ -4292,12 +4691,15 @@ public class StudioFragment extends Fragment {
                 dspSubRangeBaked = false;
                 lastEditWasSubRangeBake = false;
                 EditLink.clear(requireContext());
-                if (waveform != null) waveform.clear();
+                if (waveform != null) {
+                    waveform.setSampleRate(engine.sessionSampleRate);
+                    waveform.clear();
+                }
                 if (dbMeter != null) dbMeter.reset();
                 startOrResumeCapture();
             });
         })) {
-            studioIoBusy = false;
+            releaseStudioIoAndDrain();
         }
     }
 
@@ -4310,7 +4712,7 @@ public class StudioFragment extends Fragment {
     private void startSelectAndReplaceRecording() {
         if (!isAdded() || saving) return;
         stopStudioPreview();
-        if (engine.state == RecordingEngine.State.RECORDING) return;
+        if (engine.isStartingOrRecording()) return;
         if (!engine.hasSession() || engine.dataBytes <= 0 || waveform == null) return;
         if (!waveform.hasSelection()) {
             waveform.toggleSelectionAtPlayhead();
@@ -4327,7 +4729,7 @@ public class StudioFragment extends Fragment {
         }
         ensurePermissionThenRun(() -> {
             if (!isAdded() || isStudioRawBusy()) return;
-            if (engine.state == RecordingEngine.State.RECORDING) return;
+            if (engine.isStartingOrRecording()) return;
             if (!engine.hasSession() || engine.dataBytes <= 0 || waveform == null
                     || !waveform.hasSelection()) return;
             final File raw = engine.rawFile;
@@ -4347,8 +4749,9 @@ public class StudioFragment extends Fragment {
                 try {
                     FormatConverter.WavInfo rInfo = FormatConverter.readFloatWav(raw);
                     long frameBytes = Math.max(1, rInfo.channels) * 4L;
-                    long touchStart = Math.max(0L, startF - Dsp.CROSSFADE_FRAMES);
-                    long touchEnd = Math.min(totalFrames, endF + 2L * Dsp.CROSSFADE_FRAMES);
+                    int xfade = Dsp.crossfadeFrameCount(rInfo.sampleRate > 0 ? rInfo.sampleRate : engine.sessionSampleRate);
+                    long touchStart = Math.max(0L, startF - xfade);
+                    long touchEnd = Math.min(totalFrames, endF + 2L * xfade);
                     long touchByteOff = rInfo.dataStart + touchStart * frameBytes;
                     long touchByteLen = Math.max(0L, (touchEnd - touchStart) * frameBytes);
                     if (journal != null
@@ -4370,7 +4773,7 @@ public class StudioFragment extends Fragment {
                 final File finalTail = tailFile;
                 final Exception finalErr = err;
                 completionHandler.post(() -> {
-                    studioIoBusy = false;
+                    releaseStudioIoAndDrain();
                     if (!isAdded() || getView() == null) {
                         if (finalTail != null) {
                             // noinspection ResultOfMethodCallIgnored
@@ -4419,7 +4822,7 @@ public class StudioFragment extends Fragment {
                 });
             });
             if (!submitted) {
-                studioIoBusy = false;
+                releaseStudioIoAndDrain();
             }
         });
     }
@@ -4493,7 +4896,7 @@ public class StudioFragment extends Fragment {
             }
             final long finalNewBytes = newBytes;
             completionHandler.post(() -> {
-                studioIoBusy = false;
+                releaseStudioIoAndDrain();
                 if (finalNewBytes >= 0L) {
                     engine.dataBytes = finalNewBytes;
                     long newTotal = engine.totalFrames();
@@ -4511,7 +4914,7 @@ public class StudioFragment extends Fragment {
             });
         });
         if (!submitted) {
-            studioIoBusy = false;
+            releaseStudioIoAndDrain();
             if (onComplete != null) onComplete.run();
         }
     }
@@ -4547,7 +4950,7 @@ public class StudioFragment extends Fragment {
         if (dialog != null) {
             dialog.setOnDismissListener(d -> {
                 if (activeModalDialog == d) activeModalDialog = null;
-                if (!dismissingModalForDestroy) trimChoiceOpen = false;
+                if (!dismissingModalForDestroy && viewAlive.get()) trimChoiceOpen = false;
             });
         }
     }
@@ -4584,7 +4987,7 @@ public class StudioFragment extends Fragment {
             }
             final Exception finalErr = err;
             completionHandler.post(() -> {
-                studioIoBusy = false;
+                releaseStudioIoAndDrain();
                 if (!isAdded() || getView() == null) return;
                 if (finalErr != null) {
                     inSelectAndReplaceEditor = false;
@@ -4610,7 +5013,7 @@ public class StudioFragment extends Fragment {
                 OptionsSheet.showTopPopup(requireContext(), getString(R.string.studio_press_record));
             });
         })) {
-            studioIoBusy = false;
+            releaseStudioIoAndDrain();
         }
     }
 
@@ -4648,7 +5051,7 @@ public class StudioFragment extends Fragment {
             final boolean finalHasAudio = hasReplacementAudio;
             final Exception finalErr = err;
             completionHandler.post(() -> {
-                studioIoBusy = false;
+                releaseStudioIoAndDrain();
                 if (!isAdded() || getView() == null) return;
                 inSelectAndReplaceEditor = false;
                 if (finalErr != null) {
@@ -4710,7 +5113,7 @@ public class StudioFragment extends Fragment {
                 if (onComplete != null) onComplete.run();
             });
         })) {
-            studioIoBusy = false;
+            releaseStudioIoAndDrain();
         }
     }
 
@@ -4719,6 +5122,7 @@ public class StudioFragment extends Fragment {
             rollbackSelectAndReplaceOnCaptureFailure();
             return;
         }
+        hideInputStatusBanner();
         stopStudioPreview();
         RawFloatPlayer.releaseWarmSpeaker();
         // Block capture if a phone/VoIP call is active so the mic never records
@@ -4732,7 +5136,7 @@ public class StudioFragment extends Fragment {
         if (fxPanelOpen) {
             setFxPanelVisible(false);
         }
-        if (engine.state == RecordingEngine.State.RECORDING) {
+        if (engine.isStartingOrRecording()) {
             rollbackSelectAndReplaceOnCaptureFailure();
             return;
         }
@@ -4749,7 +5153,7 @@ public class StudioFragment extends Fragment {
             long totalFrames = engine.totalFrames();
             long curFrames = engine.cursorFrames();
             waveform.syncFramesPerBar(totalFrames);
-            if (replaceModeArmed && curFrames < totalFrames - 480) {
+            if (replaceModeArmed && curFrames < totalFrames - Dsp.endToleranceFrames(engine.sessionSampleRate)) {
                 // In-place Replace from playhead: snapshot for Undo, keep
                 // the entire take forward of curFrames intact (do NOT
                 // call waveform.truncateToPlayhead()), and smoothly morph
@@ -4797,16 +5201,23 @@ public class StudioFragment extends Fragment {
         final File rawFile = engine.rawFile;
         final EditEngine.UndoJournal journal = finalInPlaceReplace ? activeUndoJournal() : null;
 
+        final long myStartToken = ++startToken;
+        inFlightStart = true;
+        pendingStartCancelled = false;
         studioIoBusy = true;
+        updateInputSourceChip();
+        paint();
         boolean submitted = executeStudioIo(() -> {
             boolean undoPushed = false;
             Exception captureErr = null;
+            long startedGen = -1L;
             try {
                 if (finalInPlaceReplace && rawFile != null) {
                     FormatConverter.WavInfo repInfo =
                             FormatConverter.readFloatWav(rawFile);
                     long repFrameBytes = Math.max(1, repInfo.channels) * 4L;
-                    long repTouchStart = Math.max(0L, finalCurFrames - Dsp.CROSSFADE_FRAMES);
+                    long repTouchStart = Math.max(0L, finalCurFrames - Dsp.crossfadeFrameCount(
+                            repInfo.sampleRate > 0 ? repInfo.sampleRate : engine.sessionSampleRate));
                     long repByteOff = repInfo.dataStart + repTouchStart * repFrameBytes;
                     long repByteLen = Math.max(0L,
                             (finalTotalFrames - repTouchStart) * repFrameBytes);
@@ -4815,24 +5226,94 @@ public class StudioFragment extends Fragment {
                         undoPushed = true;
                     }
                 }
-                if (wasPaused) {
-                    engine.resumeCapture(appCtx, audioSource);
-                } else {
-                    engine.startCapture(appCtx, audioSource);
+                if (!pendingStartCancelled && myStartToken == startToken) {
+                    if (!wasPaused && engine.hasSession()
+                            && engine.dataBytes == 0 && !engine.isInSubSession()) {
+                        boolean proNow = ProEntitlementManager.get(appCtx).isPro();
+                        AudioInputCatalog syncCat = AudioInputCatalog.get(appCtx);
+                        int desiredSr = syncCat.getEffectiveSessionSampleRate(proNow);
+                        if (engine.sessionSampleRate != desiredSr) {
+                            engine.updateEmptySessionSampleRate(desiredSr);
+                        }
+                        AudioInputDevice.InputChannelMode chMode =
+                                syncCat.getEffectiveInputChannelMode(proNow);
+                        int desiredCh = (chMode == AudioInputDevice.InputChannelMode.AUTO_STEREO)
+                                ? preset.channels : 1;
+                        if (engine.channels != desiredCh) {
+                            engine.updateEmptySessionChannels(desiredCh);
+                        }
+                    }
+                    if (wasPaused) {
+                        startedGen = engine.resumeCapture(appCtx, audioSource);
+                    } else {
+                        startedGen = engine.startCapture(appCtx, audioSource);
+                    }
+                    if (startedGen >= 0L) {
+                        engine.abortStreaming();
+                    }
                 }
-                engine.abortStreaming();
             } catch (Exception e) {
                 captureErr = e;
             }
             final boolean finalUndoPushed = undoPushed;
             final Exception finalErr = captureErr;
+            final long finalStartedGen = startedGen;
             completionHandler.post(() -> {
-                studioIoBusy = false;
-                if (finalErr == null) {
+                releaseStudioIoAndDrain();
+                boolean isCurrentStart = (myStartToken == startToken);
+                boolean wasCancelled = !isCurrentStart || pendingStartCancelled;
+                if (isCurrentStart) {
+                    inFlightStart = false;
+                    pendingStartCancelled = false;
+                }
+                Runnable chainedAction = isCurrentStart ? pendingPostCancelAction : null;
+                if (isCurrentStart) {
+                    pendingPostCancelAction = null;
+                }
+                if (wasCancelled) {
+                    boolean deferChainedAction = false;
+                    if (finalStartedGen >= 0L && engine.currentCaptureGen() == finalStartedGen) {
+                        engine.cancelInFlightStartIfGen(finalStartedGen);
+                        final Runnable postPauseAction = chainedAction;
+                        boolean submittedPause = executeStudioIo(() -> {
+                            try {
+                                engine.pauseCaptureIfGen(finalStartedGen);
+                            } catch (Exception ignored) {}
+                            if (postPauseAction != null) {
+                                completionHandler.post(() -> {
+                                    if (isAdded() && getView() != null) {
+                                        postPauseAction.run();
+                                    }
+                                });
+                            }
+                        });
+                        if (submittedPause) {
+                            deferChainedAction = true;
+                        } else {
+                            engine.pauseCaptureAsyncIfGen(finalStartedGen);
+                        }
+                    }
+                    if (finalUndoPushed && journal != null) {
+                        executeStudioIo(() -> {
+                            try { journal.discardTopUndo(); } catch (Exception ignored) {}
+                        });
+                    }
+                    if (waveform != null) waveform.setReplacingInPlace(false);
+                    rollbackSelectAndReplaceOnCaptureFailure();
+                    if (isAdded() && getView() != null) {
+                        paint();
+                        syncStudioFabIcon();
+                        if (!deferChainedAction && chainedAction != null) {
+                            chainedAction.run();
+                        }
+                    }
+                    return;
+                }
+                if (finalErr == null && finalStartedGen >= 0L) {
                     RecordingService.start(appCtx, presetId);
                 }
                 if (!isAdded() || getView() == null) {
-                    if (finalErr != null) {
+                    if (finalErr != null || finalStartedGen < 0L) {
                         if (finalUndoPushed && journal != null) {
                             executeStudioIo(() -> {
                                 try { journal.discardTopUndo(); } catch (Exception ignored) {}
@@ -4840,6 +5321,22 @@ public class StudioFragment extends Fragment {
                         }
                         rollbackSelectAndReplaceOnCaptureFailure();
                     }
+                    return;
+                }
+                if (finalErr == null && finalStartedGen < 0L) {
+                    if (finalUndoPushed && journal != null) {
+                        executeStudioIo(() -> {
+                            try { journal.discardTopUndo(); } catch (Exception ignored) {}
+                        });
+                    }
+                    if (waveform != null) waveform.setReplacingInPlace(false);
+                    rollbackSelectAndReplaceOnCaptureFailure();
+                    String capErr = engine.consumeCaptureError(requireContext());
+                    if (capErr != null) {
+                        Toast.makeText(requireContext(), capErr, Toast.LENGTH_LONG).show();
+                    }
+                    paint();
+                    syncStudioFabIcon();
                     return;
                 }
                 if (finalErr != null) {
@@ -4903,6 +5400,9 @@ public class StudioFragment extends Fragment {
                         setTelePaused(false);
                     }
                 }
+                if (waveform != null) {
+                    waveform.setSampleRate(engine.sessionSampleRate);
+                }
                 lastPushedCursorFrame = engine.cursorFrames();
                 handler.removeCallbacks(tick);
                 handler.post(tick);
@@ -4912,14 +5412,24 @@ public class StudioFragment extends Fragment {
             });
         });
         if (!submitted) {
-            studioIoBusy = false;
+            releaseStudioIoAndDrain();
+            if (myStartToken == startToken) {
+                inFlightStart = false;
+                pendingStartCancelled = false;
+            }
             if (waveform != null) waveform.setReplacingInPlace(false);
             rollbackSelectAndReplaceOnCaptureFailure();
         }
     }
 
     private void pauseTake() {
-        if (engine.state != RecordingEngine.State.RECORDING || studioIoBusy) return;
+        if (studioIoBusy && (inFlightStart || engine.isStartingOrRecording())) {
+            pendingStartCancelled = true;
+            engine.cancelInFlightStartIfAny();
+            return;
+        }
+        if (!engine.isStartingOrRecording() || studioIoBusy) return;
+        engine.cancelInFlightStartIfAny();
         studioIoBusy = true;
         if (!executeStudioIo(() -> {
             try {
@@ -4927,7 +5437,7 @@ public class StudioFragment extends Fragment {
             } catch (Exception ignored) {}
             final long pausedAtFrame = engine.cursorFrames();
             completionHandler.post(() -> {
-                studioIoBusy = false;
+                releaseStudioIoAndDrain();
                 if (!isAdded() || getView() == null) return;
                 setTelePaused(true);
                 if (waveform != null) waveform.setReplacingInPlace(false);
@@ -4947,11 +5457,11 @@ public class StudioFragment extends Fragment {
                 long total = Math.max(1L, engine.totalFrames());
                 long target = (pausedAtFrame >= 0 && pausedAtFrame <= total)
                         ? pausedAtFrame : total;
-                userScrolledWhilePaused = (target < total - 480);
+                userScrolledWhilePaused = (target < total - Dsp.endToleranceFrames(engine.sessionSampleRate));
                 // If the user was in Replace mode and reached the end of the take,
                 // Replace auto-deactivates; if they paused mid-take before the end,
                 // keep Replace active so the user can disable it manually after pausing!
-                if (replaceModeArmed && target >= total - 480) {
+                if (replaceModeArmed && target >= total - Dsp.endToleranceFrames(engine.sessionSampleRate)) {
                     replaceModeArmed = false;
                 }
                 if (waveform != null) {
@@ -4968,7 +5478,7 @@ public class StudioFragment extends Fragment {
                 replacePassStartFrame = -1L;
                 replaceTargetEndFrame = -1L;
                 if (!replaceModeArmed) {
-                    RawFloatPlayer.warmUpSpeaker(engine.channels);
+                    RawFloatPlayer.warmUpSpeaker(engine.sessionSampleRate, engine.channels);
                 }
                 try {
                     if (isAdded() && getView() != null) {
@@ -4978,7 +5488,7 @@ public class StudioFragment extends Fragment {
                 } catch (Exception ignored) {}
             });
         })) {
-            studioIoBusy = false;
+            releaseStudioIoAndDrain();
         }
     }
 
@@ -5070,7 +5580,7 @@ public class StudioFragment extends Fragment {
         if (dialog != null) {
             dialog.setOnDismissListener(d -> {
                 if (activeModalDialog == d) activeModalDialog = null;
-                if (!dismissingModalForDestroy) saveChoiceOpen = false;
+                if (!dismissingModalForDestroy && viewAlive.get()) saveChoiceOpen = false;
             });
         }
     }
@@ -5115,6 +5625,7 @@ public class StudioFragment extends Fragment {
                 engine.takeName != null ? engine.takeName : "";
         final File saveRaw = engine.rawFile;
         final int saveChannels = engine.channels;
+        final int saveSampleRate = engine.sessionSampleRate;
         final long prevEditSourceId = editSourceId;
         final String prevEditSourceTitle = editSourceTitle;
         new Thread(() -> {
@@ -5170,7 +5681,7 @@ public class StudioFragment extends Fragment {
                                 try {
                                     if (saveRaw.exists()) {
                                         RecordingEngine.writePendingMarker(saveRaw,
-                                                takeTitle, saveChannels);
+                                                takeTitle, saveChannels, saveSampleRate);
                                     }
                                 } catch (Exception ignored) {}
                             }, "takeone-save-recovery");
@@ -5296,6 +5807,8 @@ public class StudioFragment extends Fragment {
     }
 
     private void doDiscardSequence() {
+        pendingStartCancelled = true;
+        if (engine != null) engine.cancelInFlightStartIfAny();
         if (!isAdded() || saving || !engine.tryBeginSaving()) return;
         saving = true;
         // Discarding abandons any in-flight Select & Replace: drop the flag
@@ -5346,6 +5859,8 @@ public class StudioFragment extends Fragment {
      * leave Studio without opening a second Save/Discard modal.
      */
     public void discardActiveTakeAndLeave() {
+        pendingStartCancelled = true;
+        if (engine != null) engine.cancelInFlightStartIfAny();
         if (!isAdded() || saving || !engine.tryBeginSaving()) return;
         saving = true;
         replacingSelectionActive = false;
@@ -5378,6 +5893,8 @@ public class StudioFragment extends Fragment {
     // ---- two-pane concurrency & edge-case callbacks (called by MainActivity) ----
 
     public void onExternalTakesDeleted(java.util.Set<Long> deletedIds) {
+        pendingStartCancelled = true;
+        if (engine != null) engine.cancelInFlightStartIfAny();
         if (editSourceId == -1L || deletedIds == null || !deletedIds.contains(editSourceId)) {
             return;
         }
@@ -5460,16 +5977,17 @@ public class StudioFragment extends Fragment {
 
     public boolean isRecordingOrPaused() {
         return engine != null && engine.hasSession()
-                && (engine.state == RecordingEngine.State.RECORDING
+                && (engine.isStartingOrRecording()
+                        || inFlightStart
                         || engine.state == RecordingEngine.State.PAUSED);
     }
 
     public boolean hasUnsavedChangesForSwitch() {
         if (engine == null || !engine.hasSession()) return false;
+        if (inFlightStart || engine.isStartingOrRecording()) return true;
         if (inSelectAndReplaceEditor) return true;
         if (editSourceId == -1L) {
             return engine.dataBytes > 0
-                    || engine.state == RecordingEngine.State.RECORDING
                     || engine.state == RecordingEngine.State.PAUSED;
         }
         EditEngine.UndoJournal uj = activeUndoJournal();
@@ -5495,6 +6013,8 @@ public class StudioFragment extends Fragment {
     }
 
     public void discardAndCloseForExternalSwitch() {
+        pendingStartCancelled = true;
+        if (engine != null) engine.cancelInFlightStartIfAny();
         stopStudioPreview();
         discardRenderedFxPreview();
         cancelActiveFxPreview();
@@ -5665,7 +6185,7 @@ public class StudioFragment extends Fragment {
                             : fxRenderedPreviewTotalFrames;
                     timerText.setText(formatTimer(
                             shownFrame * 1000L
-                                    / RecordingEngine.SAMPLE_RATE));
+                                    / Math.max(1, engine.sessionSampleRate)));
                 } else if (engine.hasSession()) {
                     long shownMs = (engine.cursorFrames() > 0 || userScrolledWhilePaused)
                             ? engine.cursorMs() : engine.durationMs();
@@ -5673,7 +6193,15 @@ public class StudioFragment extends Fragment {
                 } else {
                     timerText.setText(formatTimer(0));
                 }
-                dbMeter.setLevel(lvl);
+                float preLvl = (live && engine != null) ? engine.lastPreFaderPeak() : 0f;
+                Context ctx = getContext();
+                float gainDb = ctx != null
+                        ? AudioInputCatalog.get(ctx).getInputGainDb() : 0f;
+                boolean gainNonZero = ctx != null
+                        && ProEntitlementManager.get(ctx).isPro()
+                        && Math.abs(gainDb) > 0.05f;
+                dbMeter.setLevels(lvl, preLvl, live && gainNonZero);
+                updateClipBadge(dbMeter.isClipping());
                 if (zoomValue != null && waveform != null && waveform.historyCount() > 0) {
                     int floor = currentMinZoomBp();
                     if (floor != zoomValue.getMin()) refreshZoomValue();
@@ -5681,6 +6209,7 @@ public class StudioFragment extends Fragment {
                 advanceTeleprompter();
             } catch (Exception ignored) {}
             if (engine.state != lastPaintedState
+                    || inFlightStart != lastPaintedInFlightStart
                     || !String.valueOf(displayName()).equals(lastPaintedName)) {
                 paint();
             }
@@ -5697,6 +6226,7 @@ public class StudioFragment extends Fragment {
     private void restoreWaveformForAttachedSession() {
         try {
             if (waveform == null || !engine.hasSession()) return;
+            waveform.setSampleRate(engine.sessionSampleRate);
             File raw = engine.rawFile;
             if (raw == null || !raw.exists()) return;
             if (engine.dataBytes <= 0) return;
@@ -5707,7 +6237,7 @@ public class StudioFragment extends Fragment {
             RecordingEngine.LivePeaksSnapshot snap = engine.snapshotLivePeaks();
             if (snap != null && snap.overviewCount > 0) {
                 waveform.adoptLivePeaksSnapshot(snap);
-                if (engine.state != RecordingEngine.State.RECORDING) {
+                if (!engine.isStartingOrRecording()) {
                     long total = engine.totalFrames();
                     waveform.syncFramesPerBar(total);
                     applyRestoredOrEndWaveformPosition(total);
@@ -5733,7 +6263,7 @@ public class StudioFragment extends Fragment {
                     waveform.syncFramesPerBar(total);
                     engine.seedLivePeaks(waveform.copyHistorySnapshot(),
                             waveform.historyCount(), waveform.getFramesPerBar(), total);
-                    if (engine.state != RecordingEngine.State.RECORDING) {
+                    if (!engine.isStartingOrRecording()) {
                         applyRestoredOrEndWaveformPosition(total);
                     } else {
                         if (hasPendingWaveformRestore && pendingRestoredWfZoom > 0f) {
@@ -5763,7 +6293,7 @@ public class StudioFragment extends Fragment {
         pendingRestoreStudioPreviewLiveFx = false;
         handler.post(() -> {
             if (!isAdded() || getView() == null) return;
-            if (!engine.hasSession() || engine.state == RecordingEngine.State.RECORDING) return;
+            if (!engine.hasSession() || engine.isStartingOrRecording()) return;
             if (studioPreviewPlayer == null) {
                 toggleStudioPreview(withLiveFx);
             }
@@ -5838,7 +6368,7 @@ public class StudioFragment extends Fragment {
             paintFxPanelControls();
             return;
         }
-        if (engine.state == RecordingEngine.State.RECORDING) return;
+        if (engine.isStartingOrRecording()) return;
         if (RecordingService.isCallActive(requireContext())) {
             showRestrictionModal(PermissionsHelper.buildActiveCallRestrictionConfig(
                     requireContext(), () -> activePermissionSheet = null));
@@ -5884,7 +6414,7 @@ public class StudioFragment extends Fragment {
                         try {
                             slot[0].stop();
                         } catch (Exception ignored) {}
-                        if (engine.hasSession() && engine.state != RecordingEngine.State.RECORDING) {
+                        if (engine.hasSession() && !engine.isStartingOrRecording()) {
                             long totalF = Math.max(1L, engine.totalFrames());
                             float endFrac = fxPanelOpen
                                     ? fxApplyTargetEnd
@@ -5898,7 +6428,7 @@ public class StudioFragment extends Fragment {
                                             ? Math.round(endFrac * totalF)
                                             : totalF)
                                     : slot[0].positionFrames();
-                            userScrolledWhilePaused = (endF < totalF - 480);
+                            userScrolledWhilePaused = (endF < totalF - Dsp.endToleranceFrames(engine.sessionSampleRate));
                             engine.seekCursorFrame(endF);
                             if (waveform != null) {
                                 waveform.setPlayheadFraction(endF / (float) totalF);
@@ -5925,7 +6455,7 @@ public class StudioFragment extends Fragment {
             final long readyTotalFrames = totalFrames;
             handler.post(() -> {
                 if (!isAdded() || previewGen != studioPreviewGen
-                        || engine.state == RecordingEngine.State.RECORDING
+                        || engine.isStartingOrRecording()
                         || waveform == null) {
                     try { player.stop(); } catch (Exception ignored) {}
                     return;
@@ -5976,7 +6506,7 @@ public class StudioFragment extends Fragment {
                         // Play from the current playhead position! If parked at the very
                         // end of the take (within 25ms), rewind to 0 so Preview plays the take.
                         long start = engine.cursorFrames();
-                        if (start >= readyTotalFrames - 1200) {
+                        if (start >= readyTotalFrames - Dsp.endPlayheadToleranceFrames(engine.sessionSampleRate)) {
                             start = 0;
                             engine.seekCursorFrame(0);
                             waveform.setPlayheadFraction(0f);
@@ -6036,7 +6566,7 @@ public class StudioFragment extends Fragment {
                     temp.delete();
                 }
                 completionHandler.post(() -> {
-                    studioIoBusy = false;
+                    releaseStudioIoAndDrain();
                     if (gen != fxPreviewRenderGen) return;
                     fxPreviewPreparing = false;
                     if (!isAdded() || getView() == null) return;
@@ -6050,7 +6580,7 @@ public class StudioFragment extends Fragment {
             } finally {
                 ConversionJobs.endRawRead(rawPath);
             }
-            completionHandler.post(() -> studioIoBusy = false);
+            completionHandler.post(() -> releaseStudioIoAndDrain());
             final File workTemp = temp;
             if (!executeFxPreview(() -> {
                 if (gen != fxPreviewRenderGen || !viewAlive.get()) {
@@ -6134,7 +6664,7 @@ public class StudioFragment extends Fragment {
             }
         });
         if (!submitted) {
-            studioIoBusy = false;
+            releaseStudioIoAndDrain();
             fxPreviewPreparing = false;
             paintEditorStrip();
             paintFxPanelControls();
@@ -6251,7 +6781,7 @@ public class StudioFragment extends Fragment {
                         if (timerText != null) {
                             long shown = completed ? totalFrames : endPos;
                             timerText.setText(formatTimer(shown * 1000L
-                                    / RecordingEngine.SAMPLE_RATE));
+                                    / Math.max(1, engine.sessionSampleRate)));
                         }
                     }
                     paintEditorStrip();
@@ -6278,7 +6808,7 @@ public class StudioFragment extends Fragment {
             handler.post(() -> {
                 if (!isAdded() || previewGen != studioPreviewGen
                         || !fxPanelOpen || waveform == null
-                        || engine.state == RecordingEngine.State.RECORDING
+                        || engine.isStartingOrRecording()
                         || fxRenderedPreviewFile != rendered) {
                     try { player.stop(); } catch (Exception ignored) {}
                     return;
@@ -6397,12 +6927,12 @@ public class StudioFragment extends Fragment {
                 }
                 if (timerText != null) {
                     timerText.setText(formatTimer(lastFrame * 1000L
-                            / RecordingEngine.SAMPLE_RATE));
+                            / Math.max(1, engine.sessionSampleRate)));
                 }
             } else if (engine.hasSession()
-                    && engine.state != RecordingEngine.State.RECORDING) {
+                    && !engine.isStartingOrRecording()) {
                 long totalF = Math.max(1L, engine.totalFrames());
-                userScrolledWhilePaused = (lastFrame < totalF - 480);
+                userScrolledWhilePaused = (lastFrame < totalF - Dsp.endToleranceFrames(engine.sessionSampleRate));
                 engine.seekCursorFrame(lastFrame);
                 if (waveform != null) {
                     waveform.setPlayheadFraction(lastFrame / (float) totalF);
@@ -6458,7 +6988,7 @@ public class StudioFragment extends Fragment {
         // 1) Replace Mode Toggle Button (btnPreviewPlay):
         if (btnPreviewPlay != null) {
             boolean showReplaceActive = proUnlocked && replaceModeArmed
-                    && (canEdit || engine.state == RecordingEngine.State.RECORDING);
+                    && (canEdit || engine.isStartingOrRecording());
             boolean tapAllowed = canEdit && (!proUnlocked || replaceEnabled);
             btnPreviewPlay.setText(R.string.edit_replace_short);
             int col = showReplaceActive ? 0xFFFFFFFF
@@ -6561,7 +7091,7 @@ public class StudioFragment extends Fragment {
                 hintText.setText(getString(R.string.hint_selection_range,
                         formatTimer(sMs), formatTimer(eMs)));
             } else if (userScrolledWhilePaused
-                    || engine.cursorFrames() < engine.totalFrames() - 1200) {
+                    || engine.cursorFrames() < engine.totalFrames() - Dsp.endPlayheadToleranceFrames(engine.sessionSampleRate)) {
                 hintText.setText(getString(R.string.hint_playhead_ready,
                         formatTimer(engine.cursorMs())));
             } else {
@@ -6647,7 +7177,7 @@ public class StudioFragment extends Fragment {
         if (!isAdded()) return;
         try {
             MainActivity act = activity();
-            if (engine.state == RecordingEngine.State.RECORDING) {
+            if (engine.isStartingOrRecording()) {
                 act.syncFabWithEngine();
                 return;
             }
@@ -6659,7 +7189,7 @@ public class StudioFragment extends Fragment {
                 }
                 long totalFrames = engine.totalFrames();
                 long curFrames = engine.cursorFrames();
-                boolean atEnd = (curFrames >= totalFrames - 1200);
+                boolean atEnd = (curFrames >= totalFrames - Dsp.endPlayheadToleranceFrames(engine.sessionSampleRate));
                 boolean hasSel = waveform != null && waveform.hasSelection();
                 // In effects mode the FAB always plays: it never starts a new
                 // recording, so the mic icon would be a lie.
@@ -6707,7 +7237,7 @@ public class StudioFragment extends Fragment {
     private void runEditOperation(boolean isTrim) {
         if (!isAdded() || editOpRunning || applyingFx) return;
         stopStudioPreview();
-        if (engine.state == RecordingEngine.State.RECORDING) return;
+        if (engine.isStartingOrRecording()) return;
         final File raw = engine.rawFile;
         if (raw == null || !raw.exists() || waveform == null) return;
         if (!waveform.hasSelection()) {
@@ -7574,7 +8104,7 @@ public class StudioFragment extends Fragment {
             }
             final FxPreviewPeaks.LiveRegionResult res =
                     FxPreviewPeaks.renderRegionLive(raw, chain, baseBuckets,
-                            DspChain.SAMPLE_RATE, startFrac, endFrac, tempOut,
+                            engine.sessionSampleRate, startFrac, endFrac, tempOut,
                             cancelToken);
             final File createdTemp = tempOut;
             if (cancelToken.get()) {
@@ -7634,7 +8164,7 @@ public class StudioFragment extends Fragment {
                                 ? fxPreviewPlayheadFrame
                                 : fxRenderedPreviewTotalFrames;
                         timerText.setText(formatTimer(shownFrame * 1000L
-                                / RecordingEngine.SAMPLE_RATE));
+                                / Math.max(1, engine.sessionSampleRate)));
                     }
                     paintEditorStrip();
                     paintFxPanelControls();
@@ -8801,7 +9331,7 @@ public class StudioFragment extends Fragment {
         dialog.setOnDismissListener(d -> {
             if (activeModalDialog == dialog) {
                 activeModalDialog = null;
-                if (!dismissingModalForDestroy) {
+                if (!dismissingModalForDestroy && viewAlive.get()) {
                     fxInspectorSlotIdx = -1;
                 }
             }
@@ -10108,7 +10638,7 @@ public class StudioFragment extends Fragment {
         if (dialog != null) {
             dialog.setOnDismissListener(d -> {
                 if (activeModalDialog == d) activeModalDialog = null;
-                if (!dismissingModalForDestroy) fxDeleteAllOpen = false;
+                if (!dismissingModalForDestroy && viewAlive.get()) fxDeleteAllOpen = false;
             });
         }
     }
@@ -10214,7 +10744,7 @@ public class StudioFragment extends Fragment {
         activeModalDialog = dialog;
         dialog.setOnDismissListener(d -> {
             if (activeModalDialog == d) activeModalDialog = null;
-            if (!dismissingModalForDestroy) analyzerMenuOpen = false;
+            if (!dismissingModalForDestroy && viewAlive.get()) analyzerMenuOpen = false;
         });
     }
 
@@ -10249,7 +10779,7 @@ public class StudioFragment extends Fragment {
                 FormatConverter.WavInfo info = FormatConverter.readFloatWav(raw);
                 channels = Math.max(1, info.channels);
                 sampleRate = info.sampleRate > 0
-                        ? info.sampleRate : RecordingEngine.SAMPLE_RATE;
+                        ? info.sampleRate : engine.sessionSampleRate;
                 long totalFrames = info.dataBytes / 4L / channels;
                 long start;
                 long end;
@@ -10323,11 +10853,11 @@ public class StudioFragment extends Fragment {
             }
             } finally {
                 ConversionJobs.endRawRead(rawPath);
-                completionHandler.post(() -> studioIoBusy = false);
+                completionHandler.post(() -> releaseStudioIoAndDrain());
             }
         });
         if (!submitted) {
-            studioIoBusy = false;
+            releaseStudioIoAndDrain();
         }
     }
 
@@ -10402,7 +10932,7 @@ public class StudioFragment extends Fragment {
         dialog.setOnDismissListener(d -> {
             if (activeModalDialog == dialog) {
                 activeModalDialog = null;
-                if (!dismissingModalForDestroy) {
+                if (!dismissingModalForDestroy && viewAlive.get()) {
                     analysisModalOpen = false;
                     analysisModalTitle = null;
                     analysisModalMessage = null;
@@ -10491,7 +11021,7 @@ public class StudioFragment extends Fragment {
         activeModalDialog = dialog;
         dialog.setOnDismissListener(d -> {
             if (activeModalDialog == d) activeModalDialog = null;
-            if (!dismissingModalForDestroy) fxPresetMenuOpen = false;
+            if (!dismissingModalForDestroy && viewAlive.get()) fxPresetMenuOpen = false;
         });
     }
 
@@ -10826,7 +11356,7 @@ public class StudioFragment extends Fragment {
             }
             if (activeModalDialog == d) {
                 activeModalDialog = null;
-                if (!dismissingModalForDestroy) {
+                if (!dismissingModalForDestroy && viewAlive.get()) {
                     fxCatalogOpen = false;
                     fxCatalogQuery = null;
                     fxCatalogCategoryIdx = 0;
@@ -10991,9 +11521,10 @@ public class StudioFragment extends Fragment {
                             int inPlaceTail = inPlaceChain != null
                                     ? Math.max(0, inPlaceChain.getTailFrames()) : 0;
                             if (uj != null) {
-                                long snapStart = Math.max(0L, start - Dsp.CROSSFADE_FRAMES);
+                                int xfade = Dsp.crossfadeFrameCount(info.sampleRate > 0 ? info.sampleRate : engine.sessionSampleRate);
+                                long snapStart = Math.max(0L, start - xfade);
                                 long snapEnd = Math.min(totalFrames,
-                                        end + Dsp.CROSSFADE_FRAMES + inPlaceTail);
+                                        end + xfade + inPlaceTail);
                                 boolean recorded = uj.recordRangeSnapshot(raw,
                                         info.dataStart + snapStart * info.channels * 4L,
                                         Math.max(0L, (snapEnd - snapStart) * info.channels * 4L));
@@ -11237,10 +11768,13 @@ public class StudioFragment extends Fragment {
             setTelePaused(false);
         }
         lastPaintedState = engine.state;
+        lastPaintedInFlightStart = inFlightStart;
         lastPaintedName = String.valueOf(displayName());
         boolean hasSession = engine.hasSession();
-        boolean rec = engine.state == RecordingEngine.State.RECORDING;
-        boolean paused = engine.state == RecordingEngine.State.PAUSED;
+        boolean rec = engine.isStartingOrRecording();
+        boolean connecting = inFlightStart
+                || (rec && engine.state != RecordingEngine.State.RECORDING);
+        boolean paused = !rec && engine.state == RecordingEngine.State.PAUSED;
 
         String name = displayName();
         if (name != null) {
@@ -11251,7 +11785,8 @@ public class StudioFragment extends Fragment {
             takeNameView.setText(nextTakeName());
         }
 
-        stateLabel.setText(!hasSession ? getString(R.string.studio_ready)
+        stateLabel.setText(connecting ? getString(R.string.studio_connecting)
+                : !hasSession ? getString(R.string.studio_ready)
                 : rec ? getString(R.string.studio_recording)
                 : paused ? getString(R.string.studio_paused)
                 : getString(R.string.studio_ready));
@@ -11307,6 +11842,7 @@ public class StudioFragment extends Fragment {
         statusDot.setBackgroundResource(rec ? R.drawable.dot_live : R.drawable.bg_round_btn);
         if (rec) startDotPulse(); else stopDotPulse();
         statusDot.setAlpha(rec ? 1f : 0.35f);
+        updateInputSourceChip();
         paintEditorStrip();
 
         syncStudioFabIcon();
@@ -11377,5 +11913,693 @@ public class StudioFragment extends Fragment {
 
     private MainActivity activity() {
         return (MainActivity) requireActivity();
+    }
+
+    // ---- Phase 2: Hardware Mic Switching, Pro Gating, Clip Badge & Hot-Plug Banners ----
+
+    private void setupPhase2InputUi() {
+        Context ctx = getContext();
+        if (ctx == null) return;
+        Context appCtx = ctx.getApplicationContext();
+        ProEntitlementManager proMgr = ProEntitlementManager.get(appCtx);
+        lastKnownProEntitlement = proMgr.isPro();
+
+        if (inputSourceBtn != null) {
+            OptionsSheet.applyButtonRole(inputSourceBtn);
+            int rippleRes = (inputSourceLabel == null)
+                    ? R.drawable.ripple_circle
+                    : R.drawable.ripple_pill_20;
+            PressAnim.applySoftWithRipple(inputSourceBtn, 0.94f, rippleRes);
+            inputSourceBtn.setOnClickListener(v -> openInputPickerSheet());
+        }
+        if (inputBannerDismiss != null) {
+            OptionsSheet.applyButtonRole(inputBannerDismiss);
+            PressAnim.applySoftWithRipple(inputBannerDismiss, 0.92f, R.drawable.ripple_circle);
+            inputBannerDismiss.setOnClickListener(v -> hideInputStatusBanner());
+        }
+        if (inputBannerAction != null) {
+            OptionsSheet.applyButtonRole(inputBannerAction);
+            PressAnim.applySoftWithRipple(inputBannerAction, 0.95f, R.drawable.ripple_rounded_16);
+        }
+
+        studioProListener = new ProEntitlementManager.EntitlementListener() {
+            @Override
+            public void onEntitlementChanged(
+                    @NonNull ProEntitlementManager.EntitlementSnapshot snapshot) {
+                boolean nowPro = snapshot.isPro();
+                boolean lapsed = lastKnownProEntitlement && !nowPro;
+                boolean upgraded = !lastKnownProEntitlement && nowPro;
+                lastKnownProEntitlement = nowPro;
+                if (!isAdded() || getView() == null) return;
+                if (lapsed) {
+                    handleLapsedProInputFallback();
+                } else if (upgraded) {
+                    AudioInputCatalog.get(requireContext()).clearLapsedProFallback();
+                }
+                updateInputSourceChip();
+                paint();
+            }
+        };
+        proMgr.addListener(studioProListener);
+
+        catalogListener = new AudioInputCatalog.Listener() {
+            @Override
+            public void onDevicesChanged(@NonNull List<AudioInputDevice> devices,
+                                         @NonNull AudioInputDevice selected) {
+                if (!isAdded() || getView() == null) return;
+                updateInputSourceChip();
+            }
+
+            @Override
+            public void onExternalDeviceConnected(@NonNull AudioInputDevice device) {
+                if (!isAdded() || getView() == null) return;
+                if (engine != null && (engine.isStartingOrRecording() || inFlightStart)) return;
+                String name = device.displayName != null && !device.displayName.isEmpty()
+                        ? device.displayName
+                        : InputPickerSheet.categorySubtitle(requireContext(), device.category);
+                showInputStatusBanner(
+                        getString(R.string.input_hotplug_connected_fmt, android.text.BidiFormatter.getInstance().unicodeWrap(name)),
+                        getString(R.string.input_hotplug_switch_cta),
+                        () -> {
+                            if (!isAdded()) return;
+                            if (engine != null && (engine.isStartingOrRecording() || inFlightStart)) {
+                                Toast.makeText(requireContext(), R.string.input_locked_while_recording, Toast.LENGTH_SHORT).show();
+                                return;
+                            }
+                            hideInputStatusBanner();
+                            if (!ProEntitlementManager.get(requireContext()).isPro()) {
+                                if (activeModalDialog != null && activeModalDialog.isShowing()) {
+                                    try { activeModalDialog.dismiss(); } catch (Throwable ignored) {}
+                                }
+                                activeModalDialog = ProUpgradeSheet.show(
+                                        requireActivity(),
+                                        getView(),
+                                        () -> {
+                                            if (activeModalDialog != null && !activeModalDialog.isShowing()) {
+                                                activeModalDialog = null;
+                                            }
+                                        });
+                                return;
+                            }
+                            Runnable doSwitch = () -> {
+                                if (!isAdded()) return;
+                                AudioInputCatalog catalog = AudioInputCatalog.get(requireContext());
+                                AudioInputDevice matched = resolveRefreshedDevice(catalog, device);
+                                if (matched != null) {
+                                    catalog.selectDevice(matched);
+                                }
+                                updateInputSourceChip();
+                                if (inputSourceBtn != null
+                                        && PressAnim.areAnimatorsEnabled(requireContext())) {
+                                    PressAnim.nudge(inputSourceBtn, 1.04f);
+                                }
+                            };
+                            if (device.isBluetooth() && device.requiresBluetoothPermission) {
+                                requestBluetoothPermissionForExplicitSelection(
+                                        device.inputDeviceKey, doSwitch);
+                            } else {
+                                doSwitch.run();
+                            }
+                        });
+            }
+
+            @Override
+            public void onActiveDeviceDisconnected(@NonNull AudioInputDevice device,
+                                                   boolean seamlessSwitched,
+                                                   long pausedAtMs) {
+                if (!isAdded() || getView() == null) return;
+                String name = device.displayName != null && !device.displayName.isEmpty()
+                        ? device.displayName
+                        : InputPickerSheet.categorySubtitle(requireContext(), device.category);
+                if (seamlessSwitched) {
+                    showInputStatusBanner(
+                            getString(R.string.input_hotplug_switched_fmt, android.text.BidiFormatter.getInstance().unicodeWrap(name)), null, null);
+                } else {
+                    showInputStatusBanner(
+                            getString(R.string.input_hotplug_paused_fmt,
+                                    android.text.BidiFormatter.getInstance().unicodeWrap(name), formatTimer(Math.max(0L, pausedAtMs))),
+                            null, null);
+                }
+                updateInputSourceChip();
+                paint();
+                syncStudioFabIcon();
+            }
+
+            @Override
+            public void onMonitorKilled(boolean unsafeOutput) {
+                if (!isAdded() || getView() == null) return;
+                showInputStatusBanner(
+                        getString(R.string.input_live_monitor_killed_banner), null, null);
+            }
+        };
+        AudioInputCatalog.get(appCtx).addListener(catalogListener);
+        if (engine != null) {
+            engine.setRoutingFallbackListener((requestedName, actualName) -> {
+                if (!isAdded() || getView() == null) return;
+                String fallbackLabel = (actualName != null && !actualName.isEmpty())
+                        ? actualName
+                        : getString(R.string.input_default_name);
+                showInputStatusBanner(
+                        getString(R.string.input_requested_unavailable_fmt, android.text.BidiFormatter.getInstance().unicodeWrap(fallbackLabel)),
+                        null, null);
+                updateInputSourceChip();
+            });
+        }
+        updateInputSourceChip();
+    }
+
+    private void handleLapsedProInputFallback() {
+        if (!isAdded()) return;
+        Context ctx = requireContext();
+        AudioInputCatalog.get(ctx).applyLapsedProFallback();
+        showInputStatusBanner(getString(R.string.input_lapsed_pro_banner), null, null);
+        if (engine != null && engine.hasSession()
+                && engine.dataBytes == 0 && !engine.isInSubSession()
+                && !engine.isStartingOrRecording()) {
+            if (studioIoBusy) {
+                pendingEmptySessionSampleRate = RecordingEngine.DEFAULT_SAMPLE_RATE;
+                pendingEmptySessionChannelSync = true;
+                return;
+            }
+            final int defaultCh = preset != null ? preset.channels : 1;
+            studioIoBusy = true;
+            if (!executeStudioIo(() -> {
+                try {
+                    engine.updateEmptySessionSampleRate(RecordingEngine.DEFAULT_SAMPLE_RATE);
+                    engine.updateEmptySessionChannels(defaultCh);
+                } catch (Exception ignored) {}
+                completionHandler.post(() -> {
+                    releaseStudioIoAndDrain();
+                    if (isAdded() && getView() != null) {
+                        if (waveform != null && engine != null) {
+                            waveform.setSampleRate(engine.sessionSampleRate);
+                        }
+                        updateInputSourceChip();
+                        paint();
+                        drainPendingEmptySessionSync();
+                    }
+                });
+            })) {
+                releaseStudioIoAndDrain();
+            }
+        }
+    }
+
+    private void syncEmptySessionChannelsIfNeeded() {
+        if (!isAdded() || engine == null) return;
+        if (!engine.hasSession() || engine.dataBytes > 0
+                || engine.isInSubSession() || engine.isStartingOrRecording()) {
+            pendingEmptySessionChannelSync = false;
+            return;
+        }
+        if (studioIoBusy) {
+            pendingEmptySessionChannelSync = true;
+            return;
+        }
+        pendingEmptySessionChannelSync = false;
+        Context ctx = requireContext();
+        boolean isPro = ProEntitlementManager.get(ctx).isPro();
+        AudioInputDevice.InputChannelMode mode =
+                AudioInputCatalog.get(ctx).getEffectiveInputChannelMode(isPro);
+        final int effectiveOutCh = (mode == AudioInputDevice.InputChannelMode.AUTO_STEREO)
+                ? preset.channels : 1;
+        studioIoBusy = true;
+        if (!executeStudioIo(() -> {
+            try {
+                engine.updateEmptySessionChannels(effectiveOutCh);
+            } catch (Exception ignored) {}
+            completionHandler.post(() -> {
+                releaseStudioIoAndDrain();
+                if (isAdded() && getView() != null) {
+                    paint();
+                    drainPendingEmptySessionSync();
+                }
+            });
+        })) {
+            releaseStudioIoAndDrain();
+        }
+    }
+
+    private void applyEmptySessionSampleRateIfNeeded(int sampleRate) {
+        if (!isAdded() || engine == null) return;
+        if (!engine.hasSession() || engine.dataBytes > 0
+                || engine.isInSubSession() || engine.isStartingOrRecording()) {
+            pendingEmptySessionSampleRate = 0;
+            updateInputSourceChip();
+            paint();
+            return;
+        }
+        if (studioIoBusy) {
+            pendingEmptySessionSampleRate = sampleRate;
+            updateInputSourceChip();
+            paint();
+            return;
+        }
+        pendingEmptySessionSampleRate = 0;
+        studioIoBusy = true;
+        if (!executeStudioIo(() -> {
+            try {
+                engine.updateEmptySessionSampleRate(sampleRate);
+            } catch (Exception ignored) {}
+            completionHandler.post(() -> {
+                releaseStudioIoAndDrain();
+                if (isAdded() && getView() != null) {
+                    if (waveform != null && engine != null) {
+                        waveform.setSampleRate(engine.sessionSampleRate);
+                    }
+                    updateInputSourceChip();
+                    paint();
+                    drainPendingEmptySessionSync();
+                }
+            });
+        })) {
+            releaseStudioIoAndDrain();
+        }
+    }
+
+    private void releaseStudioIoAndDrain() {
+        studioIoBusy = false;
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            drainPendingEmptySessionSync();
+        } else {
+            completionHandler.post(this::drainPendingEmptySessionSync);
+        }
+    }
+
+    private void drainPendingEmptySessionSync() {
+        if (!isAdded() || studioIoBusy || engine == null) return;
+        if (pendingEmptySessionSampleRate > 0) {
+            int nextSr = pendingEmptySessionSampleRate;
+            pendingEmptySessionSampleRate = 0;
+            applyEmptySessionSampleRateIfNeeded(nextSr);
+            return;
+        }
+        if (pendingEmptySessionChannelSync) {
+            pendingEmptySessionChannelSync = false;
+            syncEmptySessionChannelsIfNeeded();
+        }
+    }
+
+    @Nullable
+    private static String extractRoutedDeviceName(@Nullable android.media.AudioDeviceInfo routed) {
+        if (routed == null) return null;
+        try {
+            CharSequence prod = routed.getProductName();
+            if (prod != null) {
+                String trimmed = prod.toString().trim();
+                if (!trimmed.isEmpty()) return trimmed;
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    @NonNull
+    @android.annotation.SuppressLint("InlinedApi")
+    private static String categoryTagForRoutedDevice(@NonNull Context ctx,
+                                                     @Nullable android.media.AudioDeviceInfo routed,
+                                                     @NonNull AudioInputDevice.Category fallbackCat) {
+        if (routed != null) {
+            try {
+                return InputPickerSheet.categoryShortTag(
+                        ctx, AudioInputCatalog.categoryForAndroidType(routed.getType()));
+            } catch (Throwable ignored) {}
+        }
+        return InputPickerSheet.categoryShortTag(ctx, fallbackCat);
+    }
+
+    private void updateInputSourceChip() {
+        if (!isAdded() || inputSourceBtn == null) return;
+        Context ctx = requireContext();
+        AudioInputCatalog catalog = AudioInputCatalog.get(ctx);
+        AudioInputDevice selected = catalog.getSelectedDevice();
+        boolean isPro = ProEntitlementManager.get(ctx).isPro();
+        android.media.AudioDeviceInfo routed = engine != null
+                ? engine.getActiveRoutedDevice() : null;
+        AudioInputDevice.Category cat = routed != null
+                ? AudioInputCatalog.categoryForAndroidType(routed.getType())
+                : ((isPro && selected != null)
+                        ? selected.category
+                        : AudioInputDevice.Category.AUTO_DEFAULT);
+        String routedName = extractRoutedDeviceName(routed);
+        String label;
+        if (routedName != null) {
+            label = routedName;
+        } else if (routed != null) {
+            label = InputPickerSheet.categoryShortTag(ctx, cat);
+        } else if (isPro && selected != null && !selected.isAutoDefault()
+                && selected.displayName != null && !selected.displayName.isEmpty()) {
+            label = selected.displayName;
+        } else {
+            label = getString(R.string.input_default_name);
+        }
+        int sr = (engine != null && engine.hasSession() && (engine.dataBytes > 0 || engine.isInSubSession()))
+                ? engine.sessionSampleRate
+                : (isPro ? catalog.getSelectedSampleRate() : RecordingEngine.DEFAULT_SAMPLE_RATE);
+        String rateShort = InputPickerSheet.formatSampleRateShort(sr);
+        android.text.BidiFormatter bidi = android.text.BidiFormatter.getInstance();
+
+        if (inputSourceIcon != null) {
+            inputSourceIcon.setImageResource(InputPickerSheet.iconForCategory(cat));
+        }
+        if (inputSourceLabel != null) {
+            inputSourceLabel.setText(bidi.unicodeWrap(label));
+        }
+        if (inputSourceRate != null) {
+            inputSourceRate.setText(InputPickerSheet.formatSampleRateLabel(ctx, sr));
+        }
+
+        boolean locked = engine != null && (engine.isStartingOrRecording() || inFlightStart);
+        String desc = getString(R.string.a11y_input_source_desc, bidi.unicodeWrap(label), rateShort);
+        inputSourceBtn.setContentDescription(desc);
+        androidx.appcompat.widget.TooltipCompat.setTooltipText(inputSourceBtn, desc);
+        ViewCompat.setStateDescription(inputSourceBtn,
+                locked ? getString(R.string.a11y_input_locked_recording) : null);
+        inputSourceBtn.setAlpha(locked ? 0.85f : 1.0f);
+    }
+
+    private void openInputPickerSheet() {
+        if (!isAdded() || getActivity() == null) return;
+        if (engine != null && (engine.isStartingOrRecording() || inFlightStart)) {
+            Toast.makeText(requireContext(), R.string.input_locked_while_recording,
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (activeModalDialog != null) {
+            try { activeModalDialog.dismiss(); } catch (Exception ignored) {}
+            activeModalDialog = null;
+        }
+        final Context ctx = requireContext();
+        final AudioInputCatalog catalog = AudioInputCatalog.get(ctx);
+        InputPickerSheet.HostCallbacks callbacks = new InputPickerSheet.HostCallbacks() {
+            @Override
+            public boolean isCaptureActive() {
+                return engine != null && (engine.isStartingOrRecording() || inFlightStart);
+            }
+
+            @NonNull
+            @Override
+            public InputPickerSheet.PickerState loadState() {
+                InputPickerSheet.PickerState st = new InputPickerSheet.PickerState();
+                List<AudioInputDevice> live = catalog.getDevices();
+                List<InputPickerSheet.DeviceOption> opts = new ArrayList<>();
+                for (AudioInputDevice d : live) {
+                    opts.add(InputPickerSheet.DeviceOption.from(d));
+                }
+                st.devices = opts;
+                boolean isPro = ProEntitlementManager.get(ctx).isPro();
+                AudioInputDevice sel = catalog.getSelectedDeviceForCapture(isPro);
+                android.media.AudioDeviceInfo routed = engine != null
+                        ? engine.getActiveRoutedDevice() : null;
+                String routedName = extractRoutedDeviceName(routed);
+                st.hasLiveRoutedDevice = (routed != null);
+                if (sel != null) {
+                    st.selectedDeviceKey = sel.inputDeviceKey;
+                    st.selectedCategory = sel.category;
+                }
+                if (routedName != null) {
+                    st.activeRoutedName = routedName;
+                    st.activeRoutedCategoryTag = categoryTagForRoutedDevice(
+                            ctx, routed, st.selectedCategory);
+                } else if (routed != null) {
+                    String tag = categoryTagForRoutedDevice(ctx, routed, st.selectedCategory);
+                    st.activeRoutedName = tag;
+                    st.activeRoutedCategoryTag = tag;
+                } else if (isPro && sel != null) {
+                    st.activeRoutedName = sel.isAutoDefault()
+                            ? getString(R.string.input_default_name)
+                            : sel.displayName;
+                    st.activeRoutedCategoryTag = InputPickerSheet.categoryShortTag(
+                            ctx, sel.category);
+                }
+                boolean hasAudio = engine != null
+                        && (engine.dataBytes > 0 || engine.isInSubSession());
+                st.sessionLocked = hasAudio;
+                st.sampleRate = hasAudio ? engine.sessionSampleRate : catalog.getEffectiveSessionSampleRate(isPro);
+                st.channelMode = hasAudio
+                        ? catalog.getInputChannelMode()
+                        : catalog.getEffectiveInputChannelMode(isPro);
+                st.gainDb = catalog.getInputGainDb();
+                st.softClipGuard = catalog.isSoftClipGuardEnabled();
+                st.micDirection = catalog.getMicDirection();
+                st.micFieldDim = catalog.getMicFieldDimension();
+                st.micDirectionSupported = catalog.isMicDirectionSupported();
+                st.liveMonitorEnabled = catalog.isLiveMonitorEnabled();
+                st.hasSafeMonitoringOutput = catalog.hasSafeMonitoringOutput();
+                st.monitoringOutputIsUsb = catalog.isSafeMonitoringOutputUsb();
+                st.seamlessFallbackEnabled = catalog.isSeamlessUnplugFallbackEnabled();
+                return st;
+            }
+
+            @Override
+            public void onSelectDevice(@NonNull InputPickerSheet.DeviceOption option) {
+                if (option.sourceDevice != null) {
+                    catalog.selectDevice(option.sourceDevice);
+                }
+                updateInputSourceChip();
+                if (inputSourceBtn != null && isAdded()
+                        && PressAnim.areAnimatorsEnabled(requireContext())) {
+                    PressAnim.nudge(inputSourceBtn, 1.04f);
+                }
+            }
+
+            @Override
+            public void onSelectSampleRate(int sampleRate) {
+                catalog.setSelectedSampleRate(sampleRate);
+                applyEmptySessionSampleRateIfNeeded(sampleRate);
+            }
+
+            @Override
+            public void onSelectChannelMode(@NonNull AudioInputDevice.InputChannelMode mode) {
+                catalog.setInputChannelMode(mode);
+                syncEmptySessionChannelsIfNeeded();
+                updateInputSourceChip();
+            }
+
+            @Override
+            public void onGainChanged(float gainDb) {
+                catalog.setInputGainDb(gainDb);
+            }
+
+            @Override
+            public void onSoftClipChanged(boolean enabled) {
+                catalog.setSoftClipGuardEnabled(enabled);
+            }
+
+            @Override
+            public void onMicDirectionChanged(int direction) {
+                catalog.setMicDirection(direction);
+            }
+
+            @Override
+            public void onMicFieldDimChanged(float dim) {
+                catalog.setMicFieldDimension(dim, ProEntitlementManager.get(ctx).isPro());
+            }
+
+            @Override
+            public void onLiveMonitorChanged(boolean enabled) {
+                catalog.setLiveMonitorEnabled(enabled);
+            }
+
+            @Override
+            public void onSeamlessFallbackChanged(boolean enabled) {
+                catalog.setSeamlessUnplugFallbackEnabled(enabled);
+            }
+
+            @Override
+            @android.annotation.SuppressLint("InlinedApi")
+            public void onRequestBluetoothPermission(@NonNull InputPickerSheet.DeviceOption option) {
+                if (!isAdded()) return;
+                requestBluetoothPermissionForExplicitSelection(option.inputDeviceKey, () -> {
+                    if (!isAdded()) return;
+                    AudioInputCatalog refreshedCatalog = AudioInputCatalog.get(requireContext());
+                    refreshedCatalog.refresh();
+                    AudioInputDevice stale = option.sourceDevice != null
+                            ? option.sourceDevice
+                            : new AudioInputDevice(
+                                    option.deviceId,
+                                    option.androidDeviceType,
+                                    "",
+                                    option.inputDeviceKey,
+                                    option.category,
+                                    android.media.MediaRecorder.AudioSource.MIC,
+                                    option.displayName,
+                                    option.supportedSampleRates,
+                                    option.supportedChannelCounts,
+                                    option.supportsMicDirection,
+                                    option.requiresBluetoothPermission);
+                    AudioInputDevice matched = resolveRefreshedDevice(refreshedCatalog, stale);
+                    if (matched != null) {
+                        refreshedCatalog.selectDevice(matched);
+                    }
+                    updateInputSourceChip();
+                    if (inputSourceBtn != null
+                            && PressAnim.areAnimatorsEnabled(requireContext())) {
+                        PressAnim.nudge(inputSourceBtn, 1.04f);
+                    }
+                });
+            }
+
+            @Override
+            public void onDismissed() {
+                if (!dismissingModalForDestroy && viewAlive.get()) {
+                    inputPickerOpen = false;
+                }
+                if (activeModalDialog != null && !activeModalDialog.isShowing()) {
+                    activeModalDialog = null;
+                }
+            }
+        };
+
+        android.app.Dialog dialog = InputPickerSheet.show(requireActivity(), getView(), callbacks);
+        activeModalDialog = dialog;
+        inputPickerOpen = (dialog != null);
+    }
+
+    @Nullable
+    private AudioInputDevice resolveRefreshedDevice(@NonNull AudioInputCatalog catalog,
+                                                    @NonNull AudioInputDevice stale) {
+        List<AudioInputDevice> current = catalog.getDevices();
+        if (stale.deviceId != 0 && stale.deviceId != AudioInputDevice.AUTO_DEVICE_ID) {
+            for (AudioInputDevice d : current) {
+                if (d.deviceId == stale.deviceId) {
+                    return d;
+                }
+            }
+        }
+        AudioInputDevice categoryTypeFallback = null;
+        for (AudioInputDevice d : current) {
+            if (d.category == stale.category && d.androidDeviceType == stale.androidDeviceType) {
+                if (!stale.isBluetooth() || !d.requiresBluetoothPermission) {
+                    return d;
+                }
+                if (categoryTypeFallback == null) {
+                    categoryTypeFallback = d;
+                }
+            }
+        }
+        if (stale.isBluetooth()) {
+            for (AudioInputDevice d : current) {
+                if (d.isBluetooth() && !d.requiresBluetoothPermission) {
+                    return d;
+                }
+            }
+        }
+        return categoryTypeFallback;
+    }
+
+    private void updateClipBadge(boolean clipping) {
+        if (clipBadge == null || !isAdded()) return;
+        if (clipping) {
+            if (clipBadgeHiding) {
+                clipBadgeHiding = false;
+                clipBadge.animate().withEndAction(null).cancel();
+                clipBadge.setAlpha(1f);
+                clipBadge.setScaleX(1f);
+                clipBadge.setScaleY(1f);
+            }
+            long now = android.os.SystemClock.elapsedRealtime();
+            boolean shouldAnnounce = (now - lastClipAnnounceElapsedMs) >= CLIP_ANNOUNCE_COOLDOWN_MS;
+            if (clipBadge.getVisibility() != View.VISIBLE) {
+                if (shouldAnnounce) {
+                    lastClipAnnounceElapsedMs = now;
+                    ViewCompat.setAccessibilityLiveRegion(
+                            clipBadge, ViewCompat.ACCESSIBILITY_LIVE_REGION_POLITE);
+                } else {
+                    ViewCompat.setAccessibilityLiveRegion(
+                            clipBadge, ViewCompat.ACCESSIBILITY_LIVE_REGION_NONE);
+                }
+                if (PressAnim.areAnimatorsEnabled(requireContext())) {
+                    PressAnim.reveal(clipBadge, 0.92f, 1f, 180L);
+                } else {
+                    clipBadge.setAlpha(1f);
+                    clipBadge.setVisibility(View.VISIBLE);
+                }
+            }
+        } else if (clipBadge.getVisibility() == View.VISIBLE && !clipBadgeHiding) {
+            if (PressAnim.areAnimatorsEnabled(requireContext())) {
+                clipBadgeHiding = true;
+                clipBadge.animate().withEndAction(null).cancel();
+                clipBadge.animate()
+                        .alpha(0f)
+                        .setDuration(220L)
+                        .setInterpolator(PressAnim.SMOOTH_OUT)
+                        .withEndAction(() -> {
+                            if (!clipBadgeHiding) return;
+                            clipBadgeHiding = false;
+                            if (clipBadge != null) {
+                                clipBadge.setVisibility(View.GONE);
+                                clipBadge.setAlpha(1f);
+                                clipBadge.setScaleX(1f);
+                                clipBadge.setScaleY(1f);
+                                ViewCompat.setAccessibilityLiveRegion(
+                                        clipBadge, ViewCompat.ACCESSIBILITY_LIVE_REGION_POLITE);
+                            }
+                        })
+                        .start();
+            } else {
+                clipBadgeHiding = false;
+                clipBadge.setVisibility(View.GONE);
+                clipBadge.setScaleX(1f);
+                clipBadge.setScaleY(1f);
+                ViewCompat.setAccessibilityLiveRegion(
+                        clipBadge, ViewCompat.ACCESSIBILITY_LIVE_REGION_POLITE);
+            }
+        }
+    }
+
+    private void showInputStatusBanner(@NonNull String message,
+                                       @Nullable String actionLabel,
+                                       @Nullable Runnable onAction) {
+        if (inputStatusBanner == null || inputBannerText == null || !isAdded()) return;
+        inputBannerText.setText(message);
+        if (inputBannerAction != null) {
+            if (actionLabel != null && onAction != null) {
+                inputBannerAction.setText(actionLabel);
+                inputBannerAction.setVisibility(View.VISIBLE);
+                inputBannerAction.setOnClickListener(v -> onAction.run());
+            } else {
+                inputBannerAction.setVisibility(View.GONE);
+                inputBannerAction.setOnClickListener(null);
+            }
+        }
+        ViewCompat.setAccessibilityLiveRegion(
+                inputStatusBanner, ViewCompat.ACCESSIBILITY_LIVE_REGION_POLITE);
+        bannerHiding = false;
+        inputStatusBanner.animate().withEndAction(null).cancel();
+        inputStatusBanner.setAlpha(1f);
+        inputStatusBanner.setScaleX(1f);
+        inputStatusBanner.setScaleY(1f);
+        if (inputStatusBanner.getVisibility() != View.VISIBLE) {
+            if (PressAnim.areAnimatorsEnabled(requireContext())) {
+                PressAnim.reveal(inputStatusBanner, 0.96f, 1f, 200L);
+            } else {
+                inputStatusBanner.setAlpha(1f);
+                inputStatusBanner.setVisibility(View.VISIBLE);
+            }
+        }
+    }
+
+    private void hideInputStatusBanner() {
+        if (inputStatusBanner == null) return;
+        if (inputStatusBanner.getVisibility() != View.VISIBLE) return;
+        if (getContext() != null && PressAnim.areAnimatorsEnabled(getContext())) {
+            bannerHiding = true;
+            inputStatusBanner.animate().withEndAction(null).cancel();
+            inputStatusBanner.animate()
+                    .alpha(0f)
+                    .setDuration(180L)
+                    .setInterpolator(PressAnim.SMOOTH_OUT)
+                    .withEndAction(() -> {
+                        if (bannerHiding && inputStatusBanner != null) {
+                            bannerHiding = false;
+                            inputStatusBanner.setVisibility(View.GONE);
+                            inputStatusBanner.setAlpha(1f);
+                        }
+                    })
+                    .start();
+        } else {
+            bannerHiding = false;
+            inputStatusBanner.setVisibility(View.GONE);
+        }
     }
 }

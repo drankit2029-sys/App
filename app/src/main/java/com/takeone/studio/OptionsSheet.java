@@ -913,12 +913,21 @@ public final class OptionsSheet {
         if (iconBg == null && icon != null && icon.getParent() instanceof View) {
             iconBg = (View) icon.getParent();
         }
-        if (!danger && iconRes == R.drawable.ic_warning) {
-            if (iconBg != null) {
-                iconBg.setBackgroundResource(R.drawable.bg_icon_warning);
-            }
-            if (icon != null) {
-                icon.setColorFilter(ContextCompat.getColor(ctx, R.color.perm_warning));
+        if (!danger) {
+            if (iconRes == R.drawable.ic_warning) {
+                if (iconBg != null) {
+                    iconBg.setBackgroundResource(R.drawable.bg_icon_warning);
+                }
+                if (icon != null) {
+                    icon.setColorFilter(ContextCompat.getColor(ctx, R.color.perm_warning));
+                }
+            } else {
+                if (iconBg != null) {
+                    iconBg.setBackgroundResource(R.drawable.bg_icon_info);
+                }
+                if (icon != null) {
+                    icon.setColorFilter(ContextCompat.getColor(ctx, R.color.perm_info));
+                }
             }
         }
 
@@ -938,16 +947,38 @@ public final class OptionsSheet {
         PressAnim.apply(cancel);
         PressAnim.apply(confirm);
 
-        cancel.setOnClickListener(v -> dialog.dismiss());
         final boolean[] settled = {false};
+        final Runnable[] pendingFinish = {null};
+        confirm.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override
+            public void onViewAttachedToWindow(View v) {}
+            @Override
+            public void onViewDetachedFromWindow(View v) {
+                if (pendingFinish[0] != null) {
+                    v.removeCallbacks(pendingFinish[0]);
+                    pendingFinish[0] = null;
+                }
+            }
+        });
+        cancel.setOnClickListener(v -> {
+            if (pendingFinish[0] != null) {
+                confirm.removeCallbacks(pendingFinish[0]);
+                pendingFinish[0] = null;
+            }
+            dialog.dismiss();
+        });
         confirm.setOnClickListener(v -> {
             if (settled[0]) return;
             settled[0] = true;
             Runnable finish = () -> {
-                dialog.dismiss();
+                pendingFinish[0] = null;
+                if (dialog.isShowing()) {
+                    try { dialog.dismiss(); } catch (Throwable ignored) {}
+                }
                 if (onConfirm != null) onConfirm.run();
             };
             if (PressAnim.areAnimatorsEnabled(ctx) && v.isLaidOut()) {
+                pendingFinish[0] = finish;
                 v.postDelayed(finish, 55L);
             } else {
                 finish.run();
@@ -956,7 +987,7 @@ public final class OptionsSheet {
 
         styleAsCentered(dialog);
         dialog.show();
-        if (iconBg != null) PressAnim.pop(iconBg);
+        if (iconBg != null && PressAnim.areAnimatorsEnabled(ctx)) PressAnim.pop(iconBg);
         return dialog;
     }
 
@@ -1253,6 +1284,9 @@ public final class OptionsSheet {
         FrameLayout iconBadge = root.findViewById(R.id.permIconBadge);
         ImageView iconView = root.findViewById(R.id.permIcon);
         TextView titleView = root.findViewById(R.id.permTitle);
+        if (titleView != null) {
+            ViewCompat.setAccessibilityHeading(titleView, true);
+        }
         TextView bodyView = root.findViewById(R.id.permBody);
         LinearLayout calloutCard = root.findViewById(R.id.permCalloutCard);
         ImageView calloutIcon = root.findViewById(R.id.permCalloutIcon);
@@ -1360,9 +1394,12 @@ public final class OptionsSheet {
             }
         };
 
+        final boolean[] requestInFlight = {false};
         primaryBtn.setOnClickListener(v -> {
+            if (actionCompleted[0]) return;
             if (inDeniedState[0]) {
                 actionCompleted[0] = true;
+                primaryBtn.setEnabled(false);
                 try {
                     if (dialog.isShowing()) dialog.dismiss();
                 } catch (Exception ignored) {}
@@ -1373,6 +1410,7 @@ public final class OptionsSheet {
             }
             if (isRestriction) {
                 actionCompleted[0] = true;
+                primaryBtn.setEnabled(false);
                 try {
                     if (dialog.isShowing()) dialog.dismiss();
                 } catch (Exception ignored) {}
@@ -1385,9 +1423,14 @@ public final class OptionsSheet {
             }
             if (config.dismissOnPrimary) {
                 actionCompleted[0] = true;
+                primaryBtn.setEnabled(false);
                 try {
                     if (dialog.isShowing()) dialog.dismiss();
                 } catch (Exception ignored) {}
+            } else {
+                if (requestInFlight[0]) return;
+                requestInFlight[0] = true;
+                primaryBtn.setEnabled(false);
             }
             if (config.onRequestSystemPermission != null) {
                 config.onRequestSystemPermission.run();
@@ -1436,6 +1479,8 @@ public final class OptionsSheet {
             public void transitionToPermanentlyDenied() {
                 if (inDeniedState[0]) return;
                 inDeniedState[0] = true;
+                requestInFlight[0] = false;
+                primaryBtn.setEnabled(true);
 
                 String nextTitle = nonEmpty(config.deniedTitle, config.title);
                 String nextBody = nonEmpty(config.deniedBody, config.body);
@@ -1444,8 +1489,13 @@ public final class OptionsSheet {
                         ? config.deniedSecondaryLabel
                         : config.secondaryLabel;
 
+                boolean hasExplicitAnnouncement = config.deniedAnnouncement != null
+                        && !config.deniedAnnouncement.isEmpty();
                 ViewCompat.setAccessibilityLiveRegion(
-                        titleView, ViewCompat.ACCESSIBILITY_LIVE_REGION_POLITE);
+                        titleView,
+                        hasExplicitAnnouncement
+                                ? ViewCompat.ACCESSIBILITY_LIVE_REGION_NONE
+                                : ViewCompat.ACCESSIBILITY_LIVE_REGION_POLITE);
                 titleView.setText(nextTitle);
                 bodyView.setText(nextBody);
                 primaryBtn.setText(nextPrimary);
@@ -1454,14 +1504,15 @@ public final class OptionsSheet {
                 boolean animEnabled = PressAnim.areAnimatorsEnabled(ctx);
                 if (animEnabled) {
                     PressAnim.nudge(iconBadge, 1.06f);
-                    calloutCard.animate().cancel();
-                    stepsCard.animate().cancel();
+                    calloutCard.animate().withEndAction(null).cancel();
+                    stepsCard.animate().withEndAction(null).cancel();
                     if (calloutCard.getVisibility() == View.VISIBLE) {
                         calloutCard.animate()
                                 .alpha(0f)
                                 .setDuration(140L)
                                 .setInterpolator(PressAnim.FAST_OUT_SLOW_IN)
                                 .withEndAction(() -> {
+                                    if (!dialog.isShowing()) return;
                                     calloutCard.setVisibility(View.GONE);
                                     calloutCard.setAlpha(1f);
                                     stepsCard.setAlpha(0f);
@@ -1471,7 +1522,9 @@ public final class OptionsSheet {
                                             .setDuration(200L)
                                             .setInterpolator(PressAnim.SMOOTH_OUT)
                                             .start();
+                                    PaneModalHelper.reclampHeight(dialog);
                                     permScroll.post(() -> {
+                                        if (!dialog.isShowing()) return;
                                         setScrollFadeVisible(fadeTop, permScroll.canScrollVertically(-1));
                                         setScrollFadeVisible(fadeBottom, permScroll.canScrollVertically(1));
                                     });
@@ -1485,13 +1538,21 @@ public final class OptionsSheet {
                                 .setDuration(200L)
                                 .setInterpolator(PressAnim.SMOOTH_OUT)
                                 .start();
+                        PaneModalHelper.reclampHeight(dialog);
+                        permScroll.post(() -> {
+                            if (!dialog.isShowing()) return;
+                            setScrollFadeVisible(fadeTop, permScroll.canScrollVertically(-1));
+                            setScrollFadeVisible(fadeBottom, permScroll.canScrollVertically(1));
+                        });
                     }
                 } else {
                     calloutCard.setVisibility(View.GONE);
                     calloutCard.setAlpha(1f);
                     stepsCard.setVisibility(View.VISIBLE);
                     stepsCard.setAlpha(1f);
+                    PaneModalHelper.reclampHeight(dialog);
                     permScroll.post(() -> {
+                        if (!dialog.isShowing()) return;
                         setScrollFadeVisible(fadeTop, permScroll.canScrollVertically(-1));
                         setScrollFadeVisible(fadeBottom, permScroll.canScrollVertically(1));
                     });
@@ -1505,6 +1566,9 @@ public final class OptionsSheet {
             @Override
             public void dismiss() {
                 actionCompleted[0] = true;
+                if (iconBadge != null) iconBadge.animate().cancel();
+                if (calloutCard != null) calloutCard.animate().withEndAction(null).cancel();
+                if (stepsCard != null) stepsCard.animate().withEndAction(null).cancel();
                 try {
                     if (dialog.isShowing()) dialog.dismiss();
                 } catch (Exception ignored) {}
@@ -1586,6 +1650,15 @@ public final class OptionsSheet {
         }
     }
 
+    static String compactTwoWords(String text) {
+        if (text == null) return "";
+        String clean = text.trim().replaceAll("\\s+", " ");
+        if (clean.isEmpty()) return "";
+        String[] parts = clean.split(" ");
+        if (parts.length <= 2) return clean;
+        return parts[0] + " " + parts[1];
+    }
+
     public static void showResult(Context ctx, boolean success,
                                   String title, String message) {
         showResult(ctx, success, title, message, null);
@@ -1617,7 +1690,7 @@ public final class OptionsSheet {
         icon.setColorFilter(success ? 0xFF4ADE80 : 0xFFFF3B30);
 
         ((TextView) root.findViewById(R.id.resultTitle))
-                .setText(title != null ? title : "");
+                .setText(compactTwoWords(title));
         TextView msg = root.findViewById(R.id.resultMessage);
         if (msg != null) {
             if (message != null && !message.trim().isEmpty()) {
@@ -1940,13 +2013,25 @@ public final class OptionsSheet {
     }
 
     private static void shake(View v) {
-        v.animate().cancel();
+        if (v == null || !PressAnim.areAnimatorsEnabled(v.getContext())
+                || !v.isAttachedToWindow()) {
+            return;
+        }
+        v.animate().withEndAction(null).cancel();
         v.animate()
                 .translationX(14f).setDuration(55)
-                .withEndAction(() -> v.animate().translationX(-12f).setDuration(55)
-                        .withEndAction(() -> v.animate().translationX(8f).setDuration(55)
-                                .withEndAction(() -> v.animate().translationX(0f)
-                                        .setDuration(80).start()).start()).start())
+                .withEndAction(() -> {
+                    if (!v.isAttachedToWindow()) return;
+                    v.animate().translationX(-12f).setDuration(55)
+                            .withEndAction(() -> {
+                                if (!v.isAttachedToWindow()) return;
+                                v.animate().translationX(8f).setDuration(55)
+                                        .withEndAction(() -> {
+                                            if (!v.isAttachedToWindow()) return;
+                                            v.animate().translationX(0f).setDuration(80).start();
+                                        }).start();
+                            }).start();
+                })
                 .start();
     }
 

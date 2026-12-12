@@ -66,12 +66,12 @@ public final class StreamingEncoder {
     private volatile boolean finishedOk;
 
     private StreamingEncoder(RecordPreset preset, SaveFormat format,
-                             int channels, File rawFile, File partFile,
-                             long dataStart) {
+                             int channels, int sampleRate, File rawFile,
+                             File partFile, long dataStart) {
         this.preset = preset;
         this.format = format;
         this.channels = channels;
-        this.sampleRate = RecordingEngine.SAMPLE_RATE;
+        this.sampleRate = sampleRate > 0 ? sampleRate : RecordingEngine.DEFAULT_SAMPLE_RATE;
         this.bitrate = bitrateFor(preset, format);
         this.rawFile = rawFile;
         this.partFile = partFile;
@@ -101,9 +101,25 @@ public final class StreamingEncoder {
     public static StreamingEncoder start(RecordPreset preset, SaveFormat format,
                                          int channels, File rawFile)
             throws Exception {
+        return start(preset, format, channels, RecordingEngine.DEFAULT_SAMPLE_RATE, rawFile);
+    }
+
+    /**
+     * Starts incremental encoding of {@code rawFile} at {@code sampleRate}.
+     * Returns {@code null} whenever the target encoder does not natively support
+     * {@code sampleRate} (or AMR decimation would truncate a non-integer ratio),
+     * letting {@link FormatConverter} handle resampled conversion cleanly at save time.
+     */
+    public static StreamingEncoder start(RecordPreset preset, SaveFormat format,
+                                         int channels, int sampleRate, File rawFile)
+            throws Exception {
         if (rawFile == null) throw new IllegalStateException("no raw");
         SaveFormat eff = format.effective(preset);
         if (eff == SaveFormat.AUTO) eff = SaveFormat.M4A;
+        int sr = sampleRate > 0 ? sampleRate : RecordingEngine.DEFAULT_SAMPLE_RATE;
+        if (!isRateSupportedForStreaming(eff, sr)) {
+            return null;
+        }
         File part = new File(rawFile.getAbsolutePath() + ".part");
         // noinspection ResultOfMethodCallIgnored
         part.delete();
@@ -113,10 +129,47 @@ public final class StreamingEncoder {
                     FormatConverter.readFloatWav(rawFile);
             if (info.dataStart > 0) dataStart = info.dataStart;
         } catch (Exception ignored) {}
-        StreamingEncoder enc = new StreamingEncoder(preset, eff, channels,
+        StreamingEncoder enc = new StreamingEncoder(preset, eff, channels, sr,
                 rawFile, part, dataStart);
         enc.pump.start();
         return enc;
+    }
+
+    private static boolean isRateSupportedForStreaming(SaveFormat eff, int sampleRate) {
+        if (sampleRate <= 0) return false;
+        if (eff == SaveFormat.AMR_NB) {
+            return sampleRate % 8000 == 0;
+        }
+        if (eff == SaveFormat.AMR_WB) {
+            return sampleRate % 16000 == 0;
+        }
+        if (eff == SaveFormat.WAV16 || eff == SaveFormat.WAV24 || eff == SaveFormat.WAV32) {
+            return RecordingEngine.isSupportedSessionRate(sampleRate);
+        }
+        String mime;
+        if (eff == SaveFormat.OPUS) {
+            mime = MediaFormat.MIMETYPE_AUDIO_OPUS;
+        } else if (eff == SaveFormat.FLAC) {
+            mime = MediaFormat.MIMETYPE_AUDIO_FLAC;
+        } else {
+            mime = MediaFormat.MIMETYPE_AUDIO_AAC;
+        }
+        MediaCodec probe = null;
+        try {
+            probe = MediaCodec.createEncoderByType(mime);
+            android.media.MediaCodecInfo.CodecCapabilities caps =
+                    probe.getCodecInfo().getCapabilitiesForType(mime);
+            if (caps == null || caps.getAudioCapabilities() == null) {
+                return sampleRate == RecordingEngine.DEFAULT_SAMPLE_RATE;
+            }
+            return caps.getAudioCapabilities().isSampleRateSupported(sampleRate);
+        } catch (Throwable t) {
+            return false;
+        } finally {
+            if (probe != null) {
+                try { probe.release(); } catch (Throwable ignored) {}
+            }
+        }
     }
 
     public boolean healthy() {
@@ -124,10 +177,15 @@ public final class StreamingEncoder {
     }
 
     public boolean matches(RecordPreset p, SaveFormat s) {
+        return matches(p, s, this.sampleRate);
+    }
+
+    public boolean matches(RecordPreset p, SaveFormat s, int sampleRate) {
         if (p == null || s == null) return false;
         SaveFormat eff = s.effective(p);
         if (eff == SaveFormat.AUTO) eff = SaveFormat.M4A;
         return eff == format
+                && this.sampleRate == sampleRate
                 && p.id.equals(preset.id)
                 && bitrateFor(p, eff) == bitrate;
     }
@@ -367,7 +425,7 @@ public final class StreamingEncoder {
     }
 
     /**
-     * Raw 32-bit float WAV: {@code rawFile} is already a 48 kHz 32-bit float
+     * Raw 32-bit float WAV: {@code rawFile} is already a 44.1 / 48 / 96 kHz 32-bit float
      * WAV on disk, so we track captured frames in-memory without writing a
      * duplicate {@code .part} 32-bit float WAV on disk. At save time,
      * {@link ConversionJobs#dispatchSave} adopts {@code rawFile} directly.

@@ -221,10 +221,19 @@ public enum SaveFormat {
      * FLAC is a content-dependent guess (see {@link #FLAC_RATIO}).
      */
     public long bytesPerMinute(RecordPreset preset) {
-        SaveFormat eff = effective(preset);
+        return bytesPerMinute(preset, RecordingEngine.DEFAULT_SAMPLE_RATE);
+    }
+
+    public long bytesPerMinute(RecordPreset preset, int sampleRate) {
         int ch = preset != null ? Math.max(1, preset.channels) : 2;
+        return bytesPerMinute(preset, sampleRate, ch);
+    }
+
+    public long bytesPerMinute(RecordPreset preset, int sampleRate, int channels) {
+        SaveFormat eff = effective(preset);
+        int ch = Math.max(1, channels);
         int br = preset != null ? preset.aacBitrate : 128000;
-        long sr = RecordingEngine.SAMPLE_RATE;
+        long sr = sampleRate > 0 ? sampleRate : RecordingEngine.DEFAULT_SAMPLE_RATE;
         switch (eff) {
             case WAV16:
                 return sr * ch * 2 * 60;
@@ -276,7 +285,16 @@ public enum SaveFormat {
 
     /** Localized short human label for the format picker ("~1.9 MB/min", "17 MB/min"). */
     public String sizePerMinuteLabel(Context ctx, RecordPreset preset) {
-        long bpm = bytesPerMinute(preset);
+        return sizePerMinuteLabel(ctx, preset, RecordingEngine.DEFAULT_SAMPLE_RATE);
+    }
+
+    public String sizePerMinuteLabel(Context ctx, RecordPreset preset, int sampleRate) {
+        int ch = preset != null ? Math.max(1, preset.channels) : 2;
+        return sizePerMinuteLabel(ctx, preset, sampleRate, ch);
+    }
+
+    public String sizePerMinuteLabel(Context ctx, RecordPreset preset, int sampleRate, int channels) {
+        long bpm = bytesPerMinute(preset, sampleRate, channels);
         double mb = bpm / (1024.0 * 1024.0);
         String prefix = sizeIsApproximate() ? "~" : "";
         if (ctx != null) {

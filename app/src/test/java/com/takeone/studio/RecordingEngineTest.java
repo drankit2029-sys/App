@@ -152,7 +152,7 @@ public class RecordingEngineTest {
             w.close();
         }
         try {
-            RecordingEngine.writePendingMarker(raw, "Adopted", 2);
+            RecordingEngine.writePendingMarker(raw, "Adopted", 2, RecordingEngine.DEFAULT_SAMPLE_RATE);
         } catch (java.io.IOException ex) {
             throw new AssertionError("pending marker write failed", ex);
         }

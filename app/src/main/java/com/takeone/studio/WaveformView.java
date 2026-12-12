@@ -76,7 +76,18 @@ public class WaveformView extends View {
      */
     private float[] fxBaseHistory;
     private int fxBaseCount;
-    private float fxBaseFramesPerBar = 2400f;
+    private static float defaultFpb(int sr) {
+        int validSr = sr > 0 ? sr : RecordingEngine.DEFAULT_SAMPLE_RATE;
+        return validSr / 20f;
+    }
+
+    private static float minFpb(int sr) {
+        int validSr = sr > 0 ? sr : RecordingEngine.DEFAULT_SAMPLE_RATE;
+        return Math.max(64f, validSr / 200f);
+    }
+
+    private float fxBaseFramesPerBar = defaultFpb(RecordingEngine.DEFAULT_SAMPLE_RATE);
+    private int sampleRate = RecordingEngine.DEFAULT_SAMPLE_RATE;
     private boolean fxRegionActive;
     /**
      * The region effects mode owns. It is the frozen apply target, so its bars
@@ -98,12 +109,12 @@ public class WaveformView extends View {
     private final Deque<Float> redoFramesPerBar = new ArrayDeque<>();
     private float[] savedReplaceTailPeaks = null;
     private float[] savedReplaceRollbackPeaks = null;
-    private float savedReplaceRollbackFpb = 2400f;
+    private float savedReplaceRollbackFpb = defaultFpb(RecordingEngine.DEFAULT_SAMPLE_RATE);
     private float savedReplaceRollbackPlayhead = 0f;
     private float[] stashedParentPeaks = null;
     private int stashedParentSelStart = 0;
     private int stashedParentSelEnd = 0;
-    private float stashedParentFramesPerBar = 2400f;
+    private float stashedParentFramesPerBar = defaultFpb(RecordingEngine.DEFAULT_SAMPLE_RATE);
     private final Deque<float[]> stashedParentUndoPeaks = new ArrayDeque<>();
     private final Deque<Float> stashedParentUndoFpb = new ArrayDeque<>();
     private final Deque<float[]> stashedParentRedoPeaks = new ArrayDeque<>();
@@ -114,12 +125,12 @@ public class WaveformView extends View {
     private boolean replacingInPlace = false;
     private float lastMorphPeak = 0f;
     private float morphAlpha = 0f;
-    private float framesPerBar = 2400f; // 2400 frames @ 48 kHz = 50 ms (20 bars/sec)
+    private float framesPerBar = defaultFpb(RecordingEngine.DEFAULT_SAMPLE_RATE); // sampleRate / 20f = 50 ms (20 bars/sec)
 
-    // High-resolution sliding live tail buffer (1200 frames = 25 ms / 40 bars/sec,
+    // High-resolution sliding live tail buffer (sampleRate / 40f = 25 ms / 40 bars/sec,
     // covering the last ~51 seconds at constant crisp resolution even at 400% zoom
     // on multi-hour recordings where overview history[] has halved).
-    private static final float LIVE_DETAIL_FPB = 1200f;
+    private float liveDetailFpb = RecordingEngine.DEFAULT_SAMPLE_RATE / 40f;
     private static final int LIVE_DETAIL_CAP = 2048;
     private float[] liveDetail = new float[LIVE_DETAIL_CAP];
     private int liveDetailCount = 0;
@@ -206,6 +217,21 @@ public class WaveformView extends View {
 
     public void setTimelineListener(TimelineListener l) {
         this.timelineListener = l;
+    }
+
+    public void setSampleRate(int hz) {
+        synchronized (this) {
+            this.sampleRate = hz > 0 ? hz : RecordingEngine.DEFAULT_SAMPLE_RATE;
+            this.liveDetailFpb = this.sampleRate / 40f;
+            if (count == 0) {
+                this.framesPerBar = defaultFpb(this.sampleRate);
+            }
+        }
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            updateAccessibilityDescription();
+        } else {
+            post(this::updateAccessibilityDescription);
+        }
     }
 
     public synchronized float playheadFraction() {
@@ -620,7 +646,7 @@ public class WaveformView extends View {
             System.arraycopy(combined, 0, history, 0, newCount);
             count = newCount;
             if (newTotalFrames > 0) {
-                framesPerBar = Math.max(240f,
+                framesPerBar = Math.max(minFpb(sampleRate),
                         newTotalFrames / (float) Math.max(1, newCount));
             }
 
@@ -837,7 +863,7 @@ public class WaveformView extends View {
                 Math.min(peaks.length, in.getInt("wfSubStart", 0)));
         stashedParentSelEnd = Math.max(stashedParentSelStart,
                 Math.min(peaks.length, in.getInt("wfSubEnd", peaks.length)));
-        stashedParentFramesPerBar = in.getFloat("wfSubFpb", 2400f);
+        stashedParentFramesPerBar = in.getFloat("wfSubFpb", defaultFpb(sampleRate));
     }
 
     public synchronized void enterSubEditorMode() {
@@ -879,7 +905,7 @@ public class WaveformView extends View {
         int parentLen = Math.min(parent.length, MAX_HISTORY);
         int s = Math.max(0, Math.min(parentLen, stashedParentSelStart));
         int e = Math.max(s, Math.min(parentLen, stashedParentSelEnd));
-        float parentFpb = Math.max(240f, stashedParentFramesPerBar);
+        float parentFpb = Math.max(minFpb(sampleRate), stashedParentFramesPerBar);
         stashedParentPeaks = null;
 
         undoPeakStack.clear();
@@ -928,7 +954,7 @@ public class WaveformView extends View {
         }
 
         int repLen = Math.min(count, MAX_HISTORY);
-        float repDensity = Math.max(240f, framesPerBar);
+        float repDensity = Math.max(minFpb(sampleRate), framesPerBar);
         long rawRepOut = Math.max(0L, Math.round(
                 (double) repLen * repDensity / parentFpb));
         int tailLen = Math.max(0, parentLen - e);
@@ -1243,7 +1269,7 @@ public class WaveformView extends View {
                                                   long replaceEndFrame) {
         float clampedV = Math.max(0f, Math.min(1f, v));
         if (curFrames <= 0 && count == 0) return;
-        if (framesPerBar <= 0f) framesPerBar = 2400f;
+        if (framesPerBar <= 0f) framesPerBar = defaultFpb(sampleRate);
 
         if (replaceEndFrame > 0 && curFrames < replaceEndFrame && count > 0) {
             // In-place Replace before the original end of the take:
@@ -1320,7 +1346,7 @@ public class WaveformView extends View {
         Arrays.fill(history, 0f);
         System.arraycopy(snap.overview, 0, history, 0, n);
         count = n;
-        framesPerBar = snap.framesPerBar > 0f ? snap.framesPerBar : 2400f;
+        framesPerBar = snap.framesPerBar > 0f ? snap.framesPerBar : defaultFpb(sampleRate);
         float rawPos = Math.min(count, Math.max(0f, snap.curFrame / framesPerBar));
         playheadPos = (rawPos >= count - 1.5f) ? (float) count : rawPos;
         playheadIndex = Math.round(playheadPos);
@@ -1375,7 +1401,7 @@ public class WaveformView extends View {
                 dos.writeLong(wav.length());
                 dos.writeLong(wav.lastModified());
                 dos.writeLong(totalFrames);
-                dos.writeFloat(fpb > 0f ? fpb : 2400f);
+                dos.writeFloat(fpb > 0f ? fpb : defaultFpb(RecordingEngine.DEFAULT_SAMPLE_RATE));
                 dos.writeInt(n);
                 for (int i = 0; i < n; i++) {
                     dos.writeFloat(peaks[i]);
@@ -1449,21 +1475,21 @@ public class WaveformView extends View {
     private void updateLiveDetailLocked(float clampedV, long curFrames) {
         if (curFrames <= 0L) return;
         if (liveDetailCount == 0 || curFrames < liveDetailBaseFrame) {
-            long startSlot = Math.max(0L, (long) Math.floor(curFrames / LIVE_DETAIL_FPB));
-            liveDetailBaseFrame = Math.round(startSlot * LIVE_DETAIL_FPB);
+            long startSlot = Math.max(0L, (long) Math.floor(curFrames / liveDetailFpb));
+            liveDetailBaseFrame = Math.round(startSlot * liveDetailFpb);
             liveDetail[0] = clampedV;
             liveDetailCount = 1;
             liveDetailCurFrame = curFrames;
             return;
         }
         long relFrames = curFrames - liveDetailBaseFrame;
-        int targetIdx = (int) (relFrames / LIVE_DETAIL_FPB);
+        int targetIdx = (int) (relFrames / liveDetailFpb);
         if (targetIdx < 0) targetIdx = 0;
         // If we jumped far ahead (e.g. returned from background), reset window
         // so backfillLiveGapFromWav can populate real peaks cleanly.
         if (targetIdx - liveDetailCount > 160) {
-            long startSlot = Math.max(0L, (long) Math.floor(curFrames / LIVE_DETAIL_FPB));
-            liveDetailBaseFrame = Math.round(startSlot * LIVE_DETAIL_FPB);
+            long startSlot = Math.max(0L, (long) Math.floor(curFrames / liveDetailFpb));
+            liveDetailBaseFrame = Math.round(startSlot * liveDetailFpb);
             liveDetail[0] = clampedV;
             liveDetailCount = 1;
             liveDetailCurFrame = curFrames;
@@ -1476,7 +1502,7 @@ public class WaveformView extends View {
                 System.arraycopy(liveDetail, drop, liveDetail, 0, remain);
             }
             liveDetailCount = remain;
-            liveDetailBaseFrame += Math.round(drop * LIVE_DETAIL_FPB);
+            liveDetailBaseFrame += Math.round(drop * liveDetailFpb);
             targetIdx -= drop;
         }
         // Avoid stamping 0.0 into detail slots during post-resume interpolation
@@ -1507,10 +1533,11 @@ public class WaveformView extends View {
         final int startBucket;
         final int endBucket;
         final float fpbSnapshot;
+        final float detFpbSnapshot;
         final int myGen;
         synchronized (this) {
             if (replacingInPlace || count <= 0) return;
-            if (framesPerBar <= 0f) framesPerBar = 2400f;
+            if (framesPerBar <= 0f) framesPerBar = defaultFpb(sampleRate);
             gapStartFrame = Math.round(count * framesPerBar);
             if (targetFrame - gapStartFrame <= (long) (framesPerBar * 4f)) {
                 return;
@@ -1532,6 +1559,7 @@ public class WaveformView extends View {
             }
             endBucket = Math.min(history.length, targetCount);
             fpbSnapshot = framesPerBar;
+            detFpbSnapshot = liveDetailFpb;
             // Advance count & playhead cleanly right away so live frames don't smear silence
             for (int i = count; i < endBucket; i++) {
                 history[i] = 0f;
@@ -1558,11 +1586,11 @@ public class WaveformView extends View {
                 float[] gapPeaks = new float[Math.max(1, fillBuckets)];
 
                 // Also populate the trailing high-res liveDetail window (last ~20s)
-                long detailSpanFrames = Math.round((LIVE_DETAIL_CAP / 2) * LIVE_DETAIL_FPB);
+                long detailSpanFrames = Math.round((LIVE_DETAIL_CAP / 2) * detFpbSnapshot);
                 long detailStart = Math.max(readStart, readEnd - detailSpanFrames);
                 int detailSlots = (int) Math.max(1,
                         Math.min(LIVE_DETAIL_CAP - 64,
-                                Math.ceil((readEnd - detailStart) / LIVE_DETAIL_FPB)));
+                                Math.ceil((readEnd - detailStart) / detFpbSnapshot)));
                 float[] detailPeaks = new float[detailSlots];
 
                 int framesPerRead = Math.max(1, 262144 / (4 * ch));
@@ -1592,7 +1620,7 @@ public class WaveformView extends View {
                             gapPeaks[gb] = pk;
                         }
                         if (absF >= detailStart) {
-                            int ds = (int) ((absF - detailStart) / LIVE_DETAIL_FPB);
+                            int ds = (int) ((absF - detailStart) / detFpbSnapshot);
                             if (ds >= 0 && ds < detailSlots && pk > detailPeaks[ds]) {
                                 detailPeaks[ds] = pk;
                             }
@@ -1611,7 +1639,7 @@ public class WaveformView extends View {
                             history = nextHist;
                         }
                     }
-                    if (detailSlots > 0 && liveDetailCurFrame <= readEnd + Math.round(LIVE_DETAIL_FPB * 80)) {
+                    if (detailSlots > 0 && liveDetailCurFrame <= readEnd + Math.round(detFpbSnapshot * 80)) {
                         // Prepend backfilled detail peaks cleanly behind any newly pushed live frames
                         int liveExtra = (liveDetailCount > 0 && liveDetailBaseFrame >= readEnd)
                                 ? Math.min(liveDetailCount, LIVE_DETAIL_CAP - detailSlots)
@@ -1654,9 +1682,9 @@ public class WaveformView extends View {
     /** Calibrates the bucket frame density when a session is loaded or Replace begins. */
     public synchronized void syncFramesPerBar(long totalFrames) {
         if (count > 0 && totalFrames > 0) {
-            framesPerBar = Math.max(240f, totalFrames / (float) count);
+            framesPerBar = Math.max(minFpb(sampleRate), totalFrames / (float) count);
         } else {
-            framesPerBar = 2400f;
+            framesPerBar = defaultFpb(sampleRate);
         }
     }
 
@@ -1773,7 +1801,7 @@ public class WaveformView extends View {
         lastMorphPeak = 0f;
         morphAlpha = 0f;
         replacingInPlace = false;
-        framesPerBar = 2400f;
+        framesPerBar = defaultFpb(sampleRate);
         invalidate();
     }
 
@@ -1815,17 +1843,27 @@ public class WaveformView extends View {
             long payload = RecordingEngine.payloadBytesOf(raw);
             FormatConverter.WavInfo info = FormatConverter.readFloatWav(raw);
             long totalFrames = payload / 4 / Math.max(1, info.channels);
+            int wavSr = info.sampleRate > 0 ? info.sampleRate : RecordingEngine.DEFAULT_SAMPLE_RATE;
+            int fpb20 = Math.max(1, wavSr / 20);
             int buckets20Hz = (int) Math.max(2,
-                    Math.min(MAX_HISTORY, (totalFrames + 1200) / 2400));
+                    Math.min(MAX_HISTORY, (totalFrames + (fpb20 / 2)) / fpb20));
             float[] peaks = loadPeaksExactBuckets(raw, buckets20Hz);
             if (peaks.length == 0) return;
-            applyFullPeaksImmediate(peaks, totalFrames);
+            applyFullPeaksImmediate(peaks, totalFrames, wavSr);
         } catch (Exception ignored) {}
     }
 
     void applyFullPeaksImmediate(float[] peaks, long totalFrames) {
+        applyFullPeaksImmediate(peaks, totalFrames, this.sampleRate);
+    }
+
+    void applyFullPeaksImmediate(float[] peaks, long totalFrames, int sr) {
         if (peaks == null || peaks.length == 0) return;
         synchronized (WaveformView.this) {
+            if (sr > 0) {
+                this.sampleRate = sr;
+                this.liveDetailFpb = sr / 40f;
+            }
             clearLiveDetailLocked();
             dropFxBaseLocked();
             if (history.length < peaks.length) {
@@ -1836,7 +1874,8 @@ public class WaveformView extends View {
             count = Math.min(peaks.length, history.length);
             System.arraycopy(peaks, 0, history, 0, count);
             framesPerBar = totalFrames > 0
-                    ? Math.max(240f, totalFrames / (float) count) : 2400f;
+                    ? Math.max(minFpb(sampleRate), totalFrames / (float) count)
+                    : defaultFpb(sampleRate);
             playheadIndex = count;
             playheadPos = count;
             selectionActive = false;
@@ -1852,8 +1891,10 @@ public class WaveformView extends View {
             long payload = RecordingEngine.payloadBytesOf(raw);
             FormatConverter.WavInfo info = FormatConverter.readFloatWav(raw);
             long totalFrames = payload / 4 / Math.max(1, info.channels);
+            int wavSr = info.sampleRate > 0 ? info.sampleRate : RecordingEngine.DEFAULT_SAMPLE_RATE;
+            int fpb20 = Math.max(1, wavSr / 20);
             int buckets20Hz = (int) Math.max(2,
-                    Math.min(MAX_HISTORY, (totalFrames + 1200) / 2400));
+                    Math.min(MAX_HISTORY, (totalFrames + (fpb20 / 2)) / fpb20));
             return loadPeaksExactBuckets(raw, buckets20Hz);
         } catch (Exception e) {
             return new float[0];
@@ -1869,27 +1910,29 @@ public class WaveformView extends View {
                 long payload = RecordingEngine.payloadBytesOf(raw);
                 FormatConverter.WavInfo info = FormatConverter.readFloatWav(raw);
                 long totalFrames = payload / 4 / Math.max(1, info.channels);
+                int wavSr = info.sampleRate > 0 ? info.sampleRate : RecordingEngine.DEFAULT_SAMPLE_RATE;
+                int fpb20 = Math.max(1, wavSr / 20);
                 int buckets20Hz = (int) Math.max(8,
-                        Math.min(MAX_HISTORY, (totalFrames + 1200) / 2400));
+                        Math.min(MAX_HISTORY, (totalFrames + (fpb20 / 2)) / fpb20));
                 float[] sidecar = readPeaksSidecar(raw, buckets20Hz);
                 if (sidecar != null && sidecar.length > 0) {
                     putCachedPeaks(raw, buckets20Hz, sidecar);
                     if (waveLoadGen.get() == myGen) {
-                        applyLoadedPeaks(sidecar, totalFrames, onLoaded, myGen);
+                        applyLoadedPeaks(sidecar, totalFrames, onLoaded, myGen, wavSr);
                     }
                     return;
                 }
                 float[] cached = getCachedPeaks(raw, buckets20Hz);
                 if (cached != null && cached.length > 0) {
                     if (waveLoadGen.get() == myGen) {
-                        applyLoadedPeaks(cached, totalFrames, onLoaded, myGen);
+                        applyLoadedPeaks(cached, totalFrames, onLoaded, myGen, wavSr);
                     }
                     return;
                 }
                 if (totalFrames > COARSE_PREVIEW_MIN_FRAMES) {
                     float[] coarse = loadPeaksCoarseFast(raw, buckets20Hz);
                     if (waveLoadGen.get() != myGen) return;
-                    if (coarse.length > 0 && !applyLoadedPeaks(coarse, totalFrames, onLoaded, myGen)) {
+                    if (coarse.length > 0 && !applyLoadedPeaks(coarse, totalFrames, onLoaded, myGen, wavSr)) {
                         return;
                     }
                     float[] exact = loadPeaksExactBuckets(raw, buckets20Hz, waveLoadGen, myGen);
@@ -1900,7 +1943,7 @@ public class WaveformView extends View {
                 }
                 float[] peaks = loadPeaksExactBuckets(raw, buckets20Hz, waveLoadGen, myGen);
                 if (peaks == null || peaks.length == 0 || waveLoadGen.get() != myGen) return;
-                applyLoadedPeaks(peaks, totalFrames, onLoaded, myGen);
+                applyLoadedPeaks(peaks, totalFrames, onLoaded, myGen, wavSr);
             } catch (Exception ignored) {}
         }, "takeone-wave-load").start();
     }
@@ -1914,27 +1957,29 @@ public class WaveformView extends View {
                 long payload = RecordingEngine.payloadBytesOf(raw);
                 FormatConverter.WavInfo info = FormatConverter.readFloatWav(raw);
                 long totalFrames = payload / 4 / Math.max(1, info.channels);
+                int wavSr = info.sampleRate > 0 ? info.sampleRate : RecordingEngine.DEFAULT_SAMPLE_RATE;
+                int fpb20 = Math.max(1, wavSr / 20);
                 int buckets20Hz = (int) Math.max(8,
-                        Math.min(MAX_HISTORY, (totalFrames + 1200) / 2400));
+                        Math.min(MAX_HISTORY, (totalFrames + (fpb20 / 2)) / fpb20));
                 float[] sidecar = readPeaksSidecar(raw, buckets20Hz);
                 if (sidecar != null && sidecar.length > 0) {
                     putCachedPeaks(raw, buckets20Hz, sidecar);
                     if (waveLoadGen.get() == myGen) {
-                        applyTwentyHzPeaks(sidecar, totalFrames, onLoaded, myGen);
+                        applyTwentyHzPeaks(sidecar, totalFrames, onLoaded, myGen, wavSr);
                     }
                     return;
                 }
                 float[] cached = getCachedPeaks(raw, buckets20Hz);
                 if (cached != null && cached.length > 0) {
                     if (waveLoadGen.get() == myGen) {
-                        applyTwentyHzPeaks(cached, totalFrames, onLoaded, myGen);
+                        applyTwentyHzPeaks(cached, totalFrames, onLoaded, myGen, wavSr);
                     }
                     return;
                 }
                 if (totalFrames > COARSE_PREVIEW_MIN_FRAMES) {
                     float[] coarse = loadPeaksCoarseFast(raw, buckets20Hz);
                     if (waveLoadGen.get() != myGen) return;
-                    if (coarse.length > 0 && !applyTwentyHzPeaks(coarse, totalFrames, onLoaded, myGen)) {
+                    if (coarse.length > 0 && !applyTwentyHzPeaks(coarse, totalFrames, onLoaded, myGen, wavSr)) {
                         return;
                     }
                     float[] exact = loadPeaksExactBuckets(raw, buckets20Hz, waveLoadGen, myGen);
@@ -1945,15 +1990,19 @@ public class WaveformView extends View {
                 }
                 float[] peaks = loadPeaksExactBuckets(raw, buckets20Hz, waveLoadGen, myGen);
                 if (peaks == null || peaks.length == 0 || waveLoadGen.get() != myGen) return;
-                applyTwentyHzPeaks(peaks, totalFrames, onLoaded, myGen);
+                applyTwentyHzPeaks(peaks, totalFrames, onLoaded, myGen, wavSr);
             } catch (Exception ignored) {}
         }, "takeone-wave-load-20hz").start();
     }
 
     private boolean applyTwentyHzPeaks(float[] peaks, long totalFrames, Runnable onLoaded,
-                                       long expectedGen) {
+                                       long expectedGen, int sr) {
         synchronized (WaveformView.this) {
             if (waveLoadGen.get() != expectedGen) return false;
+            if (sr > 0) {
+                this.sampleRate = sr;
+                this.liveDetailFpb = sr / 40f;
+            }
             clearLiveDetailLocked();
             dropFxBaseLocked();
             int nextCap = history.length < peaks.length
@@ -1964,8 +2013,8 @@ public class WaveformView extends View {
             System.arraycopy(peaks, 0, nextHist, 0, count);
             history = nextHist;
             framesPerBar = totalFrames > 0
-                    ? Math.max(240f, totalFrames / (float) Math.max(1, count))
-                    : 2400f;
+                    ? Math.max(minFpb(sampleRate), totalFrames / (float) Math.max(1, count))
+                    : defaultFpb(sampleRate);
             playheadIndex = count;
             playheadPos = count;
             zoom = Math.max(minimumZoom(), Math.min(zoom,
@@ -2112,7 +2161,7 @@ public class WaveformView extends View {
             }
             putCachedPeaks(wav, buckets, peaks);
             writePeaksSidecar(wav, peaks, peaks.length,
-                    totalFrames > 0 ? Math.max(240f, totalFrames / (float) Math.max(1, peaks.length)) : 2400f,
+                    totalFrames > 0 ? Math.max(minFpb(h.sampleRate), totalFrames / (float) Math.max(1, peaks.length)) : defaultFpb(h.sampleRate),
                     totalFrames);
             return peaks;
         }
@@ -2178,9 +2227,13 @@ public class WaveformView extends View {
     }
 
     private boolean applyLoadedPeaks(float[] peaks, long totalFrames, Runnable onLoaded,
-                                     long expectedGen) {
+                                     long expectedGen, int sr) {
         synchronized (WaveformView.this) {
             if (waveLoadGen.get() != expectedGen) return false;
+            if (sr > 0) {
+                this.sampleRate = sr;
+                this.liveDetailFpb = sr / 40f;
+            }
             dropFxBaseLocked();
             int n = Math.min(peaks.length, MAX_HISTORY);
             int livePushed = count;
@@ -2207,8 +2260,8 @@ public class WaveformView extends View {
             playheadPos = count;
             // Scale framesPerBar to actual take duration when capped at MAX_HISTORY:
             framesPerBar = totalFrames > 0
-                    ? Math.max(240f, totalFrames / (float) Math.max(1, n))
-                    : 2400f;
+                    ? Math.max(minFpb(sampleRate), totalFrames / (float) Math.max(1, n))
+                    : defaultFpb(sampleRate);
             zoom = Math.max(minimumZoom(), Math.min(zoom,
                     ZOOM_STEPS[ZOOM_STEPS.length - 1]));
         }
@@ -2535,6 +2588,7 @@ public class WaveformView extends View {
         final int detCount;
         final long detBaseFrame;
         final float curFpb;
+        final float detFpb;
         synchronized (this) {
             hist = history;
             n = Math.min(count, hist != null ? hist.length : 0);
@@ -2544,7 +2598,8 @@ public class WaveformView extends View {
             detCount = (!repInPlace && !hasReplaceTail && !fxRegionActive)
                     ? Math.min(liveDetailCount, det != null ? det.length : 0) : 0;
             detBaseFrame = liveDetailBaseFrame;
-            curFpb = framesPerBar > 0f ? framesPerBar : 2400f;
+            curFpb = framesPerBar > 0f ? framesPerBar : defaultFpb(sampleRate);
+            detFpb = liveDetailFpb;
             isLive = live;
             pIdx = playheadIndex;
             headPos = (playheadPos >= 0f && playheadPos <= n)
@@ -2562,7 +2617,7 @@ public class WaveformView extends View {
             fxS = fxRegionStartFrac;
             fxE = fxRegionEndFrac;
         }
-        final long detEndFrame = detBaseFrame + Math.round(detCount * LIVE_DETAIL_FPB);
+        final long detEndFrame = detBaseFrame + Math.round(detCount * detFpb);
 
         // Constant high concentration of bars on screen regardless of zoom:
         // Exactly SCREEN_BARS (300) bars fit across the full width `w`
@@ -2625,10 +2680,10 @@ public class WaveformView extends View {
                         float hv = hist[idx];
                         if (hv > v) v = hv;
                     }
-                } else if (detCount > 1 && curFpb > LIVE_DETAIL_FPB * 1.1f) {
+                } else if (detCount > 1 && curFpb > detFpb * 1.1f) {
                     float barFrame = barCenterBucket * curFpb;
                     if (barFrame >= detBaseFrame && barFrame < detEndFrame) {
-                        float dPos = (barFrame - detBaseFrame) / LIVE_DETAIL_FPB;
+                        float dPos = (barFrame - detBaseFrame) / detFpb;
                         int d0 = Math.max(0, Math.min(detCount - 1, (int) Math.floor(dPos)));
                         int d1 = Math.min(detCount - 1, d0 + 1);
                         float frac = dPos - d0;
@@ -2753,9 +2808,9 @@ public class WaveformView extends View {
         canvas.drawRect(inset, inset, w - inset, h - inset, focusRingPaint);
     }
 
-    private static String formatA11ySeconds(float bucketPos, float fpb) {
+    private String formatA11ySeconds(float bucketPos, float fpb) {
         long ms = Math.max(0L, Math.round(
-                bucketPos * Math.max(1f, fpb) * 1000.0 / RecordingEngine.SAMPLE_RATE));
+                bucketPos * Math.max(1f, fpb) * 1000.0 / Math.max(1, sampleRate)));
         long totalSec = ms / 1000L;
         long mins = totalSec / 60L;
         long secs = totalSec % 60L;
@@ -2795,7 +2850,7 @@ public class WaveformView extends View {
         float frac;
         synchronized (this) {
             if (live || count <= 0) return false;
-            float oneSecBuckets = RecordingEngine.SAMPLE_RATE / Math.max(1f, framesPerBar);
+            float oneSecBuckets = Math.max(1, sampleRate) / Math.max(1f, framesPerBar);
             float fivePctBuckets = count * 0.05f;
             float step = Math.max(1f, Math.max(fivePctBuckets, oneSecBuckets));
             float next = clampPlayheadToFxLocked(playheadPos + direction * step);

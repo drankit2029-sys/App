@@ -40,19 +40,28 @@ public final class RawFloatPlayer {
 
     private static final Object WARM_LOCK = new Object();
     private static AudioTrack warmTrack;
+    private static int warmSampleRate;
     private static int warmChannels;
     private static volatile boolean warmingSpeaker;
     private static int warmGeneration = 0;
 
     /**
+     * Pre-warms the hardware speaker sink at the default session sample rate.
+     */
+    public static void warmUpSpeaker(final int channels) {
+        warmUpSpeaker(RecordingEngine.DEFAULT_SAMPLE_RATE, channels);
+    }
+
+    /**
      * Pre-warms the hardware speaker sink on a background thread when the user
      * starts scrolling the waveform so pressing Resume/Preview plays immediately.
      */
-    public static void warmUpSpeaker(final int channels) {
+    public static void warmUpSpeaker(final int sampleRate, final int channels) {
+        final int sr = sampleRate > 0 ? sampleRate : RecordingEngine.DEFAULT_SAMPLE_RATE;
         final int ch = channels == 1 ? 1 : 2;
         final int myGen;
         synchronized (WARM_LOCK) {
-            if (warmTrack != null && warmChannels == ch
+            if (warmTrack != null && warmSampleRate == sr && warmChannels == ch
                     && warmTrack.getState() == AudioTrack.STATE_INITIALIZED) {
                 return;
             }
@@ -63,7 +72,8 @@ public final class RawFloatPlayer {
         new Thread(() -> {
             AudioTrack built = null;
             try {
-                built = createLowLatencyTrack(ch, 32768);
+                int desiredBytes = Math.max(32768, (int) ((long) sr * ch * 4L / 10L));
+                built = createLowLatencyTrack(sr, ch, desiredBytes);
                 if (built.getState() == AudioTrack.STATE_INITIALIZED) {
                     built.play();
                     float[] silence = new float[128 * ch];
@@ -91,6 +101,7 @@ public final class RawFloatPlayer {
                         try { warmTrack.release(); } catch (Throwable ignored) {}
                     }
                     warmTrack = built;
+                    warmSampleRate = sr;
                     warmChannels = ch;
                 }
             }
@@ -104,28 +115,31 @@ public final class RawFloatPlayer {
                 try { warmTrack.stop(); } catch (Throwable ignored) {}
                 try { warmTrack.release(); } catch (Throwable ignored) {}
                 warmTrack = null;
+                warmSampleRate = 0;
             }
         }
     }
 
-    private static AudioTrack obtainTrack(int channels, int desiredBytes) {
+    private static AudioTrack obtainTrack(int sampleRate, int channels, int desiredBytes) {
         synchronized (WARM_LOCK) {
-            if (warmTrack != null && warmChannels == channels
+            if (warmTrack != null && warmSampleRate == sampleRate && warmChannels == channels
                     && warmTrack.getState() == AudioTrack.STATE_INITIALIZED) {
                 AudioTrack t = warmTrack;
                 warmTrack = null;
+                warmSampleRate = 0;
                 return t;
             }
         }
-        return createLowLatencyTrack(channels, desiredBytes);
+        return createLowLatencyTrack(sampleRate, channels, desiredBytes);
     }
 
-    private static AudioTrack createLowLatencyTrack(int channels, int desiredBytes) {
+    private static AudioTrack createLowLatencyTrack(int sampleRate, int channels, int desiredBytes) {
         return HardwareApiManager.get().createLowLatencyAudioTrack(
-                RecordingEngine.SAMPLE_RATE, channels, desiredBytes);
+                sampleRate, channels, desiredBytes);
     }
 
     private final File file;
+    private final int sampleRate;
     private final int channels;
     private final long dataStart;
     private final long totalFrames;
@@ -164,6 +178,7 @@ public final class RawFloatPlayer {
             throw new IllegalStateException("bad channels");
         }
         this.file = file;
+        this.sampleRate = info.sampleRate > 0 ? info.sampleRate : RecordingEngine.DEFAULT_SAMPLE_RATE;
         this.channels = info.channels;
         this.dataStart = info.dataStart;
         this.totalFrames = info.dataBytes / 4 / info.channels;
@@ -172,7 +187,7 @@ public final class RawFloatPlayer {
     }
 
     public long durationMs() {
-        return totalFrames * 1000L / RecordingEngine.SAMPLE_RATE;
+        return totalFrames * 1000L / this.sampleRate;
     }
 
     public void play() {
@@ -275,7 +290,7 @@ public final class RawFloatPlayer {
                     }
                     long elapsed = SystemClock.elapsedRealtime() - playStartedRealtimeMs;
                     if (elapsed > 160L && framePos > startFramePos) {
-                        long headFrames = elapsed * RecordingEngine.SAMPLE_RATE / 1000L;
+                        long headFrames = elapsed * this.sampleRate / 1000L;
                         long sim = mapPlaybackHead(headFrames, limit);
                         if (sim > maxReportedFrame) maxReportedFrame = sim;
                         return maxReportedFrame;
@@ -288,11 +303,11 @@ public final class RawFloatPlayer {
     }
 
     public long positionMs() {
-        return positionFrames() * 1000L / RecordingEngine.SAMPLE_RATE;
+        return positionFrames() * 1000L / this.sampleRate;
     }
 
     public void seekToMs(long ms) {
-        long f = ms * RecordingEngine.SAMPLE_RATE / 1000L;
+        long f = ms * this.sampleRate / 1000L;
         Thread toJoin;
         synchronized (this) {
             boolean wasPlaying = thread != null && !paused;
@@ -384,8 +399,9 @@ public final class RawFloatPlayer {
             long limitFrame = (stopAtFrame > 0 && stopAtFrame <= totalFrames)
                     ? stopAtFrame : totalFrames;
             long framesToPlay = Math.max(1L, limitFrame - startFramePos);
-            int spanBytes = (int) Math.min(32768L, framesToPlay * channels * 4L);
-            track = obtainTrack(channels, spanBytes);
+            int spanBytes = (int) Math.min((long) sampleRate * channels * 4L / 10L,
+                    framesToPlay * channels * 4L);
+            track = obtainTrack(sampleRate, channels, spanBytes);
             if (track.getState() != AudioTrack.STATE_INITIALIZED) return;
             r = new RandomAccessFile(file, "r");
             float[] buf = new float[1024 * channels];
@@ -396,18 +412,13 @@ public final class RawFloatPlayer {
             boolean trackStarted = false;
             long writtenFrames = 0;
             DspChain preChain = this.dspChain;
-            int fileSr = RecordingEngine.SAMPLE_RATE;
-            try {
-                Dsp.WavHeader wh = Dsp.parseWavHeader(r);
-                if (wh.sampleRate > 0) fileSr = wh.sampleRate;
-            } catch (Exception ignored) {}
             int primedLatency = 0;
             if (preChain != null && preChain.isActive()) {
                 try {
-                    preChain.setSampleRate(fileSr);
+                    preChain.setSampleRate(this.sampleRate);
                     preChain.reset();
                     preChain.prepareOffline(file, startFramePos, limitFrame,
-                            fileSr, channels);
+                            this.sampleRate, channels);
                     // Prime algorithmic latency (e.g. STFT hop or FIR group delay)
                     // so live playback does not emit initial zero-padded silence.
                     if (preChain.offlineProcessors().isEmpty()) {
@@ -450,7 +461,7 @@ public final class RawFloatPlayer {
                 try {
                     long renderedFrames = preChain.renderRegionToFile(
                             file, startFramePos, limitFrame,
-                            fileSr, offlineTmp);
+                            this.sampleRate, offlineTmp);
                     if (renderedFrames > 0 && offlineTmp.exists()) {
                         synchronized (this) {
                             if (isCancelled(gen)) return;
@@ -474,7 +485,7 @@ public final class RawFloatPlayer {
                                 fb.clear();
                                 fb.limit(totalSamples);
                                 fb.get(buf, 0, totalSamples);
-                                FxTelemetry.push(buf, want, channels);
+                                FxTelemetry.push(buf, want, channels, this.sampleRate);
                                 float chunkPeak = HardwareApiManager.get()
                                         .computeChunkPeak(buf, totalSamples);
                                 this.level = Math.min(1f, chunkPeak);
@@ -538,7 +549,7 @@ public final class RawFloatPlayer {
                 if (chain != null && chain.isActive()) {
                     chain.processInPlace(buf, want);
                 }
-                FxTelemetry.push(buf, want, channels);
+                FxTelemetry.push(buf, want, channels, this.sampleRate);
                 // Compute post-FX peak level for the dBFS meter during preview!
                 float chunkPeak = 0f;
                 int totalSamples = want * channels;
@@ -562,7 +573,7 @@ public final class RawFloatPlayer {
             if (!isCancelled(gen) && framePos >= limitFrame && writtenFrames > 0) {
                 long drainStart = SystemClock.elapsedRealtime();
                 long maxDrainMs = Math.min(1500L,
-                        (writtenFrames * 1000L / RecordingEngine.SAMPLE_RATE) + 350L);
+                        (writtenFrames * 1000L / this.sampleRate) + 350L);
                 long lastHead = -1;
                 long lastAdvanceAt = drainStart;
                 while (!isCancelled(gen)) {

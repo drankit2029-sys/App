@@ -297,6 +297,7 @@ public class MainActivity extends AppCompatActivity {
         ProEntitlementManager proMgr = ProEntitlementManager.get(this);
         proMgr.addListener(proEntitlementListener);
         proMgr.preloadAsync(this, this, null);
+        AudioInputCatalog.get(this);
         TakesRepository.init(this);
         TakesRepository.onReady(() -> {
             if (!recoveryChecked) {
@@ -500,6 +501,7 @@ public class MainActivity extends AppCompatActivity {
         updateBackCallbackEnabled();
         AdMobManager.get(this).setStudioActive(inStudio);
         ProEntitlementManager.get(this).onActivityResumed(this);
+        AudioInputCatalog.get(this).refresh();
         AdMobManager.get(this).onMainActivityResumed(this, inStudio);
         syncFabWithEngine();
         if (splitController != null) {
@@ -666,7 +668,7 @@ public class MainActivity extends AppCompatActivity {
         }
         RecordingEngine engine = RecordingEngine.get();
         if (engine.hasSession()) {
-            if (engine.state == RecordingEngine.State.RECORDING
+            if (engine.isStartingOrRecording()
                     || engine.state == RecordingEngine.State.PAUSED) {
                 Toast.makeText(this, getString(R.string.err_stop_recording_first),
                         Toast.LENGTH_SHORT).show();
@@ -1256,10 +1258,10 @@ public class MainActivity extends AppCompatActivity {
     public void syncFabWithEngine() {
         ensureTransportBarVisibility();
         RecordingEngine e = RecordingEngine.get();
+        boolean rec = e.isStartingOrRecording();
         boolean active = inStudio && e.hasSession()
-                && (e.state == RecordingEngine.State.RECORDING
-                || e.state == RecordingEngine.State.PAUSED);
-        boolean paused = e.state == RecordingEngine.State.PAUSED;
+                && (rec || e.state == RecordingEngine.State.PAUSED);
+        boolean paused = !rec && e.state == RecordingEngine.State.PAUSED;
         if (active) {
             morphFabIcon(paused ? R.drawable.ic_play : R.drawable.ic_pause);
             setStopVisible(true);

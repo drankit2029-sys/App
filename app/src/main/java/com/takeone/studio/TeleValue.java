@@ -987,9 +987,9 @@ public class TeleValue extends LinearLayout {
                     setLiveValue(dragStartValue + delta * s);
                     return true;
                 }
-                float dxScrub = (getLayoutDirection() == View.LAYOUT_DIRECTION_RTL)
+                float scrubDx = (getLayoutDirection() == View.LAYOUT_DIRECTION_RTL)
                         ? (dragStartPos - x) : (x - dragStartPos);
-                int delta = (int) Math.round(dxScrub / dp(getContext(), 7));
+                int delta = (int) Math.round(scrubDx / dp(getContext(), 7));
                 scrubTo(dragStartValue, delta);
                 return true;
             }

@@ -498,7 +498,7 @@ public class ConversionService extends Service {
      */
     private static boolean recordingInProgress() {
         try {
-            return RecordingEngine.get().state == RecordingEngine.State.RECORDING;
+            return RecordingEngine.get().isStartingOrRecording();
         } catch (Throwable ignored) {
             return false;
         }
@@ -1112,7 +1112,7 @@ public class ConversionService extends Service {
             if (raw != null && raw.exists()) {
                 try {
                     RecordingEngine.writePendingMarker(raw, job.title,
-                            job.channels);
+                            job.channels, job.sampleRate);
                 } catch (Exception markerError) {
                     CrashLog.breadcrumb(app,
                             "pending re-arm failed: " + markerError);

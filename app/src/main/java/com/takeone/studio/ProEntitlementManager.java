@@ -673,7 +673,7 @@ public final class ProEntitlementManager {
         boolean audioPlaybackActive = adMob != null && adMob.isAudioPlaybackActive();
         boolean studioActive = adMob != null && adMob.isStudioActive();
         RecordingEngine recEngine = RecordingEngine.get();
-        boolean recordingOrSessionActive = recEngine.state == RecordingEngine.State.RECORDING
+        boolean recordingOrSessionActive = recEngine.isStartingOrRecording()
                 || recEngine.hasSession();
         if (adOrUmpShowing || modalShowing || recordingOrSessionActive
                 || audioPlaybackActive || studioActive) {

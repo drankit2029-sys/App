@@ -694,7 +694,7 @@ public final class EditEngine {
         try (RandomAccessFile raf = new RandomAccessFile(raw, "r")) {
             if (snap) {
                 tailStartFrame = Dsp.snapToZeroCrossing(raf, info.dataStart, ch,
-                        tailStartFrame, totalFrames, Dsp.CROSSFADE_FRAMES);
+                        tailStartFrame, totalFrames, Dsp.crossfadeFrameCount(info.sampleRate));
             }
             long tailFrames = Math.max(0, totalFrames - tailStartFrame);
             long frameBytes = ch * 4L;
@@ -821,7 +821,7 @@ public final class EditEngine {
                 try (RandomAccessFile src = new RandomAccessFile(raw, "r");
                      RandomAccessFile traf = new RandomAccessFile(savedTail, "r");
                      RandomAccessFile out = new RandomAccessFile(tmp, "rw")) {
-                    int fade = (int) Math.min(Dsp.CROSSFADE_FRAMES,
+                    int fade = (int) Math.min(Dsp.crossfadeFrameCount(rawInfo.sampleRate),
                             Math.min(replaceEndFrame, tailTotalFrames));
                     long prefixBytes = (replaceEndFrame - fade) * frameBytes;
                     out.setLength(0);
@@ -873,8 +873,8 @@ public final class EditEngine {
 
     /**
      * Splices a newly recorded replacement session file (`repWav`) into
-     * `[selStartFrame, selEndFrame)` of `parentRaw` with 240-frame (5 ms)
-     * raised-cosine crossfades at both splice boundaries.
+     * `[selStartFrame, selEndFrame)` of `parentRaw` with rate-scaled 5 ms
+     * ({@link Dsp#crossfadeFrameCount}) raised-cosine crossfades at both splice boundaries.
      */
     public static long spliceReplacementFile(File parentRaw, long selStartFrame,
                                              long selEndFrame, File repWav,
@@ -885,6 +885,10 @@ public final class EditEngine {
         if (rInfo.channels != pInfo.channels) {
             throw new IOException("replacement channel mismatch: parent="
                     + pInfo.channels + " rep=" + rInfo.channels);
+        }
+        if (rInfo.sampleRate != pInfo.sampleRate) {
+            throw new IOException("replacement sample rate mismatch: parent="
+                    + pInfo.sampleRate + " rep=" + rInfo.sampleRate);
         }
         int ch = pInfo.channels;
         long frameBytes = ch * 4L;
@@ -903,14 +907,15 @@ public final class EditEngine {
             try (RandomAccessFile praf = new RandomAccessFile(parentRaw, "r");
                  RandomAccessFile rraf = new RandomAccessFile(repWav, "r");
                  RandomAccessFile out = new RandomAccessFile(spliceTmp, "rw")) {
+                final int pCrossfade = Dsp.crossfadeFrameCount(pInfo.sampleRate);
                 long tailStartFrame = Dsp.snapToZeroCrossing(praf, pInfo.dataStart, ch,
-                        selEndFrame, pTotalFrames, Dsp.CROSSFADE_FRAMES);
+                        selEndFrame, pTotalFrames, pCrossfade);
                 long tailTotalFrames = Math.max(0L, pTotalFrames - tailStartFrame);
 
                 out.setLength(0);
                 out.write(Dsp.wavFloatHeader(ch, pInfo.sampleRate, 0));
 
-                int fadeIn = (int) Math.min(Dsp.CROSSFADE_FRAMES,
+                int fadeIn = (int) Math.min(pCrossfade,
                         Math.min(selStartFrame, rTotalFrames));
                 long headCopyBytes = (selStartFrame - fadeIn) * frameBytes;
                 byte[] buf = new byte[CHUNK_BYTES];
@@ -949,7 +954,7 @@ public final class EditEngine {
                 long replaceEndFrame = selStartFrame + (copied / frameBytes);
 
                 if (tailTotalFrames > 0) {
-                    int fadeOut = (int) Math.min(Dsp.CROSSFADE_FRAMES,
+                    int fadeOut = (int) Math.min(pCrossfade,
                             Math.min(replaceEndFrame, tailTotalFrames));
                     long writePos = 44L + (replaceEndFrame - fadeOut) * frameBytes;
                     if (fadeOut > 0) {
@@ -988,9 +993,10 @@ public final class EditEngine {
             }
 
             if (undo != null) {
-                long touchStart = Math.max(0L, selStartFrame - Dsp.CROSSFADE_FRAMES);
+                int pCf = Dsp.crossfadeFrameCount(pInfo.sampleRate);
+                long touchStart = Math.max(0L, selStartFrame - pCf);
                 long touchEnd = Math.min(pTotalFrames,
-                        selEndFrame + 2L * Dsp.CROSSFADE_FRAMES);
+                        selEndFrame + 2L * pCf);
                 snapshotRecorded = undo.recordRangeSnapshot(parentRaw,
                         pInfo.dataStart + touchStart * frameBytes,
                         Math.max(0L, (touchEnd - touchStart) * frameBytes));
@@ -1056,7 +1062,9 @@ public final class EditEngine {
         long totalFrames = info.dataBytes / 4 / ch;
         if (startFrame < 0) startFrame = 0;
         if (endFrame > totalFrames) endFrame = totalFrames;
-        if (endFrame - startFrame < 480) {
+        final int minTol = Dsp.endToleranceFrames(info.sampleRate);
+        final int cfFrames = Dsp.crossfadeFrameCount(info.sampleRate);
+        if (endFrame - startFrame < minTol) {
             throw new IllegalArgumentException("selection too short");
         }
 
@@ -1067,11 +1075,11 @@ public final class EditEngine {
             try (RandomAccessFile src = new RandomAccessFile(raw, "r");
                  RandomAccessFile out = new RandomAccessFile(tmp, "rw")) {
                 long snappedStart = Dsp.snapToZeroCrossing(src, info.dataStart, ch,
-                        startFrame, totalFrames, Dsp.CROSSFADE_FRAMES);
+                        startFrame, totalFrames, cfFrames);
                 long snappedEnd = Dsp.snapToZeroCrossing(src, info.dataStart, ch,
-                        endFrame, totalFrames, Dsp.CROSSFADE_FRAMES);
+                        endFrame, totalFrames, cfFrames);
                 if (snappedStart < snappedEnd
-                        && snappedEnd - snappedStart >= 480) {
+                        && snappedEnd - snappedStart >= minTol) {
                     startFrame = snappedStart;
                     endFrame = snappedEnd;
                 }
@@ -1084,7 +1092,7 @@ public final class EditEngine {
                 copyRafBytes(src, info.dataStart + startFrame * frameBytes,
                         out, 44L, keepBytes);
                 // Apply 240-frame (5ms) edge fades to prevent start/end clicks
-                int fadeFrames = (int) Math.min(Dsp.CROSSFADE_FRAMES, keepFrames / 4);
+                int fadeFrames = (int) Math.min(cfFrames, keepFrames / 4);
                 if (fadeFrames > 0) {
                     applyEdgeFade(out, 44L, ch, fadeFrames, true);
                     applyEdgeFade(out, 44L + (keepFrames - fadeFrames) * frameBytes,
@@ -1132,7 +1140,9 @@ public final class EditEngine {
         endFrame = Math.max(startFrame, Math.min(totalFrames, endFrame));
         long delFrames = endFrame - startFrame;
         if (delFrames <= 0) return info.dataBytes;
-        if (delFrames >= totalFrames - 480) {
+        final int minTol = Dsp.endToleranceFrames(info.sampleRate);
+        final int cfFrames = Dsp.crossfadeFrameCount(info.sampleRate);
+        if (delFrames >= totalFrames - minTol) {
             throw new IllegalArgumentException("cannot delete entire take");
         }
 
@@ -1140,18 +1150,18 @@ public final class EditEngine {
         int fade;
         try (RandomAccessFile r = new RandomAccessFile(raw, "r")) {
             long snappedStart = Dsp.snapToZeroCrossing(r, info.dataStart, ch,
-                    startFrame, totalFrames, Dsp.CROSSFADE_FRAMES);
+                    startFrame, totalFrames, cfFrames);
             long snappedEnd = Dsp.snapToZeroCrossing(r, info.dataStart, ch,
-                    endFrame, totalFrames, Dsp.CROSSFADE_FRAMES);
+                    endFrame, totalFrames, cfFrames);
             if (snappedStart < snappedEnd) {
                 startFrame = snappedStart;
                 endFrame = snappedEnd;
             }
             delFrames = endFrame - startFrame;
-            if (delFrames >= totalFrames - 480) {
+            if (delFrames >= totalFrames - minTol) {
                 throw new IllegalArgumentException("cannot delete entire take");
             }
-            fade = (int) Math.min(Dsp.CROSSFADE_FRAMES,
+            fade = (int) Math.min(cfFrames,
                     Math.min(startFrame, totalFrames - endFrame));
         }
 
@@ -1270,7 +1280,7 @@ public final class EditEngine {
             // selection, so no tail frames are pulled backwards.
             long tailFrames = Math.max(0L, totalFrames - endFrame);
 
-            int baseFade = (int) Math.min(Dsp.CROSSFADE_FRAMES,
+            int baseFade = (int) Math.min(Dsp.crossfadeFrameCount(info.sampleRate),
                     Math.min(selFrames / 2, newFrames / 2));
             int headFade = startFrame > 0 ? baseFade : 0;
             int tailFade = endFrame < totalFrames ? baseFade : 0;
@@ -1432,7 +1442,7 @@ public final class EditEngine {
         long touchByteLen = Math.max(0L, (maxTouchedEndFrame - startFrame) * frameBytes);
 
         final int latencyFrames = Math.max(0, chain.getLatencyFrames());
-        int maxFade = (int) Math.min(Dsp.CROSSFADE_FRAMES, selFrames / 2);
+        int maxFade = (int) Math.min(Dsp.crossfadeFrameCount(info.sampleRate), selFrames / 2);
         int headFade = (startFrame > 0) ? maxFade : 0;
         int tailFade = (endFrame < totalFrames) ? maxFade : 0;
 
@@ -1461,7 +1471,7 @@ public final class EditEngine {
                 // Pre-roll warm-up over up to 240 frames before startFrame so
                 // minimum-phase biquad states and envelope followers settle before
                 // the splice.
-                int preRoll = (int) Math.min(Dsp.CROSSFADE_FRAMES, startFrame);
+                int preRoll = (int) Math.min(Dsp.crossfadeFrameCount(info.sampleRate), startFrame);
                 if (preRoll > 0) {
                     float[] warm = readFloatFrames(src,
                             info.dataStart + (startFrame - preRoll) * frameBytes,
@@ -1670,8 +1680,9 @@ public final class EditEngine {
                 long absFrame = pos + f;
                 // 5 ms ramp-in so the tail never steps at the boundary.
                 float ramp = 1f;
-                if (absFrame < tailStart + Dsp.CROSSFADE_FRAMES) {
-                    float u = (absFrame - tailStart) / (float) Dsp.CROSSFADE_FRAMES;
+                int tailCf = Dsp.crossfadeFrameCount(info.sampleRate);
+                if (absFrame < tailStart + tailCf) {
+                    float u = (absFrame - tailStart) / (float) tailCf;
                     ramp = 0.5f * (1f - (float) Math.cos(Math.PI * u));
                 }
                 for (int c = 0; c < ch; c++) {

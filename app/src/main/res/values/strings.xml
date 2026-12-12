@@ -1224,4 +1224,91 @@ After trial: %1$s, then %2$s / year billed unless canceled in Google Play</strin
     <string name="settings_row_restore_sub">Sync existing purchases with Google Play</string>
     <string name="settings_row_restore_checking">Checking Google Play Billing…</string>
     <string name="settings_row_privacy_sub">On-device audio, privacy policy, and ad choices</string>
+
+    <!-- Phase 2: Hardware Mic Switching & Pro Input Routing -->
+    <string name="input_picker_title">Audio Input</string>
+    <string name="input_picker_subtitle">Choose your microphone and pro input routing</string>
+    <string name="input_picker_done">Done</string>
+    <string name="input_section_devices">Available Microphones</string>
+    <string name="input_section_pro_controls">Pro Input Controls</string>
+    <string name="input_active_badge_fmt">%1$s · %2$s kHz</string>
+    <string name="input_active_badge_pro_fmt">%1$s · %2$s · %3$s kHz · 32f</string>
+    <string name="input_default_name">System Default</string>
+    <string name="input_default_sub">Automatic built-in, wired, or Bluetooth routing</string>
+    <string name="input_cat_builtin_primary">Built-in Mic</string>
+    <string name="input_cat_builtin_secondary">Rear / Camcorder Mic</string>
+    <string name="input_cat_wired">Wired Headset / Line</string>
+    <string name="input_cat_short_usb">USB</string>
+    <string name="input_cat_short_ble">BLE</string>
+    <string name="input_cat_short_bt">BT</string>
+    <string name="input_cat_short_wired">Wired</string>
+    <string name="input_cat_usb">USB Audio Interface</string>
+    <string name="input_cat_bt_ble">Bluetooth LE Audio</string>
+    <string name="input_cat_bt_sco">Bluetooth SCO</string>
+    <string name="input_bt_redacted_ble">Bluetooth Mic (BLE Audio)</string>
+    <string name="input_bt_redacted_sco">Bluetooth Mic (SCO)</string>
+    <string name="input_bt_perm_needed">Tap to grant Bluetooth permission</string>
+    <string name="input_pro_badge">PRO</string>
+    <string name="input_locked_while_recording">Input locked while recording</string>
+    <string name="studio_connecting">Connecting…</string>
+    <string name="clip_badge_label">CLIP</string>
+
+    <!-- Sample Rate & Channel Routing -->
+    <string name="input_sample_rate_label">Sample Rate</string>
+    <string name="input_rate_44100">44.1 kHz</string>
+    <string name="input_rate_48000">48 kHz</string>
+    <string name="input_rate_96000">96 kHz</string>
+    <string name="input_rate_locked_hint">Sample rate locked while take has recorded audio</string>
+    <string name="input_channel_locked_hint">Channel routing locked while take has recorded audio</string>
+    <string name="input_channel_mode_label">Channel Routing</string>
+    <string name="input_ch_auto_stereo">Stereo</string>
+    <string name="input_ch_mono_mix">Mono Mix</string>
+    <string name="input_ch_mono_ch1">Ch 1 (Left)</string>
+    <string name="input_ch_mono_ch2">Ch 2 (Right)</string>
+    <string name="input_ch_mono_ch2_unavailable">Channel 2 unavailable on a mono microphone</string>
+
+    <!-- Digital Input Gain Trim & Soft-Clip Guard -->
+    <string name="input_gain_label">Input Gain Trim</string>
+    <string name="input_gain_unity">0.0 dB</string>
+    <string name="input_gain_value_fmt">%1$s dB</string>
+    <string name="input_gain_reset">Reset</string>
+    <string name="input_soft_clip_label">Soft-Clip Guard</string>
+    <string name="input_soft_clip_sub">Smoothly rounds peaks above -0.5 dBFS</string>
+
+    <!-- API 29+ Mic Direction & Field Zoom -->
+    <string name="input_mic_dir_label">Mic Direction</string>
+    <string name="input_mic_dir_auto">Auto</string>
+    <string name="input_mic_dir_front">Front</string>
+    <string name="input_mic_dir_back">Back</string>
+    <string name="input_mic_field_dim_label">Field Zoom</string>
+    <string name="input_mic_field_dim_neutral">Normal</string>
+    <string name="input_mic_field_dim_wide_fmt">Wide (%1$d%%)</string>
+    <string name="input_mic_field_dim_narrow_fmt">Narrow (%1$d%%)</string>
+
+    <!-- Headphone-Guarded Live Monitoring & Unplug Resilience -->
+    <string name="input_live_monitor_label">Live Input Monitoring</string>
+    <string name="input_live_monitor_sub">Low-latency headphone monitoring while recording</string>
+    <string name="input_live_monitor_no_headphones">Connect wired or USB headphones to enable live monitoring</string>
+    <string name="input_live_monitor_usb_warn_title">USB Audio Output Detected</string>
+    <string name="input_live_monitor_usb_warn_msg">Some USB docks or monitors have built-in speakers that can cause acoustic feedback. Enable live monitoring only if you are wearing headphones.</string>
+    <string name="input_live_monitor_usb_warn_confirm">Enable Monitoring</string>
+    <string name="input_live_monitor_killed_banner">Headphones unplugged — live monitoring muted to prevent feedback</string>
+    <string name="input_seamless_fallback_label">Seamless Fallback on Unplug</string>
+    <string name="input_seamless_fallback_sub">Switch to built-in mic without pausing when rates match (otherwise auto-pauses safely)</string>
+
+    <!-- Hot-Plug & Lapsed-Pro Banners -->
+    <string name="input_hotplug_connected_fmt">%1$s connected — switch mic?</string>
+    <string name="input_hotplug_switch_cta">Switch</string>
+    <string name="input_hotplug_paused_fmt">%1$s disconnected — recording safely paused at %2$s. Tap Resume to continue with Built-in Mic.</string>
+    <string name="input_hotplug_switched_fmt">%1$s disconnected — switched to Built-in Mic.</string>
+    <string name="input_lapsed_pro_banner">TakeOne Pro ended — input reset to System Default (48 kHz). Your existing takes stay playable and editable.</string>
+    <string name="input_requested_unavailable_fmt">Requested mic unavailable — recording with %1$s</string>
+    <string name="perm_bt_denied_title">Bluetooth permission turned off</string>
+    <string name="perm_bt_denied_body">Allow Nearby Devices in Android Settings so TakeOne can see and route your Bluetooth microphone.</string>
+    <string name="perm_bt_denied_cta">Open Settings</string>
+    <string name="perm_bt_denied_secondary">Use Built-in Mic</string>
+    <string name="perm_bt_step_1">Tap Open Settings below</string>
+    <string name="perm_bt_step_2">Open Permissions &gt; Nearby devices</string>
+    <string name="perm_bt_step_3">Select Allow, then return to TakeOne</string>
+    <string name="perm_bt_denied_announce">Bluetooth permission is blocked. Open Settings to allow Nearby devices.</string>
 </resources>
