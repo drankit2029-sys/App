@@ -25,8 +25,9 @@ LIBRARY & EXPORT
 PRIVACY FIRST
 • Audio never leaves your device. No cloud uploads, no accounts, and no audio analytics.
   Ads are never shown during recording or playback.
-• 100% free with every Studio tool unlocked — supported by muted,
-  consent-managed ads.
+• All core single-track recording, editing, and mastering tools remain free and
+  supported by muted, consent-managed ads; optional TakeOne Pro removes all ads
+  across Studio & Library and supports ongoing TakeOne development.
 
 Privacy policy: https://drankit2029-sys.github.io/App/privacy-policy.html
 If you have any questions, contact: Noxedus2008@gmail.com

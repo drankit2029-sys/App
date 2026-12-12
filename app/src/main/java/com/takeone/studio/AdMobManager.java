@@ -4,6 +4,7 @@ import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
 import android.animation.ValueAnimator;
 import android.app.Activity;
+import android.app.Dialog;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.net.ConnectivityManager;
@@ -12,10 +13,12 @@ import android.net.NetworkCapabilities;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.DisplayMetrics;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewParent;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.TextView;
@@ -32,6 +35,7 @@ import com.google.android.ump.ConsentRequestParameters;
 import com.google.android.ump.UserMessagingPlatform;
 import com.google.android.ump.ConsentInformation.PrivacyOptionsRequirementStatus;
 import com.google.android.gms.ads.AdSize;
+import com.google.android.gms.ads.AgeRestrictedTreatment;
 import com.google.android.gms.ads.AdView;
 import com.google.android.gms.ads.FullScreenContentCallback;
 import com.google.android.gms.ads.LoadAdError;
@@ -47,6 +51,10 @@ import com.google.android.gms.ads.nativead.AdChoicesView;
 import com.google.android.gms.ads.nativead.NativeAdView;
 
 import java.lang.ref.WeakReference;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.WeakHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
@@ -130,19 +138,137 @@ public final class AdMobManager {
     static final String KEY_AD_COMPLETED_ACTIONS = "ad_completed_actions";
     static final String KEY_LAST_FULLSCREEN_AD_MS = "ad_last_fullscreen_ms";
     static final String KEY_LAST_APP_OPEN_AD_MS = "ad_last_app_open_ms";
+    static final String KEY_LAST_FULLSCREEN_BOOT_COUNT = "ad_last_fullscreen_boot_count";
+    static final String KEY_LAST_APP_OPEN_BOOT_COUNT = "ad_last_app_open_boot_count";
+
+    /** Package-private seam over Google UMP static calls for deterministic unit tests. */
+    interface UmpConsentGateway {
+        interface ConsentFormHandle {
+            void show(@NonNull Activity activity, @NonNull Consumer<Throwable> onDismissed);
+        }
+
+        void requestConsentInfoUpdate(
+                @NonNull Context appContext,
+                @NonNull Activity activity,
+                @NonNull ConsentRequestParameters params,
+                @NonNull Runnable onSuccess,
+                @NonNull Consumer<Throwable> onFailure);
+
+        boolean isConsentFormAvailable(@NonNull Context appContext);
+
+        int getConsentStatus(@NonNull Context appContext);
+
+        boolean canRequestAds(@NonNull Context appContext);
+
+        @NonNull
+        PrivacyOptionsRequirementStatus getPrivacyOptionsRequirementStatus(
+                @NonNull Context appContext);
+
+        void loadConsentForm(
+                @NonNull Context appContext,
+                @NonNull Consumer<ConsentFormHandle> onFormLoaded,
+                @NonNull Consumer<Throwable> onLoadFailure);
+
+        void showPrivacyOptionsForm(
+                @NonNull Activity activity,
+                @NonNull Consumer<Throwable> onDismissed);
+    }
+
+    private static final UmpConsentGateway DEFAULT_UMP_CONSENT_GATEWAY = new UmpConsentGateway() {
+        @Override
+        public void requestConsentInfoUpdate(
+                @NonNull Context appContext,
+                @NonNull Activity activity,
+                @NonNull ConsentRequestParameters params,
+                @NonNull Runnable onSuccess,
+                @NonNull Consumer<Throwable> onFailure) {
+            ConsentInformation consent = UserMessagingPlatform.getConsentInformation(appContext);
+            consent.requestConsentInfoUpdate(
+                    activity,
+                    params,
+                    onSuccess::run,
+                    formError -> onFailure.accept(new RuntimeException(
+                            formError != null ? formError.getMessage() : "UMP consent update failed")));
+        }
+
+        @Override
+        public boolean isConsentFormAvailable(@NonNull Context appContext) {
+            return UserMessagingPlatform.getConsentInformation(appContext).isConsentFormAvailable();
+        }
+
+        @Override
+        public int getConsentStatus(@NonNull Context appContext) {
+            return UserMessagingPlatform.getConsentInformation(appContext).getConsentStatus();
+        }
+
+        @Override
+        public boolean canRequestAds(@NonNull Context appContext) {
+            return UserMessagingPlatform.getConsentInformation(appContext).canRequestAds();
+        }
+
+        @NonNull
+        @Override
+        public PrivacyOptionsRequirementStatus getPrivacyOptionsRequirementStatus(
+                @NonNull Context appContext) {
+            return UserMessagingPlatform.getConsentInformation(appContext)
+                    .getPrivacyOptionsRequirementStatus();
+        }
+
+        @Override
+        public void loadConsentForm(
+                @NonNull Context appContext,
+                @NonNull Consumer<ConsentFormHandle> onFormLoaded,
+                @NonNull Consumer<Throwable> onLoadFailure) {
+            UserMessagingPlatform.loadConsentForm(
+                    appContext,
+                    consentForm -> onFormLoaded.accept((act, onDismissed) ->
+                            consentForm.show(act, formError -> onDismissed.accept(
+                                    formError != null
+                                            ? new RuntimeException(formError.getMessage())
+                                            : null))),
+                    loadError -> onLoadFailure.accept(new RuntimeException(
+                            loadError != null ? loadError.getMessage() : "UMP loadConsentForm failed")));
+        }
+
+        @Override
+        public void showPrivacyOptionsForm(
+                @NonNull Activity activity,
+                @NonNull Consumer<Throwable> onDismissed) {
+            UserMessagingPlatform.showPrivacyOptionsForm(activity, formError ->
+                    onDismissed.accept(formError != null
+                            ? new RuntimeException(formError.getMessage())
+                            : null));
+        }
+    };
+
+    private static final long CONSENT_ERROR_BACKOFF_BASE_MS = 15_000L;
+    private static final long CONSENT_ERROR_BACKOFF_MAX_MS = 5L * 60_000L;
 
     private static volatile AdMobManager instance;
     private static volatile Boolean testOverrideAdsEnabled = null;
+    private static volatile Boolean testOverrideCanRequestAds = null;
 
     private volatile Context appCtx;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private volatile UmpConsentGateway umpConsentGateway = DEFAULT_UMP_CONSENT_GATEWAY;
 
+    private volatile boolean entitlementResolved = false;
+    private volatile boolean proUnlocked = false;
+    private long lastAppliedEntitlementGeneration = -1L;
     private volatile boolean sdkInitialized = false;
     private volatile boolean sdkInitInProgress = false;
+    private boolean consentSessionResolved = false;
+    private long consentErrorBackoffUntilElapsedMs = 0L;
+    private int consentErrorAttempts = 0;
     private final AtomicBoolean mobileAdsInitStarted = new AtomicBoolean(false);
     private volatile boolean umpFormShowing = false;
+    private volatile boolean billingInAppMessageShowing = false;
+    private volatile long billingInAppMessageShownAtElapsedMs = 0L;
     private volatile boolean networkCallbackRegistered = false;
     private volatile boolean audioPlaybackActive = false;
+    private volatile boolean genericAudioPlaybackActive = false;
+    private volatile boolean libraryAudioPlaybackActive = false;
+    private volatile boolean studioAudioPlaybackActive = false;
     private volatile boolean showingFullScreenAd = false;
     private volatile boolean coldStartSeen = false;
     private volatile boolean wasBackgrounded = false;
@@ -151,6 +277,9 @@ public final class AdMobManager {
     private final AtomicInteger adRequestEpoch = new AtomicInteger(0);
     private final AtomicInteger libraryBindEpoch = new AtomicInteger(0);
     private WeakReference<Activity> lastActivityRef;
+    @Nullable private Runnable pendingPostSaveAdRunnable;
+    private static final long APP_OPEN_FOCUS_SETTLE_DELAY_MS = 120L;
+    @Nullable private Runnable pendingAppOpenAdRunnable;
 
     private volatile InterstitialAd cachedInterstitial;
     private volatile long interstitialLoadedAtMs = 0L;
@@ -163,8 +292,8 @@ public final class AdMobManager {
     private NativeAd activeNativeAd;
     private AdView activeBannerAdView;
     private AdView pendingBannerAdView;
-    private boolean libraryAdLoaded = false;
-    private boolean libraryAdLoading = false;
+    private volatile boolean libraryAdLoaded = false;
+    private volatile boolean libraryAdLoading = false;
     private WeakReference<Activity> boundLibraryActivityRef;
     private WeakReference<FrameLayout> boundLibraryContainerRef;
     private boolean boundLibraryHideForUiMode = false;
@@ -205,6 +334,9 @@ public final class AdMobManager {
      * explicitly overridden in {@link #setTestOverrideAdsEnabled(Boolean)}.
      */
     public boolean isAdsEnabled() {
+        if (!entitlementResolved || proUnlocked) {
+            return false;
+        }
         if (testOverrideAdsEnabled != null) {
             return testOverrideAdsEnabled;
         }
@@ -212,6 +344,128 @@ public final class AdMobManager {
             return false;
         }
         return true;
+    }
+
+    public boolean isEntitlementResolved() {
+        return entitlementResolved;
+    }
+
+    public boolean isProUnlocked() {
+        return proUnlocked;
+    }
+
+    @Nullable
+    private Activity resolveLiveActivity(@Nullable Activity candidate) {
+        if (candidate != null && !candidate.isFinishing() && !candidate.isDestroyed()) {
+            return candidate;
+        }
+        Activity last = lastActivityRef != null ? lastActivityRef.get() : null;
+        if (last != null && !last.isFinishing() && !last.isDestroyed()) {
+            return last;
+        }
+        return null;
+    }
+
+    /**
+     * Resolves the cold-start entitlement gate once {@link ProEntitlementManager#preloadAsync}
+     * finishes on a background thread. Keeps UMP/AdMob permanently dormant for Pro users and
+     * dispatches deferred AdMob/UMP initialization + attached Library ad binding on the main
+     * thread for Free users.
+     */
+    public void setEntitlementResolved(boolean isPro, @Nullable Activity activeActivity) {
+        synchronized (this) {
+            long nextGen = nextEntitlementGenerationLocked();
+            if (!applyEntitlementLocked(isPro, nextGen)) {
+                return;
+            }
+        }
+        dispatchDeferredFreeAdInitOnMain(activeActivity);
+    }
+
+    /**
+     * Generation-aware overload of {@link #setEntitlementResolved(boolean, Activity)} that
+     * ignores stale out-of-order updates where {@code generation < lastAppliedEntitlementGeneration}.
+     */
+    public void setEntitlementResolved(boolean isPro, long generation,
+                                       @Nullable Activity activeActivity) {
+        synchronized (this) {
+            if (!applyEntitlementLocked(isPro, generation)) {
+                return;
+            }
+        }
+        dispatchDeferredFreeAdInitOnMain(activeActivity);
+    }
+
+    /**
+     * Updates live Pro entitlement state mid-session.
+     * <ul>
+     *   <li>{@code unlocked == true}: immediately disables ads, unregisters network reconnect,
+     *       cancels any pending post-save interstitial runnable specifically, bumps epochs,
+     *       clears cached full-screen ads, and tears down bound Library ad views.</li>
+     *   <li>{@code unlocked == false}: re-enables ads and marshals {@link #init(Context)} +
+     *       attached Library ad binding onto the main thread using a live Activity guard.</li>
+     * </ul>
+     */
+    public void setProUnlocked(boolean unlocked, @Nullable Activity activeActivity) {
+        synchronized (this) {
+            long nextGen = nextEntitlementGenerationLocked();
+            if (!applyEntitlementLocked(unlocked, nextGen)) {
+                return;
+            }
+        }
+        dispatchDeferredFreeAdInitOnMain(activeActivity);
+    }
+
+    /**
+     * Generation-aware overload of {@link #setProUnlocked(boolean, Activity)} that ignores
+     * stale out-of-order updates where {@code generation < lastAppliedEntitlementGeneration}.
+     */
+    public void setProUnlocked(boolean unlocked, long generation,
+                               @Nullable Activity activeActivity) {
+        synchronized (this) {
+            if (!applyEntitlementLocked(unlocked, generation)) {
+                return;
+            }
+        }
+        dispatchDeferredFreeAdInitOnMain(activeActivity);
+    }
+
+    private long nextEntitlementGenerationLocked() {
+        return lastAppliedEntitlementGeneration == Long.MAX_VALUE
+                ? Long.MAX_VALUE
+                : lastAppliedEntitlementGeneration + 1L;
+    }
+
+    private boolean applyEntitlementLocked(boolean isPro, long generation) {
+        if (generation < lastAppliedEntitlementGeneration) {
+            return false;
+        }
+        this.lastAppliedEntitlementGeneration = generation;
+        this.proUnlocked = isPro;
+        this.entitlementResolved = true;
+        if (isPro) {
+            unregisterNetworkReconnectCallback();
+            clearCachedAds();
+            return false;
+        }
+        return true;
+    }
+
+    private void dispatchDeferredFreeAdInitOnMain(@Nullable Activity activeActivity) {
+        final WeakReference<Activity> candidateRef = activeActivity != null
+                ? new WeakReference<>(activeActivity) : null;
+        mainHandler.post(() -> {
+            if (!isAdsEnabled()) return;
+            Activity liveAct = resolveLiveActivity(
+                    candidateRef != null ? candidateRef.get() : null);
+            if (liveAct == null) return;
+            init(liveAct);
+            FrameLayout container = boundLibraryContainerRef != null
+                    ? boundLibraryContainerRef.get() : null;
+            if (container != null && container.isAttachedToWindow()) {
+                bindLibraryAd(liveAct, container, boundLibraryHideForUiMode);
+            }
+        });
     }
 
     private static boolean isRunningUnderAutomatedTest() {
@@ -257,6 +511,7 @@ public final class AdMobManager {
 
     /** Tears down network listeners and cached ad state. */
     public synchronized void teardown() {
+        lastAppliedEntitlementGeneration = -1L;
         unregisterNetworkReconnectCallback();
         clearCachedAds();
     }
@@ -265,6 +520,11 @@ public final class AdMobManager {
         if (!isAdsEnabled()) {
             unregisterNetworkReconnectCallback();
             return;
+        }
+        synchronized (this) {
+            if (!consentSessionResolved && consentErrorAttempts > 0) {
+                consentErrorBackoffUntilElapsedMs = 0L;
+            }
         }
         if (!sdkInitialized && !sdkInitInProgress) {
             init(appCtx);
@@ -288,38 +548,73 @@ public final class AdMobManager {
      * disrupt microphone capture or audio focus, and preloads background
      * Interstitial and App Open inventory into RAM.
      */
-    public synchronized void init(@NonNull Context context) {
-        this.appCtx = context.getApplicationContext();
-        if (!isAdsEnabled()) {
-            unregisterNetworkReconnectCallback();
-            return;
+    public void init(@NonNull Context context) {
+        final Activity consentAct;
+        final boolean shouldStartConsent;
+        final boolean shouldRetryDeferredSdkInit;
+        synchronized (this) {
+            this.appCtx = context.getApplicationContext();
+            if (!isAdsEnabled()) {
+                unregisterNetworkReconnectCallback();
+                return;
+            }
+            registerNetworkReconnectCallback();
+            if (sdkInitialized) {
+                applyAudioSafeSettings();
+                preloadInterstitial();
+                preloadAppOpenAd();
+                return;
+            }
+            if (sdkInitInProgress) return;
+            Activity candidateAct = context instanceof android.app.Activity
+                    ? (android.app.Activity) context : null;
+            if (candidateAct != null) {
+                lastActivityRef = new WeakReference<>(candidateAct);
+            }
+            Activity preferredAct = candidateAct != null
+                    ? candidateAct
+                    : (boundLibraryActivityRef != null ? boundLibraryActivityRef.get() : null);
+            Activity resolvedAct = resolveLiveActivity(preferredAct);
+            if (shouldSkipConsentInitLocked()) {
+                shouldStartConsent = false;
+                shouldRetryDeferredSdkInit = consentSessionResolved && resolvedAct != null;
+                consentAct = resolvedAct;
+            } else {
+                // UMP needs a resumed Library Activity (never while in Studio or actively recording).
+                if (resolvedAct == null || resolvedAct.isFinishing()
+                        || resolvedAct.isDestroyed()
+                        || !isSafeForConsentAndSdkInit(resolvedAct)) {
+                    sdkInitInProgress = false;
+                    return;
+                }
+                sdkInitInProgress = true;
+                initAttemptsForTesting.incrementAndGet();
+                consentAct = resolvedAct;
+                shouldStartConsent = true;
+                shouldRetryDeferredSdkInit = false;
+            }
         }
-        registerNetworkReconnectCallback();
-        if (sdkInitialized) {
-            applyAudioSafeSettings();
-            preloadInterstitial();
-            preloadAppOpenAd();
-            return;
+        if (shouldStartConsent && consentAct != null) {
+            requestConsentThenInitialize(consentAct);
+        } else if (shouldRetryDeferredSdkInit) {
+            maybeRetryDeferredOrFailedSdkInit(consentAct);
         }
-        if (sdkInitInProgress) return;
-        Activity consentAct = context instanceof android.app.Activity
-                ? (android.app.Activity) context : null;
-        if (consentAct != null) {
-            lastActivityRef = new WeakReference<>(consentAct);
+    }
+
+    private boolean isStudioRecordingOrAudioPlaybackActive() {
+        if (studioActive || audioPlaybackActive) {
+            return true;
         }
-        if (consentAct == null && boundLibraryActivityRef != null) {
-            consentAct = boundLibraryActivityRef.get();
-        }
-        if (consentAct == null && lastActivityRef != null) {
-            consentAct = lastActivityRef.get();
-        }
-        // UMP needs an Activity to present the European or US state form.
-        if (consentAct == null || consentAct.isFinishing()
-                || consentAct.isDestroyed()) {
-            return;
-        }
-        sdkInitInProgress = true;
-        requestConsentThenInitialize(consentAct);
+        try {
+            if (RecordingEngine.get().state == RecordingEngine.State.RECORDING) {
+                return true;
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private boolean isSafeForConsentAndSdkInit(@Nullable Activity act) {
+        return isActivityResumed(act) && !isStudioRecordingOrAudioPlaybackActive();
     }
 
     /**
@@ -329,42 +624,236 @@ public final class AdMobManager {
      * device's region. Ads are only initialised when {@link #canRequestAds()}
      * allows it.
      */
+    private boolean shouldSkipConsentInitLocked() {
+        if (consentSessionResolved) {
+            return true;
+        }
+        return consentErrorBackoffUntilElapsedMs > 0L
+                && SystemClock.elapsedRealtime() < consentErrorBackoffUntilElapsedMs;
+    }
+
+    private synchronized boolean shouldSkipConsentInit() {
+        return shouldSkipConsentInitLocked();
+    }
+
+    private synchronized boolean isConsentSessionResolved() {
+        return consentSessionResolved;
+    }
+
+    /**
+     * Retries a deferred or transiently failed {@code MobileAds.initialize()} once
+     * consent for the current session is already resolved and the app is in a safe
+     * idle state, without re-calling UMP {@code requestConsentInfoUpdate()}.
+     */
+    private boolean maybeRetryDeferredOrFailedSdkInit(@Nullable Activity act) {
+        if (!isAdsEnabled() || sdkInitialized || sdkInitInProgress) {
+            return false;
+        }
+        if (!isConsentSessionResolved()) {
+            return false;
+        }
+        Activity resolvedAct = resolveLiveActivity(act);
+        if (resolvedAct == null || !isSafeForConsentAndSdkInit(resolvedAct)) {
+            return false;
+        }
+        if (!canRequestAds()) {
+            return false;
+        }
+        synchronized (this) {
+            if (!isAdsEnabled() || sdkInitialized || sdkInitInProgress
+                    || !consentSessionResolved) {
+                return false;
+            }
+            sdkInitInProgress = true;
+        }
+        maybeInitAdsSdk(false);
+        return true;
+    }
+
+    private synchronized void markConsentSessionResolved() {
+        consentSessionResolved = true;
+        consentErrorBackoffUntilElapsedMs = 0L;
+        consentErrorAttempts = 0;
+    }
+
+    private synchronized void recordConsentErrorBackoff() {
+        long delayMs = Math.min(
+                CONSENT_ERROR_BACKOFF_MAX_MS,
+                CONSENT_ERROR_BACKOFF_BASE_MS * (1L << Math.min(consentErrorAttempts, 4)));
+        if (consentErrorAttempts < 30) {
+            consentErrorAttempts++;
+        }
+        consentErrorBackoffUntilElapsedMs = SystemClock.elapsedRealtime() + delayMs;
+    }
+
     private void requestConsentThenInitialize(@NonNull Activity activity) {
-        ConsentRequestParameters params = new ConsentRequestParameters.Builder()
-                .setTagForUnderAgeOfConsent(false)
-                .build();
-        ConsentInformation consent = UserMessagingPlatform
-                .getConsentInformation(appCtx);
-        final WeakReference<Activity> actRef = new WeakReference<>(activity);
-        consent.requestConsentInfoUpdate(activity, params, () -> {
-            Activity act = actRef.get();
-            if (act == null || act.isFinishing() || act.isDestroyed()) {
-                sdkInitInProgress = false;
-                return;
-            }
-            final boolean formWasRequired = consent.isConsentFormAvailable()
-                    && consent.getConsentStatus()
-                            == ConsentInformation.ConsentStatus.REQUIRED;
-            if (formWasRequired) {
-                umpFormShowing = true;
-            }
-            UserMessagingPlatform.loadAndShowConsentFormIfRequired(act, formError -> {
-                umpFormShowing = false;
-                maybeInitAdsSdk(formWasRequired);
+        try {
+            ConsentRequestParameters params = new ConsentRequestParameters.Builder()
+                    .setTagForUnderAgeOfConsent(false)
+                    .build();
+            final UmpConsentGateway gateway = umpConsentGateway;
+            final WeakReference<Activity> actRef = new WeakReference<>(activity);
+            gateway.requestConsentInfoUpdate(appCtx, activity, params, () -> {
+                if (!isAdsEnabled()) {
+                    sdkInitInProgress = false;
+                    return;
+                }
+                final boolean formWasRequired = gateway.isConsentFormAvailable(appCtx)
+                        && gateway.getConsentStatus(appCtx)
+                                == ConsentInformation.ConsentStatus.REQUIRED;
+                if (formWasRequired) {
+                    Activity act = actRef.get();
+                    if (act == null || act.isFinishing() || act.isDestroyed()
+                            || !isSafeForConsentAndSdkInit(act)
+                            || hasShowingModal(act)
+                            || isBillingInAppMessageShowingActive()
+                            || umpFormShowing) {
+                        sdkInitInProgress = false;
+                        return;
+                    }
+                    gateway.loadConsentForm(
+                            appCtx,
+                            consentForm -> {
+                                if (!isAdsEnabled()) {
+                                    sdkInitInProgress = false;
+                                    return;
+                                }
+                                Activity showAct = actRef.get();
+                                if (showAct == null || showAct.isFinishing()
+                                        || showAct.isDestroyed()
+                                        || !isSafeForConsentAndSdkInit(showAct)
+                                        || isBillingInAppMessageShowingActive()
+                                        || hasShowingModal(showAct)) {
+                                    sdkInitInProgress = false;
+                                    return;
+                                }
+                                boolean acquiredUmpSlot;
+                                synchronized (AdMobManager.this) {
+                                    if (umpFormShowing) {
+                                        acquiredUmpSlot = false;
+                                        sdkInitInProgress = false;
+                                    } else {
+                                        umpFormShowing = true;
+                                        acquiredUmpSlot = true;
+                                    }
+                                }
+                                if (!acquiredUmpSlot) {
+                                    return;
+                                }
+                                try {
+                                    consentForm.show(showAct, formError -> {
+                                        synchronized (AdMobManager.this) {
+                                            umpFormShowing = false;
+                                        }
+                                        if (!isAdsEnabled()) {
+                                            sdkInitInProgress = false;
+                                            return;
+                                        }
+                                        Activity liveAct = actRef.get();
+                                        boolean safeToInit = liveAct != null
+                                                && !liveAct.isFinishing()
+                                                && !liveAct.isDestroyed()
+                                                && isSafeForConsentAndSdkInit(liveAct);
+                                        if (formError != null) {
+                                            recordConsentErrorBackoff();
+                                            if (canRequestAds() && safeToInit) {
+                                                maybeInitAdsSdk(true);
+                                            } else {
+                                                sdkInitInProgress = false;
+                                            }
+                                            return;
+                                        }
+                                        markConsentSessionResolved();
+                                        if (canRequestAds() && safeToInit) {
+                                            maybeInitAdsSdk(true);
+                                        } else {
+                                            sdkInitInProgress = false;
+                                            if (!canRequestAds()) {
+                                                clearCachedAds();
+                                            }
+                                        }
+                                    });
+                                } catch (Throwable ignored) {
+                                    synchronized (AdMobManager.this) {
+                                        umpFormShowing = false;
+                                    }
+                                    recordConsentErrorBackoff();
+                                    sdkInitInProgress = false;
+                                }
+                            },
+                            loadError -> {
+                                if (!isAdsEnabled()) {
+                                    sdkInitInProgress = false;
+                                    return;
+                                }
+                                recordConsentErrorBackoff();
+                                Activity errAct = actRef.get();
+                                if (canRequestAds()
+                                        && errAct != null
+                                        && !errAct.isFinishing()
+                                        && !errAct.isDestroyed()
+                                        && isSafeForConsentAndSdkInit(errAct)) {
+                                    maybeInitAdsSdk(false);
+                                } else {
+                                    sdkInitInProgress = false;
+                                }
+                            });
+                } else {
+                    Activity act = actRef.get();
+                    if (act == null || act.isFinishing() || act.isDestroyed()) {
+                        sdkInitInProgress = false;
+                        return;
+                    }
+                    markConsentSessionResolved();
+                    if (isAdsEnabled() && canRequestAds()) {
+                        if (isSafeForConsentAndSdkInit(act)) {
+                            maybeInitAdsSdk(false);
+                        } else {
+                            sdkInitInProgress = false;
+                        }
+                    } else {
+                        sdkInitInProgress = false;
+                        clearCachedAds();
+                    }
+                }
+            }, formError -> {
+                if (!isAdsEnabled()) {
+                    sdkInitInProgress = false;
+                    return;
+                }
+                recordConsentErrorBackoff();
+                Activity errAct = actRef.get();
+                if (errAct != null
+                        && !errAct.isFinishing()
+                        && !errAct.isDestroyed()
+                        && isSafeForConsentAndSdkInit(errAct)) {
+                    maybeInitAdsSdk();
+                } else {
+                    sdkInitInProgress = false;
+                }
             });
-            if (!formWasRequired && consent.canRequestAds()) {
-                maybeInitAdsSdk(false);
-            }
-        }, formError -> maybeInitAdsSdk());
+        } catch (Throwable ignored) {
+            recordConsentErrorBackoff();
+            sdkInitInProgress = false;
+        }
     }
 
     /** True once Google's UMP SDK says ads may be requested. */
     public boolean canRequestAds() {
         if (!isAdsEnabled()) return false;
+        Boolean canRequestOverride = testOverrideCanRequestAds;
+        if (canRequestOverride != null) return canRequestOverride;
+        UmpConsentGateway gateway = umpConsentGateway;
+        if (gateway != DEFAULT_UMP_CONSENT_GATEWAY) {
+            try {
+                return gateway.canRequestAds(appCtx);
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
         if (testOverrideAdsEnabled != null) return true;
         try {
-            return UserMessagingPlatform.getConsentInformation(appCtx)
-                    .canRequestAds();
+            return gateway.canRequestAds(appCtx);
         } catch (Throwable ignored) {
             return false;
         }
@@ -377,8 +866,7 @@ public final class AdMobManager {
     public boolean isPrivacyOptionsRequired() {
         if (!isAdsEnabled()) return false;
         try {
-            return UserMessagingPlatform.getConsentInformation(appCtx)
-                    .getPrivacyOptionsRequirementStatus()
+            return umpConsentGateway.getPrivacyOptionsRequirementStatus(appCtx)
                     == PrivacyOptionsRequirementStatus.REQUIRED;
         } catch (Throwable ignored) {
             return false;
@@ -420,14 +908,87 @@ public final class AdMobManager {
         return act.hasWindowFocus();
     }
 
+    private boolean isActivityResumed(@Nullable Activity act) {
+        if (act == null || act.isFinishing() || act.isDestroyed()) return false;
+        if (act instanceof androidx.lifecycle.LifecycleOwner) {
+            return ((androidx.lifecycle.LifecycleOwner) act)
+                    .getLifecycle().getCurrentState()
+                    .isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED);
+        }
+        return true;
+    }
+
+    /**
+     * Marks whether Google Play's transactional in-app message is currently showing.
+     */
+    public void setBillingInAppMessageShowing(boolean showing) {
+        this.billingInAppMessageShowing = showing;
+        this.billingInAppMessageShownAtElapsedMs = showing ? SystemClock.elapsedRealtime() : 0L;
+        if (!showing && !sdkInitialized && !sdkInitInProgress
+                && isAdsEnabled()
+                && (!shouldSkipConsentInit() || isConsentSessionResolved())) {
+            mainHandler.post(() -> {
+                if (isBillingInAppMessageShowingActive() || sdkInitialized
+                        || sdkInitInProgress || !isAdsEnabled()) {
+                    return;
+                }
+                Activity liveAct = resolveLiveActivity(null);
+                if (liveAct == null) {
+                    return;
+                }
+                if (shouldSkipConsentInit()) {
+                    maybeRetryDeferredOrFailedSdkInit(liveAct);
+                } else {
+                    init(liveAct);
+                }
+            });
+        }
+    }
+
+    boolean isBillingInAppMessageShowingActive() {
+        if (!billingInAppMessageShowing) {
+            return false;
+        }
+        if (SystemClock.elapsedRealtime() - billingInAppMessageShownAtElapsedMs > 180_000L) {
+            billingInAppMessageShowing = false;
+            billingInAppMessageShownAtElapsedMs = 0L;
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Returns whether a full-screen ad (interstitial or app-open) is currently showing.
+     */
+    public boolean isShowingFullScreenAd() {
+        return showingFullScreenAd;
+    }
+
+    /**
+     * Returns whether Google's UMP consent or privacy options form is currently showing.
+     */
+    public boolean isUmpFormShowing() {
+        return umpFormShowing;
+    }
+
     /**
      * Marks genuine backgrounding from {@link MainActivity#onStop()} while
-     * ignoring configuration changes, finishing, and full-screen ad/UMP modals.
+     * ignoring configuration changes, finishing, and full-screen ad/UMP/billing modals.
      */
+    private synchronized void cancelPendingAppOpenRunnable() {
+        Runnable r = pendingAppOpenAdRunnable;
+        pendingAppOpenAdRunnable = null;
+        if (r != null) {
+            mainHandler.removeCallbacks(r);
+        }
+    }
+
     public void onMainActivityStopped(boolean isChangingConfigurations,
                                       boolean isFinishing) {
+        cancelPendingAppOpenRunnable();
         if (!isChangingConfigurations && !isFinishing
-                && !showingFullScreenAd && !umpFormShowing) {
+                && !showingFullScreenAd && !umpFormShowing
+                && !isBillingInAppMessageShowingActive()) {
             wasBackgrounded = true;
         }
     }
@@ -445,21 +1006,54 @@ public final class AdMobManager {
      */
     public void showPrivacyOptionsForm(@NonNull Activity activity,
                                        @Nullable Consumer<Boolean> onResult) {
+        if (!isAdsEnabled()) {
+            if (onResult != null) onResult.accept(false);
+            return;
+        }
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
+            if (onResult != null) onResult.accept(false);
+            return;
+        }
+        boolean acquiredUmpSlot;
+        synchronized (this) {
+            if (umpFormShowing) {
+                acquiredUmpSlot = false;
+            } else {
+                umpFormShowing = true;
+                acquiredUmpSlot = true;
+            }
+        }
+        if (!acquiredUmpSlot) {
+            if (onResult != null) onResult.accept(false);
+            return;
+        }
+        final WeakReference<Activity> actRef = new WeakReference<>(activity);
+        lastActivityRef = actRef;
         try {
-            umpFormShowing = true;
-            UserMessagingPlatform.showPrivacyOptionsForm(activity, formError -> {
-                umpFormShowing = false;
+            umpConsentGateway.showPrivacyOptionsForm(activity, formError -> {
+                synchronized (AdMobManager.this) {
+                    umpFormShowing = false;
+                }
                 if (formError != null) {
                     if (onResult != null) onResult.accept(false);
                     return;
                 }
+                markConsentSessionResolved();
                 // Always clear cached ads on consent form dismissal so stale
                 // personalized ads are never shown if the user withdrew or
                 // narrowed consent.
                 clearCachedAds();
                 if (canRequestAds()) {
                     if (!sdkInitialized) {
-                        maybeInitAdsSdk();
+                        Activity liveAct = resolveLiveActivity(actRef.get());
+                        if (liveAct != null
+                                && !liveAct.isFinishing()
+                                && !liveAct.isDestroyed()
+                                && isSafeForConsentAndSdkInit(liveAct)) {
+                            maybeInitAdsSdk();
+                        } else {
+                            sdkInitInProgress = false;
+                        }
                     } else {
                         reloadAdsAfterConsentChange();
                     }
@@ -467,8 +1061,9 @@ public final class AdMobManager {
                 if (onResult != null) onResult.accept(true);
             });
         } catch (Throwable ignored) {
-            umpFormShowing = false;
-            suppressNextAppOpen = false;
+            synchronized (this) {
+                umpFormShowing = false;
+            }
             if (onResult != null) onResult.accept(false);
         }
     }
@@ -490,8 +1085,13 @@ public final class AdMobManager {
     }
 
     synchronized void clearCachedAds() {
+        cancelPendingAppOpenRunnable();
+        if (pendingPostSaveAdRunnable != null) {
+            mainHandler.removeCallbacks(pendingPostSaveAdRunnable);
+            pendingPostSaveAdRunnable = null;
+        }
         adRequestEpoch.incrementAndGet();
-        libraryBindEpoch.incrementAndGet();
+        final int expectedBindEpoch = libraryBindEpoch.incrementAndGet();
         cachedInterstitial = null;
         interstitialLoadedAtMs = 0L;
         loadingInterstitial = false;
@@ -501,9 +1101,24 @@ public final class AdMobManager {
         libraryAdLoaded = false;
         libraryAdLoading = false;
         if (Looper.myLooper() == Looper.getMainLooper()) {
-            clearLibraryViewsOnMainThread();
+            clearLibraryViewsOnMainThread(expectedBindEpoch);
         } else {
-            mainHandler.post(this::clearLibraryViewsOnMainThread);
+            mainHandler.post(() -> clearLibraryViewsOnMainThread(expectedBindEpoch));
+        }
+    }
+
+    private static void detachAndDestroyBanner(@Nullable AdView view) {
+        if (view == null) return;
+        try {
+            ViewParent parent = view.getParent();
+            if (parent instanceof ViewGroup) {
+                ((ViewGroup) parent).removeView(view);
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            view.destroy();
+        } catch (Throwable ignored) {
         }
     }
 
@@ -516,27 +1131,79 @@ public final class AdMobManager {
             activeNativeAd = null;
         }
         if (pendingBannerAdView != null) {
-            try {
-                pendingBannerAdView.destroy();
-            } catch (Throwable ignored) {
-            }
+            detachAndDestroyBanner(pendingBannerAdView);
             pendingBannerAdView = null;
         }
         if (activeBannerAdView != null) {
-            try {
-                activeBannerAdView.destroy();
-            } catch (Throwable ignored) {
-            }
+            detachAndDestroyBanner(activeBannerAdView);
             activeBannerAdView = null;
         }
     }
 
-    private void clearLibraryViewsOnMainThread() {
-        destroyLibraryAdsOnMain();
+    @NonNull
+    private Runnable captureLibraryAdsForCleanup(@Nullable FrameLayout container) {
+        final NativeAd capturedNative = activeNativeAd;
+        final AdView capturedPendingBanner = pendingBannerAdView;
+        final AdView capturedActiveBanner = activeBannerAdView;
+        activeNativeAd = null;
+        pendingBannerAdView = null;
+        activeBannerAdView = null;
+
+        if (capturedPendingBanner != null) {
+            detachAndDestroyBanner(capturedPendingBanner);
+        }
+        if (capturedActiveBanner != null) {
+            try {
+                capturedActiveBanner.pause();
+            } catch (RuntimeException ignored) {
+            }
+        }
+
+        final List<View> capturedChildren;
+        if (container != null && container.getChildCount() > 0) {
+            capturedChildren = new ArrayList<>(container.getChildCount());
+            for (int i = 0; i < container.getChildCount(); i++) {
+                capturedChildren.add(container.getChildAt(i));
+            }
+        } else {
+            capturedChildren = Collections.emptyList();
+        }
+
+        final boolean[] ran = {false};
+        return () -> {
+            if (ran[0]) return;
+            ran[0] = true;
+            for (View child : capturedChildren) {
+                ViewParent parent = child.getParent();
+                if (parent instanceof ViewGroup) {
+                    ((ViewGroup) parent).removeView(child);
+                }
+            }
+            if (capturedNative != null) {
+                try {
+                    capturedNative.destroy();
+                } catch (Throwable ignored) {
+                }
+            }
+            if (capturedActiveBanner != null) {
+                detachAndDestroyBanner(capturedActiveBanner);
+            }
+        };
+    }
+
+    private void clearLibraryViewsOnMainThread(int expectedBindEpoch) {
+        if (canRequestAds() && libraryBindEpoch.get() != expectedBindEpoch) {
+            return;
+        }
+        libraryAdLoaded = false;
+        libraryAdLoading = false;
         FrameLayout container = boundLibraryContainerRef != null
                 ? boundLibraryContainerRef.get() : null;
+        Runnable destroyCaptured = captureLibraryAdsForCleanup(container);
         if (container != null) {
-            setContainerVisibleAnimated(container, false, container::removeAllViews);
+            setContainerVisibleAnimated(container, false, destroyCaptured);
+        } else {
+            destroyCaptured.run();
         }
     }
 
@@ -572,6 +1239,10 @@ public final class AdMobManager {
         }
         if (!mobileAdsInitStarted.compareAndSet(false, true)) {
             return;
+        }
+        mobileAdsInitAttemptsForTesting.incrementAndGet();
+        synchronized (this) {
+            sdkInitInProgress = true;
         }
         new Thread(() -> {
             try {
@@ -612,31 +1283,126 @@ public final class AdMobManager {
      */
     public void applyAudioSafeSettings() {
         try {
-            MobileAds.setAppMuted(true);
-            MobileAds.setAppVolume(0f);
             RequestConfiguration config = new RequestConfiguration.Builder()
-                    .setTagForChildDirectedTreatment(
-                            RequestConfiguration.TAG_FOR_CHILD_DIRECTED_TREATMENT_FALSE)
-                    .setTagForUnderAgeOfConsent(
-                            RequestConfiguration.TAG_FOR_UNDER_AGE_OF_CONSENT_FALSE)
+                    .setAgeRestrictedTreatment(AgeRestrictedTreatment.UNSPECIFIED)
                     .setMaxAdContentRating(
                             RequestConfiguration.MAX_AD_CONTENT_RATING_PG)
                     .build();
             MobileAds.setRequestConfiguration(config);
+        } catch (Throwable ignored) {}
+        try {
+            MobileAds.setAppMuted(true);
+            MobileAds.setAppVolume(0f);
         } catch (Throwable ignored) {}
     }
 
     private volatile boolean studioActive = false;
 
     public void setAudioPlaybackActive(boolean active) {
+        if (this.genericAudioPlaybackActive == active) return;
+        this.genericAudioPlaybackActive = active;
+        applyAudioPlaybackActive(genericAudioPlaybackActive
+                || libraryAudioPlaybackActive || studioAudioPlaybackActive);
+    }
+
+    public void setLibraryAudioPlaybackActive(boolean active) {
+        if (this.libraryAudioPlaybackActive == active) return;
+        this.libraryAudioPlaybackActive = active;
+        applyAudioPlaybackActive(genericAudioPlaybackActive
+                || libraryAudioPlaybackActive || studioAudioPlaybackActive);
+    }
+
+    public void setStudioAudioPlaybackActive(boolean active) {
+        if (this.studioAudioPlaybackActive == active) return;
+        this.studioAudioPlaybackActive = active;
+        applyAudioPlaybackActive(genericAudioPlaybackActive
+                || libraryAudioPlaybackActive || studioAudioPlaybackActive);
+    }
+
+    private void applyAudioPlaybackActive(boolean active) {
         if (this.audioPlaybackActive == active) return;
         this.audioPlaybackActive = active;
+        if (!active && isAdsEnabled()) {
+            if (!sdkInitialized && !sdkInitInProgress
+                    && (!shouldSkipConsentInit() || isConsentSessionResolved())) {
+                mainHandler.post(() -> {
+                    if (audioPlaybackActive || sdkInitialized || sdkInitInProgress
+                            || !isAdsEnabled()) {
+                        return;
+                    }
+                    Activity liveAct = resolveLiveActivity(null);
+                    if (liveAct == null || hasShowingModal(liveAct)) {
+                        return;
+                    }
+                    if (shouldSkipConsentInit()) {
+                        maybeRetryDeferredOrFailedSdkInit(liveAct);
+                    } else {
+                        init(liveAct);
+                    }
+                });
+            } else if (sdkInitialized) {
+                mainHandler.post(() -> {
+                    if (audioPlaybackActive || !sdkInitialized || !isAdsEnabled()) {
+                        return;
+                    }
+                    preloadInterstitial();
+                    preloadAppOpenAd();
+                    FrameLayout container = boundLibraryContainerRef != null
+                            ? boundLibraryContainerRef.get() : null;
+                    Activity act = boundLibraryActivityRef != null
+                            ? boundLibraryActivityRef.get() : null;
+                    if (!studioActive && !libraryAdLoaded && !libraryAdLoading
+                            && !libraryPaused && !boundLibraryHideForUiMode
+                            && act != null && !act.isFinishing() && !act.isDestroyed()
+                            && container != null) {
+                        bindLibraryAd(act, container, false);
+                    }
+                });
+            }
+        }
         syncBoundLibraryAdVisibilityOnMain();
+    }
+
+    boolean isStudioActive() {
+        return studioActive;
     }
 
     public void setStudioActive(boolean active) {
         if (this.studioActive == active) return;
         this.studioActive = active;
+        if (!active) {
+            mainHandler.post(() -> {
+                if (studioActive) return;
+                FrameLayout container = boundLibraryContainerRef != null
+                        ? boundLibraryContainerRef.get() : null;
+                Activity act = boundLibraryActivityRef != null
+                        ? boundLibraryActivityRef.get() : null;
+                if (!sdkInitialized && !sdkInitInProgress && isAdsEnabled()) {
+                    Activity liveAct = resolveLiveActivity(act);
+                    if (liveAct != null) {
+                        if (shouldSkipConsentInit()) {
+                            maybeRetryDeferredOrFailedSdkInit(liveAct);
+                        } else {
+                            init(liveAct);
+                        }
+                    }
+                } else if (sdkInitialized && isAdsEnabled()) {
+                    preloadInterstitial();
+                    preloadAppOpenAd();
+                }
+                if (!libraryAdLoaded && !libraryAdLoading && !libraryPaused
+                        && !boundLibraryHideForUiMode && isAdsEnabled()
+                        && act != null && !act.isFinishing() && !act.isDestroyed()
+                        && container != null) {
+                    bindLibraryAd(act, container, false);
+                    return;
+                }
+                if (container != null) {
+                    updateLibraryAdVisibility(container, boundLibraryHideForUiMode);
+                }
+            });
+            return;
+        }
         syncBoundLibraryAdVisibilityOnMain();
     }
 
@@ -677,7 +1443,17 @@ public final class AdMobManager {
         boundLibraryContainerRef = new WeakReference<>(container);
         boundLibraryHideForUiMode = hideForUiMode;
 
-        if (!sdkInitialized || !canRequestAds() || hideForUiMode) {
+        if (isStudioRecordingOrAudioPlaybackActive()) {
+            if (libraryAdLoading) {
+                libraryBindEpoch.incrementAndGet();
+                libraryAdLoading = false;
+            }
+            pauseActiveBanner();
+            setContainerVisibleAnimated(container, false, null);
+            return;
+        }
+        if (!sdkInitialized || !canRequestAds() || hideForUiMode || libraryPaused) {
+            pauseActiveBanner();
             setContainerVisibleAnimated(container, false, null);
             return;
         }
@@ -697,19 +1473,25 @@ public final class AdMobManager {
         }
         libraryAdLoading = true;
         final int reqEpoch = adRequestEpoch.get();
-        final int bindEpoch = libraryBindEpoch.get();
+        final int bindEpoch = libraryBindEpoch.incrementAndGet();
+        final WeakReference<Activity> actRef = new WeakReference<>(activity);
+        final WeakReference<FrameLayout> containerRef = new WeakReference<>(container);
         try {
             AdLoader adLoader = new AdLoader.Builder(activity, NATIVE_AD_UNIT_ID)
                     .forNativeAd(nativeAd -> {
+                        Activity act = actRef.get();
+                        FrameLayout cont = containerRef.get();
                         boolean currentEpoch = reqEpoch == adRequestEpoch.get()
                                 && bindEpoch == libraryBindEpoch.get();
                         boolean stale = !currentEpoch
                                 || !canRequestAds()
-                                || activity.isFinishing()
-                                || activity.isDestroyed()
+                                || act == null
+                                || cont == null
+                                || act.isFinishing()
+                                || act.isDestroyed()
                                 || boundLibraryContainerRef == null
-                                || boundLibraryContainerRef.get() != container
-                                || !container.isAttachedToWindow();
+                                || boundLibraryContainerRef.get() != cont
+                                || !cont.isAttachedToWindow();
                         if (stale) {
                             if (currentEpoch) {
                                 libraryAdLoading = false;
@@ -718,9 +1500,7 @@ public final class AdMobManager {
                             return;
                         }
                         if (activeBannerAdView != null) {
-                            try {
-                                activeBannerAdView.destroy();
-                            } catch (Throwable ignored) {}
+                            detachAndDestroyBanner(activeBannerAdView);
                             activeBannerAdView = null;
                         }
                         if (activeNativeAd != null && activeNativeAd != nativeAd) {
@@ -732,12 +1512,12 @@ public final class AdMobManager {
                         libraryAdLoaded = true;
                         libraryAdLoading = false;
                         NativeAdView adView = (NativeAdView) LayoutInflater
-                                .from(activity)
-                                .inflate(R.layout.item_native_ad, container, false);
+                                .from(act)
+                                .inflate(R.layout.item_native_ad, cont, false);
                         populateNativeAdView(nativeAd, adView);
-                        container.removeAllViews();
-                        container.addView(adView);
-                        updateLibraryAdVisibility(container, boundLibraryHideForUiMode);
+                        cont.removeAllViews();
+                        cont.addView(adView);
+                        updateLibraryAdVisibility(cont, boundLibraryHideForUiMode);
                     })
                     .withAdListener(new AdListener() {
                         @Override
@@ -746,12 +1526,16 @@ public final class AdMobManager {
                                     || bindEpoch != libraryBindEpoch.get()) {
                                 return;
                             }
-                            if (boundLibraryContainerRef == null
-                                    || boundLibraryContainerRef.get() != container) {
+                            Activity act = actRef.get();
+                            FrameLayout cont = containerRef.get();
+                            if (act == null || cont == null
+                                    || act.isFinishing() || act.isDestroyed()
+                                    || boundLibraryContainerRef == null
+                                    || boundLibraryContainerRef.get() != cont) {
                                 libraryAdLoading = false;
                                 return;
                             }
-                            loadAdaptiveBannerFallback(activity, container,
+                            loadAdaptiveBannerFallback(act, cont,
                                     reqEpoch, bindEpoch);
                         }
                     })
@@ -781,8 +1565,8 @@ public final class AdMobManager {
     private void hideLibraryAd(@NonNull FrameLayout container) {
         libraryAdLoaded = false;
         libraryAdLoading = false;
-        destroyLibraryAdsOnMain();
-        setContainerVisibleAnimated(container, false, container::removeAllViews);
+        Runnable destroyCaptured = captureLibraryAdsForCleanup(container);
+        setContainerVisibleAnimated(container, false, destroyCaptured);
     }
 
     void populateNativeAdView(@NonNull NativeAd nativeAd,
@@ -869,6 +1653,9 @@ public final class AdMobManager {
                 || activity.isDestroyed()
                 || !sdkInitialized
                 || !canRequestAds()
+                || libraryPaused
+                || isStudioRecordingOrAudioPlaybackActive()
+                || boundLibraryHideForUiMode
                 || boundLibraryContainerRef == null
                 || boundLibraryContainerRef.get() != container) {
             libraryAdLoading = false;
@@ -880,15 +1667,11 @@ public final class AdMobManager {
         }
         try {
             if (pendingBannerAdView != null) {
-                try {
-                    pendingBannerAdView.destroy();
-                } catch (Throwable ignored) {}
+                detachAndDestroyBanner(pendingBannerAdView);
                 pendingBannerAdView = null;
             }
             if (activeBannerAdView != null) {
-                try {
-                    activeBannerAdView.destroy();
-                } catch (Throwable ignored) {}
+                detachAndDestroyBanner(activeBannerAdView);
                 activeBannerAdView = null;
             }
             AdSize adSize = computeAnchoredAdaptiveSize(activity, container);
@@ -901,28 +1684,38 @@ public final class AdMobManager {
             pendingBannerAdView = adView;
             adView.setAdUnitId(BANNER_AD_UNIT_ID);
             adView.setAdSize(adSize);
+            final WeakReference<Activity> actRef = new WeakReference<>(activity);
+            final WeakReference<FrameLayout> containerRef = new WeakReference<>(container);
             adView.setAdListener(new AdListener() {
                 @Override
                 public void onAdLoaded() {
                     if (pendingBannerAdView == adView) {
                         pendingBannerAdView = null;
                     }
+                    Activity act = actRef.get();
+                    FrameLayout cont = containerRef.get();
                     boolean currentEpoch = reqEpoch == adRequestEpoch.get()
                             && bindEpoch == libraryBindEpoch.get();
                     boolean stale = !currentEpoch
                             || !canRequestAds()
-                            || activity.isFinishing()
-                            || activity.isDestroyed()
+                            || act == null
+                            || cont == null
+                            || act.isFinishing()
+                            || act.isDestroyed()
                             || boundLibraryContainerRef == null
-                            || boundLibraryContainerRef.get() != container
-                            || !container.isAttachedToWindow();
+                            || boundLibraryContainerRef.get() != cont
+                            || !cont.isAttachedToWindow();
                     if (stale) {
                         if (currentEpoch) {
                             libraryAdLoading = false;
                         }
-                        try {
-                            adView.destroy();
-                        } catch (Throwable ignored) {}
+                        if (activeBannerAdView == adView) {
+                            activeBannerAdView = null;
+                            if (activeNativeAd == null) {
+                                libraryAdLoaded = false;
+                            }
+                        }
+                        detachAndDestroyBanner(adView);
                         return;
                     }
                     if (activeNativeAd != null) {
@@ -932,22 +1725,25 @@ public final class AdMobManager {
                         activeNativeAd = null;
                     }
                     if (activeBannerAdView != null && activeBannerAdView != adView) {
-                        try {
-                            activeBannerAdView.destroy();
-                        } catch (Throwable ignored) {}
+                        detachAndDestroyBanner(activeBannerAdView);
                     }
                     activeBannerAdView = adView;
                     libraryAdLoaded = true;
                     libraryAdLoading = false;
-                    container.removeAllViews();
-                    container.addView(adView, new FrameLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.WRAP_CONTENT));
-                    updateLibraryAdVisibility(container, boundLibraryHideForUiMode);
+                    if (adView.getParent() != cont || cont.getChildCount() != 1) {
+                        cont.removeAllViews();
+                        cont.addView(adView, new FrameLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT));
+                    }
+                    updateLibraryAdVisibility(cont, boundLibraryHideForUiMode);
                 }
 
                 @Override
                 public void onAdFailedToLoad(@NonNull LoadAdError loadAdError) {
+                    if (adView == activeBannerAdView) {
+                        return;
+                    }
                     if (pendingBannerAdView == adView) {
                         pendingBannerAdView = null;
                     }
@@ -958,19 +1754,21 @@ public final class AdMobManager {
                         return;
                     }
                     libraryAdLoading = false;
-                    if (boundLibraryContainerRef == null
-                            || boundLibraryContainerRef.get() != container) {
+                    Activity act = actRef.get();
+                    FrameLayout cont = containerRef.get();
+                    if (act == null || cont == null
+                            || act.isFinishing() || act.isDestroyed()
+                            || boundLibraryContainerRef == null
+                            || boundLibraryContainerRef.get() != cont) {
                         return;
                     }
-                    hideLibraryAd(container);
+                    hideLibraryAd(cont);
                 }
             });
             adView.loadAd(buildAdRequest());
         } catch (Throwable ignored) {
             if (pendingBannerAdView != null) {
-                try {
-                    pendingBannerAdView.destroy();
-                } catch (Throwable ignored2) {}
+                detachAndDestroyBanner(pendingBannerAdView);
                 pendingBannerAdView = null;
             }
             if (reqEpoch == adRequestEpoch.get() && bindEpoch == libraryBindEpoch.get()) {
@@ -980,8 +1778,10 @@ public final class AdMobManager {
         }
     }
 
-    private AdSize computeAnchoredAdaptiveSize(@NonNull Activity activity,
-                                               @NonNull View container) {
+    @Nullable
+    AdSize computeAnchoredAdaptiveSize(@NonNull Activity activity,
+                                       @NonNull View container) {
+        int adWidth = 0;
         try {
             DisplayMetrics outMetrics = activity.getResources().getDisplayMetrics();
             float density = outMetrics.density > 0 ? outMetrics.density : 1f;
@@ -992,6 +1792,9 @@ public final class AdMobManager {
                 if (pw > 0) widthPixels = pw - Math.round(32 * density);
             }
             if (widthPixels <= 0) {
+                if (activity instanceof MainActivity && ((MainActivity) activity).isTwoPane()) {
+                    return null;
+                }
                 if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
                     widthPixels = activity.getWindowManager()
                             .getCurrentWindowMetrics().getBounds().width()
@@ -1000,16 +1803,16 @@ public final class AdMobManager {
                     widthPixels = outMetrics.widthPixels - Math.round(32 * density);
                 }
             }
-            int adWidth = (int) (widthPixels / density);
+            adWidth = (int) (widthPixels / density);
             if (adWidth < 280) {
                 // Container is narrower than AdMob's safe adaptive banner floor
                 // (e.g. compact two-pane sidebar); skip banner rather than clip.
                 return null;
             }
-            return AdSize.getCurrentOrientationAnchoredAdaptiveBannerAdSize(
+            return AdSize.getLargeAnchoredAdaptiveBannerAdSize(
                     activity, adWidth);
         } catch (Throwable ignored) {
-            return AdSize.BANNER;
+            return adWidth >= 320 ? AdSize.BANNER : null;
         }
     }
 
@@ -1023,7 +1826,7 @@ public final class AdMobManager {
         if (container == null) return;
         boolean studioOrRecording = studioActive
                 || RecordingEngine.get().state == RecordingEngine.State.RECORDING;
-        boolean shouldShow = isAdsEnabled() && !hideForUiMode
+        boolean shouldShow = canRequestAds() && !hideForUiMode
                 && !libraryPaused
                 && !showingFullScreenAd
                 && !audioPlaybackActive && !studioOrRecording
@@ -1295,9 +2098,9 @@ public final class AdMobManager {
                             container.setLayoutParams(cur);
                         }
                         container.setAlpha(1f);
-                        if (onHidden != null) {
-                            onHidden.run();
-                        }
+                    }
+                    if (onHidden != null) {
+                        onHidden.run();
                     }
                 }
             });
@@ -1315,6 +2118,14 @@ public final class AdMobManager {
         libraryPaused = false;
         FrameLayout container = boundLibraryContainerRef != null
                 ? boundLibraryContainerRef.get() : null;
+        Activity act = boundLibraryActivityRef != null
+                ? boundLibraryActivityRef.get() : null;
+        if (!libraryAdLoaded && !libraryAdLoading && !boundLibraryHideForUiMode
+                && act != null && !act.isFinishing() && !act.isDestroyed()
+                && container != null) {
+            bindLibraryAd(act, container, false);
+            return;
+        }
         if (container != null) {
             updateLibraryAdVisibility(container, boundLibraryHideForUiMode);
         }
@@ -1330,7 +2141,6 @@ public final class AdMobManager {
         boundLibraryActivityRef = null;
         boundLibraryContainerRef = null;
         destroyLibraryAdsOnMain();
-        unregisterNetworkReconnectCallback();
     }
 
     // ---- Placement 2, 3 & 4: Post-Save, Post-Export & Share Interstitial Ads ----
@@ -1346,6 +2156,9 @@ public final class AdMobManager {
     }
 
     public synchronized void preloadInterstitial() {
+        if (isStudioRecordingOrAudioPlaybackActive()) {
+            return;
+        }
         if (!sdkInitialized || !canRequestAds()
                 || isInterstitialAvailable() || loadingInterstitial) {
             return;
@@ -1353,6 +2166,7 @@ public final class AdMobManager {
         if (!isNetworkAvailable()) {
             return;
         }
+        interstitialPreloadAttemptsForTesting.incrementAndGet();
         loadingInterstitial = true;
         final int reqEpoch = adRequestEpoch.get();
         try {
@@ -1411,7 +2225,8 @@ public final class AdMobManager {
         SharedPreferences prefs = appCtx.getSharedPreferences(
                 PREFS, Context.MODE_PRIVATE);
         int count = prefs.getInt(KEY_AD_COMPLETED_ACTIONS, 0) + 1;
-        long lastShown = prefs.getLong(KEY_LAST_FULLSCREEN_AD_MS, 0L);
+        long lastShown = readBootScopedTimestamp(
+                prefs, KEY_LAST_FULLSCREEN_AD_MS, KEY_LAST_FULLSCREEN_BOOT_COUNT);
         prefs.edit().putInt(KEY_AD_COMPLETED_ACTIONS, count).apply();
 
         if (isActivelyCapturingOrPlaying()) {
@@ -1474,12 +2289,29 @@ public final class AdMobManager {
     public void onTakeSaved(@Nullable Activity activity) {
         if (activity == null) return;
         final WeakReference<Activity> actRef = new WeakReference<>(activity);
-        mainHandler.postDelayed(() -> {
-            Activity act = actRef.get();
-            if (isActivityInForeground(act)) {
-                maybeShowPostActionInterstitial(act, null);
+        final Runnable runnable = new Runnable() {
+            @Override
+            public void run() {
+                synchronized (AdMobManager.this) {
+                    if (pendingPostSaveAdRunnable == this) {
+                        pendingPostSaveAdRunnable = null;
+                    }
+                }
+                if (!isAdsEnabled()) return;
+                Activity act = actRef.get();
+                if (isActivityInForeground(act)) {
+                    maybeShowPostActionInterstitial(act, null);
+                }
             }
-        }, POST_SAVE_TRANSITION_DELAY_MS);
+        };
+        synchronized (this) {
+            if (!isAdsEnabled()) return;
+            if (pendingPostSaveAdRunnable != null) {
+                mainHandler.removeCallbacks(pendingPostSaveAdRunnable);
+            }
+            pendingPostSaveAdRunnable = runnable;
+            mainHandler.postDelayed(runnable, POST_SAVE_TRANSITION_DELAY_MS);
+        }
     }
 
     /**
@@ -1502,13 +2334,15 @@ public final class AdMobManager {
         try {
             onProceedToShare.run();
         } finally {
-            preloadInterstitial();
+            if (isAdsEnabled()) {
+                preloadInterstitial();
+            }
         }
     }
 
     private void maybeShowPostActionInterstitial(@Nullable Activity activity,
                                                  @Nullable Runnable onAfterAd) {
-        if (!canRequestAds()) {
+        if (!canRequestAds() || umpFormShowing || isBillingInAppMessageShowingActive()) {
             if (onAfterAd != null) onAfterAd.run();
             return;
         }
@@ -1517,13 +2351,12 @@ public final class AdMobManager {
             if (onAfterAd != null) onAfterAd.run();
             return;
         }
-        if (activity instanceof MainActivity) {
-            MainActivity main = (MainActivity) activity;
-            if (main.isInStudio()) {
-                preloadInterstitial();
-                if (onAfterAd != null) onAfterAd.run();
-                return;
-            }
+        boolean inStudio = studioActive
+                || (activity instanceof MainActivity && ((MainActivity) activity).isInStudio());
+        if (inStudio || hasShowingModal(activity)) {
+            preloadInterstitial();
+            if (onAfterAd != null) onAfterAd.run();
+            return;
         }
         long now = android.os.SystemClock.elapsedRealtime();
         boolean eligible = recordActionAndEvaluateInterstitialEligibility(now);
@@ -1538,13 +2371,21 @@ public final class AdMobManager {
     private void showCachedInterstitialNow(@NonNull Activity activity,
                                            long now,
                                            @Nullable Runnable onAfterAd) {
-        InterstitialAd ad = cachedInterstitial;
+        final InterstitialAd ad;
+        synchronized (this) {
+            if (!canRequestAds() || !isInterstitialAvailable() || showingFullScreenAd
+                    || umpFormShowing || isBillingInAppMessageShowingActive()) {
+                ad = null;
+            } else {
+                ad = cachedInterstitial;
+                cachedInterstitial = null;
+                showingFullScreenAd = true;
+            }
+        }
         if (ad == null) {
             if (onAfterAd != null) onAfterAd.run();
             return;
         }
-        cachedInterstitial = null;
-        showingFullScreenAd = true;
         applyAudioSafeSettings();
         FrameLayout libContainer = boundLibraryContainerRef != null
                 ? boundLibraryContainerRef.get() : null;
@@ -1613,6 +2454,9 @@ public final class AdMobManager {
     // ---- Placement 5: Warm-Resume App Open Ad (Library Only) ----
 
     public synchronized void preloadAppOpenAd() {
+        if (isStudioRecordingOrAudioPlaybackActive()) {
+            return;
+        }
         if (!sdkInitialized || !canRequestAds()
                 || isAppOpenAdAvailable() || loadingAppOpen) {
             return;
@@ -1620,6 +2464,7 @@ public final class AdMobManager {
         if (!isNetworkAvailable()) {
             return;
         }
+        appOpenPreloadAttemptsForTesting.incrementAndGet();
         loadingAppOpen = true;
         final int reqEpoch = adRequestEpoch.get();
         try {
@@ -1658,6 +2503,7 @@ public final class AdMobManager {
     }
 
     private boolean isAppOpenAdAvailable() {
+        if (appOpenAdAvailableForTesting) return true;
         if (cachedAppOpenAd == null) return false;
         long age = android.os.SystemClock.elapsedRealtime() - appOpenLoadedAtMs;
         if (age >= APP_OPEN_EXPIRY_MS) {
@@ -1682,14 +2528,17 @@ public final class AdMobManager {
         wasBackgrounded = false;
         boolean suppressed = suppressNextAppOpen;
         suppressNextAppOpen = false;
-        if (!bg || suppressed || !canRequestAds() || inStudio
+        if (!bg || suppressed || umpFormShowing || isBillingInAppMessageShowingActive()
+                || !canRequestAds() || inStudio || studioActive
                 || hasActiveOrPausedRecordingOrPlayback()) {
             return false;
         }
         SharedPreferences prefs = appCtx.getSharedPreferences(
                 PREFS, Context.MODE_PRIVATE);
-        long lastFull = prefs.getLong(KEY_LAST_FULLSCREEN_AD_MS, 0L);
-        long lastAppOpen = prefs.getLong(KEY_LAST_APP_OPEN_AD_MS, 0L);
+        long lastFull = readBootScopedTimestamp(
+                prefs, KEY_LAST_FULLSCREEN_AD_MS, KEY_LAST_FULLSCREEN_BOOT_COUNT);
+        long lastAppOpen = readBootScopedTimestamp(
+                prefs, KEY_LAST_APP_OPEN_AD_MS, KEY_LAST_APP_OPEN_BOOT_COUNT);
         if (withinCooldown(lastFull, nowMs, INTERSTITIAL_COOLDOWN_MS)) {
             return false;
         }
@@ -1704,31 +2553,221 @@ public final class AdMobManager {
      * warm foreground returns when the user is on the Library screen and no
      * recording or playback is active.
      */
+    private static final WeakHashMap<Dialog, Boolean> TRACKED_MODAL_DIALOGS =
+            new WeakHashMap<>();
+
+    /**
+     * Registers a raw {@link Dialog} modal so full-screen ads and Play transactional
+     * in-app messages are suppressed while {@link Dialog#isShowing()} is {@code true}.
+     * Uses weak keys so dismissed or garbage-collected dialogs never leak or skew state.
+     */
+    static void registerModalDialog(@Nullable Dialog dialog) {
+        if (dialog == null) return;
+        synchronized (TRACKED_MODAL_DIALOGS) {
+            TRACKED_MODAL_DIALOGS.put(dialog, Boolean.TRUE);
+        }
+    }
+
+    /** Removes a previously registered modal dialog from active tracking. */
+    static void unregisterModalDialog(@Nullable Dialog dialog) {
+        if (dialog == null) return;
+        synchronized (TRACKED_MODAL_DIALOGS) {
+            TRACKED_MODAL_DIALOGS.remove(dialog);
+        }
+        AdMobManager mgr = instance;
+        if (mgr != null && !mgr.sdkInitialized && !mgr.sdkInitInProgress
+                && mgr.isAdsEnabled()
+                && (!mgr.shouldSkipConsentInit() || mgr.isConsentSessionResolved())
+                && !hasActiveTrackedModalDialog()) {
+            mgr.mainHandler.post(() -> {
+                if (mgr.sdkInitialized || mgr.sdkInitInProgress
+                        || !mgr.isAdsEnabled() || hasActiveTrackedModalDialog()) {
+                    return;
+                }
+                Activity liveAct = mgr.resolveLiveActivity(null);
+                if (liveAct == null || hasShowingModal(liveAct)) {
+                    return;
+                }
+                if (mgr.shouldSkipConsentInit()) {
+                    mgr.maybeRetryDeferredOrFailedSdkInit(liveAct);
+                } else {
+                    mgr.init(liveAct);
+                }
+            });
+        }
+    }
+
+    /** Returns {@code true} if any tracked raw {@link Dialog} is currently showing. */
+    static boolean hasActiveTrackedModalDialog() {
+        return hasActiveTrackedModalDialog(null);
+    }
+
+    static boolean hasActiveTrackedModalDialog(@Nullable Activity activity) {
+        synchronized (TRACKED_MODAL_DIALOGS) {
+            for (Dialog d : TRACKED_MODAL_DIALOGS.keySet()) {
+                if (d == null) continue;
+                try {
+                    if (!d.isShowing()) continue;
+                    if (activity == null) {
+                        return true;
+                    }
+                    Activity owner = d.getOwnerActivity();
+                    if (owner == null) {
+                        owner = PaneModalHelper.resolveActivity(d.getContext());
+                    }
+                    if (owner == null || owner == activity) {
+                        return true;
+                    }
+                } catch (Throwable ignored) {}
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Returns {@code true} when any {@link androidx.fragment.app.DialogFragment} or
+     * tracked raw {@link Dialog} modal is currently showing on {@code activity}.
+     */
+    static boolean hasShowingModal(@Nullable Activity activity) {
+        return hasShowingDialogFragment(activity) || hasActiveTrackedModalDialog(activity);
+    }
+
+    static void clearTrackedModalDialogsForTesting() {
+        synchronized (TRACKED_MODAL_DIALOGS) {
+            TRACKED_MODAL_DIALOGS.clear();
+        }
+    }
+
+    static boolean hasShowingDialogFragment(@Nullable Activity activity) {
+        if (!(activity instanceof androidx.fragment.app.FragmentActivity)) {
+            return false;
+        }
+        try {
+            androidx.fragment.app.FragmentManager fm =
+                    ((androidx.fragment.app.FragmentActivity) activity)
+                            .getSupportFragmentManager();
+            for (androidx.fragment.app.Fragment f : fm.getFragments()) {
+                if (f instanceof androidx.fragment.app.DialogFragment) {
+                    Dialog d =
+                            ((androidx.fragment.app.DialogFragment) f).getDialog();
+                    if (d != null && d.isShowing()) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
     public void onMainActivityResumed(@NonNull Activity activity,
                                       boolean inStudio) {
         lastActivityRef = new WeakReference<>(activity);
+        cancelPendingAppOpenRunnable();
         if (isAdsEnabled()) {
             registerNetworkReconnectCallback();
         } else {
             unregisterNetworkReconnectCallback();
         }
-        if (!sdkInitialized && !sdkInitInProgress && isNetworkAvailable()) {
-            init(activity);
+        if (!sdkInitialized && !sdkInitInProgress
+                && (!shouldSkipConsentInit() || isConsentSessionResolved())
+                && isNetworkAvailable() && isAdsEnabled()) {
+            final WeakReference<Activity> initActRef = new WeakReference<>(activity);
+            mainHandler.post(() -> {
+                Activity liveAct = initActRef.get();
+                if (liveAct != null && !liveAct.isFinishing() && !liveAct.isDestroyed()
+                        && !sdkInitialized && !sdkInitInProgress
+                        && isNetworkAvailable() && isAdsEnabled()) {
+                    if (shouldSkipConsentInit()) {
+                        maybeRetryDeferredOrFailedSdkInit(liveAct);
+                    } else {
+                        init(liveAct);
+                    }
+                }
+            });
         }
         long now = android.os.SystemClock.elapsedRealtime();
-        preloadInterstitial();
-        if (!canShowAppOpenAd(inStudio, now)) {
+        if (!inStudio) {
+            preloadInterstitial();
+        }
+        if (activity.isFinishing() || activity.isDestroyed()) {
+            return;
+        }
+        // Cold start, non-backgrounded resume, pre-existing suppression, or an already-showing
+        // DialogFragment consumes the warm-resume flags immediately without scheduling a deferred check.
+        if (!coldStartSeen || !wasBackgrounded || hasShowingModal(activity) || suppressNextAppOpen) {
+            canShowAppOpenAd(inStudio, now);
+            if (!inStudio) {
+                preloadAppOpenAd();
+            }
+            return;
+        }
+        if (!isAppOpenAdAvailable()) {
+            canShowAppOpenAd(inStudio, now);
+            if (!inStudio) {
+                preloadAppOpenAd();
+            }
+            return;
+        }
+        // Defer briefly on mainHandler (120ms) so WindowManagerService delivers
+        // onWindowFocusChanged(true) on warm resume while still blocking Dialog/Sheet overlays.
+        final WeakReference<Activity> actRef = new WeakReference<>(activity);
+        final Runnable[] holder = new Runnable[1];
+        final Runnable showCheck = () -> {
+            synchronized (AdMobManager.this) {
+                if (pendingAppOpenAdRunnable != holder[0]) {
+                    return;
+                }
+                pendingAppOpenAdRunnable = null;
+            }
+            Activity act = actRef.get();
+            if (!isActivityResumed(act)) {
+                wasBackgrounded = false;
+                if (!inStudio) {
+                    preloadAppOpenAd();
+                }
+                return;
+            }
+            if (!act.hasWindowFocus() || hasShowingModal(act)) {
+                wasBackgrounded = false;
+                if (!inStudio) {
+                    preloadAppOpenAd();
+                }
+                return;
+            }
+            long showNow = android.os.SystemClock.elapsedRealtime();
+            if (!canShowAppOpenAd(inStudio, showNow)) {
+                if (!inStudio) {
+                    preloadAppOpenAd();
+                }
+                return;
+            }
+            showCachedAppOpenAdNow(act);
+        };
+        holder[0] = showCheck;
+        cancelPendingAppOpenRunnable();
+        synchronized (this) {
+            pendingAppOpenAdRunnable = showCheck;
+        }
+        mainHandler.postDelayed(showCheck, APP_OPEN_FOCUS_SETTLE_DELAY_MS);
+    }
+
+    private void showCachedAppOpenAdNow(@NonNull Activity activity) {
+        final AppOpenAd ad;
+        synchronized (this) {
+            if (!canRequestAds() || !isAppOpenAdAvailable() || cachedAppOpenAd == null
+                    || showingFullScreenAd || umpFormShowing
+                    || isBillingInAppMessageShowingActive()) {
+                ad = null;
+            } else {
+                ad = cachedAppOpenAd;
+                cachedAppOpenAd = null;
+                showingFullScreenAd = true;
+            }
+        }
+        if (ad == null) {
             preloadAppOpenAd();
             return;
         }
-        if (!isAppOpenAdAvailable()
-                || !isActivityInForeground(activity)) {
-            preloadAppOpenAd();
-            return;
-        }
-        AppOpenAd ad = cachedAppOpenAd;
-        cachedAppOpenAd = null;
-        showingFullScreenAd = true;
         applyAudioSafeSettings();
         // Never display an App Open ad on top of a visible Library ad or floating popup.
         FrameLayout libContainer = boundLibraryContainerRef != null
@@ -1750,19 +2789,12 @@ public final class AdMobManager {
         }
         pauseActiveBanner();
         OptionsSheet.dismissTopPopupIfShowing();
-        final Runnable restoreLibraryAd = () -> {
-            FrameLayout c = boundLibraryContainerRef != null
-                    ? boundLibraryContainerRef.get() : null;
-            if (c != null) {
-                updateLibraryAdVisibility(c, boundLibraryHideForUiMode);
-            }
-        };
         try {
             ad.setFullScreenContentCallback(new FullScreenContentCallback() {
                 @Override
                 public void onAdDismissedFullScreenContent() {
                     showingFullScreenAd = false;
-                    restoreLibraryAd.run();
+                    syncBoundLibraryAdVisibilityOnMain();
                     preloadAppOpenAd();
                 }
 
@@ -1770,7 +2802,7 @@ public final class AdMobManager {
                 public void onAdFailedToShowFullScreenContent(
                         @NonNull AdError adError) {
                     showingFullScreenAd = false;
-                    restoreLibraryAd.run();
+                    syncBoundLibraryAdVisibilityOnMain();
                     preloadAppOpenAd();
                 }
 
@@ -1784,18 +2816,52 @@ public final class AdMobManager {
             ad.show(activity);
         } catch (Throwable ignored) {
             showingFullScreenAd = false;
-            restoreLibraryAd.run();
+            syncBoundLibraryAdVisibilityOnMain();
             preloadAppOpenAd();
         }
     }
 
+    private volatile int cachedBootCount = Integer.MIN_VALUE;
+
+    private int getCurrentBootCount() {
+        int cached = cachedBootCount;
+        if (cached != Integer.MIN_VALUE) {
+            return cached;
+        }
+        int bc = -1;
+        try {
+            bc = android.provider.Settings.Global.getInt(
+                    appCtx.getContentResolver(),
+                    android.provider.Settings.Global.BOOT_COUNT, -1);
+        } catch (Throwable ignored) {
+            bc = -1;
+        }
+        cachedBootCount = bc;
+        return bc;
+    }
+
+    private long readBootScopedTimestamp(SharedPreferences prefs,
+                                         String tsKey, String bootKey) {
+        long ts = prefs.getLong(tsKey, 0L);
+        if (ts <= 0L) return 0L;
+        int currentBoot = getCurrentBootCount();
+        int savedBoot = prefs.getInt(bootKey, -1);
+        if (currentBoot >= 0 && savedBoot >= 0 && savedBoot != currentBoot) {
+            return 0L;
+        }
+        return ts;
+    }
+
     void recordFullScreenAdShown(long nowMs, boolean isAppOpen) {
+        int currentBoot = getCurrentBootCount();
         SharedPreferences prefs = appCtx.getSharedPreferences(
                 PREFS, Context.MODE_PRIVATE);
         SharedPreferences.Editor ed = prefs.edit()
-                .putLong(KEY_LAST_FULLSCREEN_AD_MS, nowMs);
+                .putLong(KEY_LAST_FULLSCREEN_AD_MS, nowMs)
+                .putInt(KEY_LAST_FULLSCREEN_BOOT_COUNT, currentBoot);
         if (isAppOpen) {
-            ed.putLong(KEY_LAST_APP_OPEN_AD_MS, nowMs);
+            ed.putLong(KEY_LAST_APP_OPEN_AD_MS, nowMs)
+                    .putInt(KEY_LAST_APP_OPEN_BOOT_COUNT, currentBoot);
         }
         ed.apply();
     }
@@ -1813,26 +2879,167 @@ public final class AdMobManager {
         return adRequestEpoch.get();
     }
 
+    int getLibraryBindEpochForTesting() {
+        return libraryBindEpoch.get();
+    }
+
+    void setLibraryAdLoadedForTesting(boolean loaded) {
+        this.libraryAdLoaded = loaded;
+    }
+
+    void setLibraryAdLoadingForTesting(boolean loading) {
+        this.libraryAdLoading = loading;
+    }
+
+    private volatile boolean appOpenAdAvailableForTesting;
+
+    void setAppOpenAdAvailableForTesting(boolean available) {
+        this.appOpenAdAvailableForTesting = available;
+    }
+
+    boolean isSuppressNextAppOpenForTesting() {
+        return suppressNextAppOpen;
+    }
+
+    boolean isPendingAppOpenAdScheduledForTesting() {
+        synchronized (this) {
+            return pendingAppOpenAdRunnable != null;
+        }
+    }
+
+    boolean isPendingPostSaveAdScheduledForTesting() {
+        synchronized (this) {
+            return pendingPostSaveAdRunnable != null;
+        }
+    }
+
+    private final AtomicInteger initAttemptsForTesting = new AtomicInteger(0);
+    private final AtomicInteger mobileAdsInitAttemptsForTesting = new AtomicInteger(0);
+    private final AtomicInteger interstitialPreloadAttemptsForTesting = new AtomicInteger(0);
+    private final AtomicInteger appOpenPreloadAttemptsForTesting = new AtomicInteger(0);
+
+    int getInitAttemptsForTesting() {
+        return initAttemptsForTesting.get();
+    }
+
+    int getMobileAdsInitAttemptsForTesting() {
+        return mobileAdsInitAttemptsForTesting.get();
+    }
+
+    int getInterstitialPreloadAttemptsForTesting() {
+        return interstitialPreloadAttemptsForTesting.get();
+    }
+
+    int getAppOpenPreloadAttemptsForTesting() {
+        return appOpenPreloadAttemptsForTesting.get();
+    }
+
+    boolean isSdkInitInProgressForTesting() {
+        return sdkInitInProgress;
+    }
+
+    void setSdkInitInProgressForTesting(boolean inProgress) {
+        this.sdkInitInProgress = inProgress;
+    }
+
+    void setEntitlementResolvedForTesting(boolean resolved) {
+        this.entitlementResolved = resolved;
+    }
+
+    void setUmpFormShowingForTesting(boolean showing) {
+        this.umpFormShowing = showing;
+    }
+
+    boolean isColdStartSeenForTesting() {
+        return coldStartSeen;
+    }
+
+    boolean isWasBackgroundedForTesting() {
+        return wasBackgrounded;
+    }
+
+    void setUmpConsentGatewayForTesting(@Nullable UmpConsentGateway gateway) {
+        this.umpConsentGateway = gateway != null ? gateway : DEFAULT_UMP_CONSENT_GATEWAY;
+    }
+
+    static void setTestOverrideCanRequestAds(@Nullable Boolean override) {
+        testOverrideCanRequestAds = override;
+    }
+
+    synchronized boolean isConsentSessionResolvedForTesting() {
+        return consentSessionResolved;
+    }
+
+    synchronized int getConsentErrorAttemptsForTesting() {
+        return consentErrorAttempts;
+    }
+
+    synchronized long getConsentErrorBackoffUntilElapsedMsForTesting() {
+        return consentErrorBackoffUntilElapsedMs;
+    }
+
+    void triggerNetworkReconnectedForTesting() {
+        onNetworkReconnected();
+    }
+
+    void postOnMainHandlerForTesting(@NonNull Runnable r, long delayMs) {
+        mainHandler.postDelayed(r, delayMs);
+    }
+
     /** Reset state helper for deterministic unit tests. */
     @android.annotation.SuppressLint("ApplySharedPref")
     void resetForTesting() {
+        synchronized (this) {
+            lastAppliedEntitlementGeneration = -1L;
+            consentSessionResolved = false;
+            consentErrorBackoffUntilElapsedMs = 0L;
+            consentErrorAttempts = 0;
+            cancelPendingAppOpenRunnable();
+            if (pendingPostSaveAdRunnable != null) {
+                mainHandler.removeCallbacks(pendingPostSaveAdRunnable);
+                pendingPostSaveAdRunnable = null;
+            }
+        }
+        testOverrideCanRequestAds = null;
+        umpConsentGateway = DEFAULT_UMP_CONSENT_GATEWAY;
+        unregisterNetworkReconnectCallback();
+        proUnlocked = false;
+        entitlementResolved = true;
         sdkInitialized = false;
         sdkInitInProgress = false;
+        initAttemptsForTesting.set(0);
+        mobileAdsInitAttemptsForTesting.set(0);
+        interstitialPreloadAttemptsForTesting.set(0);
+        appOpenPreloadAttemptsForTesting.set(0);
         mobileAdsInitStarted.set(false);
         umpFormShowing = false;
+        clearTrackedModalDialogsForTesting();
+        billingInAppMessageShowing = false;
+        billingInAppMessageShownAtElapsedMs = 0L;
         coldStartSeen = false;
         wasBackgrounded = false;
         suppressNextAppOpen = false;
         libraryPaused = false;
         audioPlaybackActive = false;
+        genericAudioPlaybackActive = false;
+        libraryAudioPlaybackActive = false;
+        studioAudioPlaybackActive = false;
+        studioActive = false;
         showingFullScreenAd = false;
         libraryAdLoaded = false;
         libraryAdLoading = false;
+        lastActivityRef = null;
+        boundLibraryActivityRef = null;
+        boundLibraryContainerRef = null;
+        boundLibraryHideForUiMode = false;
+        activeNativeAd = null;
+        activeBannerAdView = null;
         pendingBannerAdView = null;
         cachedInterstitial = null;
         interstitialLoadedAtMs = 0L;
         loadingInterstitial = false;
         cachedAppOpenAd = null;
+        appOpenAdAvailableForTesting = false;
         appOpenLoadedAtMs = 0L;
         loadingAppOpen = false;
         adRequestEpoch.set(0);
@@ -1842,6 +3049,8 @@ public final class AdMobManager {
                 .remove(KEY_AD_COMPLETED_ACTIONS)
                 .remove(KEY_LAST_FULLSCREEN_AD_MS)
                 .remove(KEY_LAST_APP_OPEN_AD_MS)
+                .remove(KEY_LAST_FULLSCREEN_BOOT_COUNT)
+                .remove(KEY_LAST_APP_OPEN_BOOT_COUNT)
                 .commit();
     }
 }

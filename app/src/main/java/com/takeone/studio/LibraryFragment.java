@@ -237,17 +237,22 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
     private long simStartedAt = 0;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Handler completionHandler = new Handler(Looper.getMainLooper());
+    private Runnable pendingExportAdRunnable;
     private Dialog activeEditProgressDialog;
     private Dialog activeConvertingShareDialog;
     private ConversionJobs.Listener activeConvertingShareListener;
     private Dialog activeRenameDialog;
     private boolean dismissingForDestroy = false;
     private Dialog activeTransientModal;
+    @Nullable private boolean[] activeModalPreserveOnDestroy;
     private boolean sortDialogOpen = false;
     private boolean exportDialogOpen = false;
     private long exportDialogTakeId = -1L;
     private boolean exportDialogBulk = false;
     private boolean privacyDialogOpen = false;
+    private boolean settingsProDialogOpen = false;
+    private boolean proUpgradeDialogOpen = false;
+    @Nullable private String proUpgradeSelectedSku = null;
     private long convShareTakeId = -1L;
     private long deleteConfirmTakeId = -1L;
     private boolean deleteConfirmBulk = false;
@@ -286,6 +291,9 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
             exportDialogTakeId = savedInstanceState.getLong("lib_export_take_id", -1L);
             exportDialogBulk = savedInstanceState.getBoolean("lib_export_bulk", false);
             privacyDialogOpen = savedInstanceState.getBoolean("lib_privacy_dialog_open", false);
+            settingsProDialogOpen = savedInstanceState.getBoolean("lib_settings_pro_dialog_open", false);
+            proUpgradeDialogOpen = savedInstanceState.getBoolean("lib_pro_upgrade_dialog_open", false);
+            proUpgradeSelectedSku = savedInstanceState.getString("lib_pro_selected_sku", null);
             convShareTakeId = savedInstanceState.getLong("lib_conv_share_take_id", -1L);
             deleteConfirmTakeId = savedInstanceState.getLong("lib_delete_confirm_take_id", -1L);
             deleteConfirmBulk = savedInstanceState.getBoolean("lib_delete_confirm_bulk", false);
@@ -451,15 +459,20 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         selCloseView = v.findViewById(R.id.selClose);
         searchToggleView.setOnClickListener(view -> toggleSearch());
         sortBtnView.setOnClickListener(this::showSortMenu);
-        infoBtnView.setOnClickListener(btn -> showPrivacyInfoDialog());
+        infoBtnView.setOnClickListener(btn -> showSettingsAndProSheet());
         View importBtn = v.findViewById(R.id.importBtn);
         importBtnView = importBtn;
         if (importBtn != null) {
             importBtn.setOnClickListener(view -> {
                 if (openImportLauncher != null) {
-                    AdMobManager.get(requireContext()).suppressNextAppOpen();
-                    openImportLauncher.launch(new String[]{
-                            "audio/*", "application/ogg"});
+                    Context appCtx = requireContext().getApplicationContext();
+                    AdMobManager.get(appCtx).suppressNextAppOpen();
+                    try {
+                        openImportLauncher.launch(new String[]{
+                                "audio/*", "application/ogg"});
+                    } catch (Exception e) {
+                        AdMobManager.get(appCtx).clearSuppressNextAppOpen();
+                    }
                 }
             });
         }
@@ -678,6 +691,11 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         outState.putLong("lib_export_take_id", exportDialogTakeId);
         outState.putBoolean("lib_export_bulk", exportDialogBulk);
         outState.putBoolean("lib_privacy_dialog_open", privacyDialogOpen);
+        outState.putBoolean("lib_settings_pro_dialog_open", settingsProDialogOpen);
+        outState.putBoolean("lib_pro_upgrade_dialog_open", proUpgradeDialogOpen);
+        if (proUpgradeSelectedSku != null) {
+            outState.putString("lib_pro_selected_sku", proUpgradeSelectedSku);
+        }
         outState.putLong("lib_conv_share_take_id", convShareTakeId);
         outState.putLong("lib_delete_confirm_take_id", deleteConfirmTakeId);
         outState.putBoolean("lib_delete_confirm_bulk", deleteConfirmBulk);
@@ -690,12 +708,16 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         TakesRepository.addListener(repoListener);
         ConversionJobs.addListener(jobsListener);
         registerConvReceiver();
-        AdMobManager ads = AdMobManager.get(requireContext());
-        ads.onLibraryResumed();
-        if (libraryAdContainer != null && getActivity() != null
-                && !ads.isLibraryAdLoaded() && !ads.isLibraryAdLoading()) {
-            ads.bindLibraryAd(requireActivity(), libraryAdContainer,
-                    selectionMode || isSearchOpen());
+        boolean collapsed = getActivity() instanceof MainActivity
+                && ((MainActivity) getActivity()).isLibraryCollapsed();
+        if (!collapsed) {
+            AdMobManager ads = AdMobManager.get(requireContext());
+            ads.onLibraryResumed();
+            if (libraryAdContainer != null && getActivity() != null
+                    && !ads.isLibraryAdLoaded() && !ads.isLibraryAdLoading()) {
+                ads.bindLibraryAd(requireActivity(), libraryAdContainer,
+                        selectionMode || isSearchOpen());
+            }
         }
         wasPlayingBeforeBackground = false;
         refresh();
@@ -891,6 +913,10 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
                 activeConvertingShareDialog = null;
             }
             if (activeTransientModal != null) {
+                if (activeModalPreserveOnDestroy != null) {
+                    activeModalPreserveOnDestroy[0] = true;
+                    activeModalPreserveOnDestroy = null;
+                }
                 try {
                     activeTransientModal.dismiss();
                 } catch (Exception ignored) {}
@@ -914,6 +940,10 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
             restoredPlayingId = playingId;
             restoredPlayPaused = playPaused && !wasPlayingBeforeBackground;
             restoredPlayPosMs = currentPlaybackPositionMs();
+        }
+        if (pendingExportAdRunnable != null) {
+            handler.removeCallbacks(pendingExportAdRunnable);
+            pendingExportAdRunnable = null;
         }
         stopPlayback();
         if (getContext() != null) {
@@ -1405,6 +1435,9 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         exportDialogTakeId = -1L;
         exportDialogBulk = false;
         privacyDialogOpen = false;
+        settingsProDialogOpen = false;
+        proUpgradeDialogOpen = false;
+        proUpgradeSelectedSku = null;
         convShareTakeId = -1L;
         deleteConfirmTakeId = -1L;
         deleteConfirmBulk = false;
@@ -1412,6 +1445,7 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
     }
 
     private void dismissActiveTransientModal() {
+        activeModalPreserveOnDestroy = null;
         if (activeTransientModal != null) {
             try {
                 activeTransientModal.dismiss();
@@ -1443,7 +1477,9 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         View root = LayoutInflater.from(ctx).inflate(R.layout.dialog_confirm, null);
         dialog.setContentView(root);
 
-        ((TextView) root.findViewById(R.id.dialogTitle)).setText(title);
+        TextView titleView = root.findViewById(R.id.dialogTitle);
+        titleView.setText(title);
+        ViewCompat.setAccessibilityHeading(titleView, true);
         ((TextView) root.findViewById(R.id.dialogMessage)).setText(message);
         ImageView icon = root.findViewById(R.id.dialogIcon);
         icon.setImageResource(iconRes);
@@ -1496,6 +1532,75 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         return dialog;
     }
 
+    private void showSettingsAndProSheet() {
+        Activity act = getActivity();
+        if (act == null || act.isFinishing() || act.isDestroyed() || !isAdded() || getView() == null) return;
+        dismissActiveTransientModal();
+        clearTransientModalFlags();
+        settingsProDialogOpen = true;
+        final Dialog[] ref = {null};
+        final boolean[] preserveStateOnDestroy = {false};
+        Dialog d = SettingsAndProSheet.show(
+                act,
+                getView(),
+                this::showProUpgradeSheet,
+                this::showPrivacyInfoDialog,
+                () -> {
+                    if (activeTransientModal == ref[0]) {
+                        activeTransientModal = null;
+                        activeModalPreserveOnDestroy = null;
+                    }
+                    if (!preserveStateOnDestroy[0]) {
+                        settingsProDialogOpen = false;
+                    }
+                });
+        ref[0] = d;
+        if (d != null) {
+            activeTransientModal = d;
+            activeModalPreserveOnDestroy = preserveStateOnDestroy;
+        } else {
+            settingsProDialogOpen = false;
+        }
+    }
+
+    private void showProUpgradeSheet() {
+        showProUpgradeSheet(null);
+    }
+
+    private void showProUpgradeSheet(@Nullable String initialSelectedSku) {
+        Activity act = getActivity();
+        if (act == null || act.isFinishing() || act.isDestroyed() || !isAdded() || getView() == null) return;
+        dismissActiveTransientModal();
+        clearTransientModalFlags();
+        proUpgradeDialogOpen = true;
+        proUpgradeSelectedSku = initialSelectedSku;
+        final Dialog[] ref = {null};
+        final boolean[] preserveStateOnDestroy = {false};
+        Dialog d = ProUpgradeSheet.show(
+                act,
+                getView(),
+                () -> {
+                    if (activeTransientModal == ref[0]) {
+                        activeTransientModal = null;
+                        activeModalPreserveOnDestroy = null;
+                    }
+                    if (!preserveStateOnDestroy[0]) {
+                        proUpgradeDialogOpen = false;
+                        proUpgradeSelectedSku = null;
+                    }
+                },
+                initialSelectedSku,
+                sku -> proUpgradeSelectedSku = sku);
+        ref[0] = d;
+        if (d != null) {
+            activeTransientModal = d;
+            activeModalPreserveOnDestroy = preserveStateOnDestroy;
+        } else {
+            proUpgradeDialogOpen = false;
+            proUpgradeSelectedSku = null;
+        }
+    }
+
     private void showPrivacyInfoDialog() {
         Activity act = getActivity();
         if (act == null || act.isFinishing() || act.isDestroyed() || !isAdded() || getView() == null) return;
@@ -1503,8 +1608,18 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         clearTransientModalFlags();
         privacyDialogOpen = true;
         AdMobManager ads = AdMobManager.get(act);
+        ProEntitlementManager entitlementManager = ProEntitlementManager.get(act);
+        boolean isPro = entitlementManager.isPro();
         OptionsSheet.setAnchorView(getView());
-        boolean showUmpOptions = ads.isPrivacyOptionsRequired();
+        boolean showUmpOptions = !isPro && ads.isPrivacyOptionsRequired();
+        java.util.function.Consumer<android.widget.TextView> onPrivacyOptionsClick =
+                b -> ads.showPrivacyOptionsForm(act, ok -> {
+                    if (!ok && isAdded() && !act.isFinishing() && !act.isDestroyed()) {
+                        android.widget.Toast.makeText(act.getApplicationContext(),
+                                R.string.privacy_options_unavailable,
+                                android.widget.Toast.LENGTH_SHORT).show();
+                    }
+                });
         Dialog d = OptionsSheet.showInfo(act,
                 getString(R.string.privacy_title),
                 getString(R.string.privacy_body),
@@ -1512,17 +1627,41 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
                 getString(R.string.privacy_policy_url),
                 showUmpOptions,
                 getString(R.string.privacy_options),
-                showUmpOptions ? (b -> ads.showPrivacyOptionsForm(act, ok -> {
-                    if (!ok && isAdded()) {
-                        android.widget.Toast.makeText(act,
-                                R.string.privacy_options_unavailable,
-                                android.widget.Toast.LENGTH_SHORT).show();
-                    }
-                })) : null);
+                onPrivacyOptionsClick,
+                isPro);
+        final boolean[] preserveStateOnDestroy = {false};
         activeTransientModal = d;
+        activeModalPreserveOnDestroy = preserveStateOnDestroy;
+        ProEntitlementManager.EntitlementListener privacyProListener = snapshot -> {
+            if (!d.isShowing() || act.isFinishing() || act.isDestroyed()) return;
+            boolean proNow = snapshot.isPro();
+            android.widget.TextView proStatusView = d.findViewById(R.id.privacyProStatus);
+            if (proStatusView != null) {
+                proStatusView.setVisibility(proNow ? View.VISIBLE : View.GONE);
+            }
+            android.widget.TextView optionsBtn = d.findViewById(R.id.privacyOptionsBtn);
+            if (optionsBtn != null) {
+                boolean showOptionsNow = !proNow && ads.isPrivacyOptionsRequired();
+                if (showOptionsNow) {
+                    optionsBtn.setText(act.getString(R.string.privacy_options));
+                    OptionsSheet.applyButtonRole(optionsBtn);
+                    PressAnim.apply(optionsBtn);
+                    optionsBtn.setOnClickListener(v -> onPrivacyOptionsClick.accept(optionsBtn));
+                    optionsBtn.setVisibility(View.VISIBLE);
+                } else {
+                    optionsBtn.setVisibility(View.GONE);
+                }
+            }
+            PaneModalHelper.reclampHeight(d);
+        };
+        entitlementManager.addListener(privacyProListener);
         d.setOnDismissListener(dialog -> {
-            if (activeTransientModal == dialog) activeTransientModal = null;
-            if (!dismissingForDestroy) {
+            entitlementManager.removeListener(privacyProListener);
+            if (activeTransientModal == dialog) {
+                activeTransientModal = null;
+                activeModalPreserveOnDestroy = null;
+            }
+            if (!preserveStateOnDestroy[0]) {
                 privacyDialogOpen = false;
             }
         });
@@ -1562,6 +1701,19 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
                 } else {
                     exportDialogOpen = false;
                 }
+            });
+        } else if (settingsProDialogOpen) {
+            root.post(() -> {
+                if (!isAdded() || getView() == null || !settingsProDialogOpen) return;
+                if (activeTransientModal != null && activeTransientModal.isShowing()) return;
+                showSettingsAndProSheet();
+            });
+        } else if (proUpgradeDialogOpen) {
+            final String savedSku = proUpgradeSelectedSku;
+            root.post(() -> {
+                if (!isAdded() || getView() == null || !proUpgradeDialogOpen) return;
+                if (activeTransientModal != null && activeTransientModal.isShowing()) return;
+                showProUpgradeSheet(savedSku);
             });
         } else if (privacyDialogOpen) {
             root.post(() -> {
@@ -2160,6 +2312,9 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         adapter.collapseAll();
         adapter.setSelection(selection, true);
         paintSelectionBar();
+        if (getContext() != null && libraryAdContainer != null) {
+            AdMobManager.get(getContext()).updateLibraryAdVisibility(libraryAdContainer, true);
+        }
     }
 
     private void exitSelection() {
@@ -2432,8 +2587,8 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
                     adapter.paintPlayState(list, playingId, false);
                     notifyLibraryPlaybackStarted();
                     rawPlayer.play();
-                    AdMobManager.get(requireContext()).setAudioPlaybackActive(true);
-                    AdMobManager.get(requireContext()).updateLibraryAdVisibility(libraryAdContainer, true);
+                    AdMobManager.get(requireContext()).setLibraryAudioPlaybackActive(true);
+                    AdMobManager.get(requireContext()).updateLibraryAdVisibility(libraryAdContainer, selectionMode || isSearchOpen());
                     handler.post(progressTick);
                     if (startPosMs == 0L) {
                         snackText(getString(R.string.conv_preview_hint, convFmt));
@@ -2589,8 +2744,8 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         adapter.setProgress(list, takeId, startPos);
         adapter.expandDirectIfNeeded(list, takeId);
         adapter.paintPlayState(list, playingId, false);
-        AdMobManager.get(requireContext()).setAudioPlaybackActive(true);
-        AdMobManager.get(requireContext()).updateLibraryAdVisibility(libraryAdContainer, true);
+        AdMobManager.get(requireContext()).setLibraryAudioPlaybackActive(true);
+        AdMobManager.get(requireContext()).updateLibraryAdVisibility(libraryAdContainer, selectionMode || isSearchOpen());
         handler.post(progressTick);
     }
 
@@ -2610,7 +2765,7 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         }
         playPaused = true;
         if (getContext() != null) {
-            AdMobManager.get(getContext()).setAudioPlaybackActive(false);
+            AdMobManager.get(getContext()).setLibraryAudioPlaybackActive(false);
             AdMobManager.get(getContext()).updateLibraryAdVisibility(libraryAdContainer, selectionMode || isSearchOpen());
         }
         adapter.paintPlayState(list, playingId, true);
@@ -2642,8 +2797,8 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         }
         playPaused = false;
         if (getContext() != null) {
-            AdMobManager.get(getContext()).setAudioPlaybackActive(true);
-            AdMobManager.get(getContext()).updateLibraryAdVisibility(libraryAdContainer, true);
+            AdMobManager.get(getContext()).setLibraryAudioPlaybackActive(true);
+            AdMobManager.get(getContext()).updateLibraryAdVisibility(libraryAdContainer, selectionMode || isSearchOpen());
         }
         adapter.paintPlayState(list, playingId, false);
         handler.post(progressTick);
@@ -2681,7 +2836,7 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
         playPaused = false;
         rawMode = false;
         if (getContext() != null) {
-            AdMobManager.get(getContext()).setAudioPlaybackActive(false);
+            AdMobManager.get(getContext()).setLibraryAudioPlaybackActive(false);
             AdMobManager.get(getContext()).updateLibraryAdVisibility(libraryAdContainer, selectionMode || isSearchOpen());
         }
         if (rawPlayer != null) {
@@ -3976,13 +4131,20 @@ public class LibraryFragment extends Fragment implements TakesAdapter.Listener {
                 if (n == total) {
                     OptionsSheet.setAnchorView(getView());
                     OptionsSheet.showTopPopup(requireContext(), getString(R.string.export_complete_title));
+                    if (pendingExportAdRunnable != null) {
+                        handler.removeCallbacks(pendingExportAdRunnable);
+                        pendingExportAdRunnable = null;
+                    }
                     if (getActivity() != null) {
-                        final Activity act = getActivity();
-                        handler.postDelayed(() -> {
-                            if (isAdded() && AdMobManager.isActivityInForeground(act)) {
+                        Runnable exportAdRunnable = () -> {
+                            pendingExportAdRunnable = null;
+                            Activity act = getActivity();
+                            if (act != null && isAdded() && AdMobManager.isActivityInForeground(act)) {
                                 AdMobManager.get(act).onExportCompleted(act);
                             }
-                        }, 350L);
+                        };
+                        pendingExportAdRunnable = exportAdRunnable;
+                        handler.postDelayed(exportAdRunnable, 350L);
                     }
                 } else if (n > 0) {
                     OptionsSheet.setAnchorView(getView());

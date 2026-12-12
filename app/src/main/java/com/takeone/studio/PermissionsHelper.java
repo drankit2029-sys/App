@@ -185,6 +185,9 @@ public final class PermissionsHelper {
             ctx.startActivity(intent);
         } catch (Exception ignored) {
             try {
+                AdMobManager.get(ctx).clearSuppressNextAppOpen();
+            } catch (Exception ignoredAdMob) {}
+            try {
                 Toast.makeText(ctx, R.string.perm_settings_open_failed, Toast.LENGTH_SHORT).show();
             } catch (Exception ignoredToast) {}
         }

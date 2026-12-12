@@ -111,8 +111,8 @@
     <string name="tele_default_script">Hello! Welcome to TakeOne.\nTap Edit above to write or paste your script, then press Record whenever you\'re ready.</string>
     <string name="close">Close</string>
     <string name="cd_info">Privacy &amp; data</string>
-    <string name="privacy_policy_link">Open the full privacy policy online</string>
-    <string name="privacy_policy_link_label">View full policy online &#8599;</string>
+    <string name="privacy_policy_link">View full policy online, opens in browser</string>
+    <string name="privacy_policy_link_label">View full policy online</string>
     <string name="privacy_options">Privacy &amp; ad choices</string>
     <string name="ad_badge">Ad</string>
     <string name="privacy_link_failed">Could not open privacy policy</string>
@@ -137,7 +137,7 @@ The teleprompter script you save is stored on this device and is never uploaded 
 
 Crash diagnostics stay on this device. Sharing a crash report is always your choice - the share sheet lets you preview or send the redacted takeone-crash-redacted.txt file, breadcrumbs are capped at 64 KB, and crash logs are overwritten on the next crash or expire automatically after 7 days.
 
-TakeOne is free and supported by Google AdMob ads (never shown while recording, editing in Studio, or playing audio). AdMob may process device identifiers, approximate IP-based location, and ad interactions to serve and measure ads. In EEA, UK, Switzerland, and US state privacy regions, Google\'s certified consent form lets you choose or change ad preferences at any time; in other regions, you can reset or limit ad tracking in Android system settings.
+TakeOne\'s core single-track recording, editing, and mastering tools are free and supported by Google AdMob ads (never shown while recording, editing in Studio, or playing audio), and optional TakeOne Pro in-app purchases provide an ad-free TakeOne Studio &amp; Library experience while supporting ongoing development. For free users, AdMob may process device identifiers, approximate IP-based location, and ad interactions to serve and measure ads. In EEA, UK, Switzerland, and US state privacy regions, Google\'s certified consent form lets you choose or change ad preferences at any time; in other regions, you can reset or limit ad tracking in Android system settings. TakeOne Pro purchases and subscriptions are processed exclusively by Google Play Billing; TakeOne never receives your payment or UPI details.
 
 Recorded files remain yours: deleting a take moves it to a hidden local Trash folder and automatically removes it permanently on the next app launch after 7 days (or immediately if you clear app storage or uninstall). Android Auto Backup never includes your take files.</string>
     <string name="tele_import_in_editor">Imported into the editor. Save to keep it.</string>
@@ -578,6 +578,7 @@ Recorded files remain yours: deleting a take moves it to a hidden local Trash fo
     <string name="tele_seconds_short">%1$ds</string>
     <string name="a11y_graph_mode_nav">Navigation mode, press Enter to edit</string>
     <string name="a11y_graph_mode_edit">Edit mode, use arrow keys to adjust, Escape to exit</string>
+    <string name="a11y_link_opens_browser_fmt">%1$s, opens in browser</string>
     <string name="fx_slot_enabled">Enabled</string>
     <string name="fx_slot_bypassed">Bypassed</string>
     <string name="fx_slot_profile">Profile</string>
@@ -1076,4 +1077,151 @@ Recorded files remain yours: deleting a take moves it to a hidden local Trash fo
     <string name="fx_param_eq_freq_band">F%1$d</string>
     <string name="fx_param_eq_gain_band">G%1$d</string>
     <string name="share_raw_wav_title_fmt">%1$s (WAV)</string>
+
+    <!-- Settings & TakeOne Pro -->
+    <string name="cd_settings_and_pro">Settings and TakeOne Pro</string>
+    <string name="settings_pro_title">Settings &amp; TakeOne Pro</string>
+    <string name="privacy_pro_ads_disabled">TakeOne Pro active — ads are disabled</string>
+    <string name="pro_brand_name">TakeOne Pro</string>
+    <string name="pro_upgrade_title">TakeOne Pro</string>
+    <string name="pro_upgrade_subtitle">Enjoy an ad-free TakeOne Studio &amp; Library experience and support ongoing development. All core single-track recording, editing, and mastering tools remain free.</string>
+    <string name="pro_badge_best_value">BEST VALUE</string>
+    <string name="pro_badge_current_plan">CURRENT PLAN</string>
+    <string name="pro_badge_free">FREE</string>
+    <string name="pro_badge_pro">PRO</string>
+    <string name="pro_badge_pending">PENDING</string>
+    <string name="pro_badge_action_needed">ACTION NEEDED</string>
+
+    <string name="pro_plan_annual_title">Pro Annual</string>
+    <string name="pro_plan_monthly_title">Pro Monthly</string>
+    <string name="pro_plan_lifetime_title">Pro Lifetime</string>
+    <string name="pro_plan_lifetime_sub">One-time purchase · No subscription</string>
+    <string name="pro_plan_lifetime_sub_active_subscriber">One-time purchase · Cancel your existing subscription in Google Play after unlocking</string>
+
+    <string name="pro_price_per_year_fmt">%1$s / year</string>
+    <string name="pro_price_per_month_fmt">%1$s / month</string>
+    <string name="pro_per_month_equiv_fmt">(%1$s/mo equivalent)</string>
+    <string name="pro_trial_then_year_fmt">%1$s free trial, then %2$s / year</string>
+    <string name="pro_trial_then_year_fallback">Free trial, then %1$s / year</string>
+    <string name="pro_trial_intro_then_year_fmt">%1$s free trial, then %2$s, then %3$s / year</string>
+    <string name="pro_trial_intro_then_year_fallback">Free trial, then %1$s, then %2$s / year</string>
+    <string name="pro_intro_then_year_fmt">%1$s for %2$s, then %3$s / year</string>
+    <string name="pro_intro_multi_then_year_fmt">%1$s per %2$s for %3$s, then %4$s / year</string>
+    <string name="pro_intro_then_year_fallback">%1$s intro offer, then %2$s / year</string>
+    <string name="pro_trial_then_month_fmt">%1$s free trial, then %2$s / month</string>
+    <string name="pro_trial_then_month_fallback">Free trial, then %1$s / month</string>
+    <string name="pro_trial_intro_then_month_fmt">%1$s free trial, then %2$s, then %3$s / month</string>
+    <string name="pro_trial_intro_then_month_fallback">Free trial, then %1$s, then %2$s / month</string>
+    <string name="pro_intro_then_month_fmt">%1$s for %2$s, then %3$s / month</string>
+    <string name="pro_intro_multi_then_month_fmt">%1$s per %2$s for %3$s, then %4$s / month</string>
+    <string name="pro_intro_then_month_fallback">%1$s intro offer, then %2$s / month</string>
+    <string name="pro_intro_phase_fmt">%1$s for %2$s</string>
+    <string name="pro_intro_phase_multi_fmt">%1$s per %2$s for %3$s</string>
+    <string name="pro_intro_phase_fallback">%1$s intro offer</string>
+    <string name="pro_trial_timeline_header">Today · %1$s Trial · Annual Billing</string>
+    <string name="pro_trial_timeline_header_fallback">Today · Free Trial · Annual Billing</string>
+    <string name="pro_trial_intro_timeline_header">Today · %1$s Trial · Intro Offer · Annual Billing</string>
+    <string name="pro_trial_intro_timeline_header_fallback">Today · Free Trial · Intro Offer · Annual Billing</string>
+    <string name="pro_trial_timeline_steps">Today: %1$s trial starts immediately
+Anytime: Cancel in Google Play Subscriptions before trial ends
+After trial: %2$s / year billed unless canceled in Google Play</string>
+    <string name="pro_trial_timeline_steps_fallback">Today: Free trial starts immediately
+Anytime: Cancel in Google Play Subscriptions before trial ends
+After trial: %1$s / year billed unless canceled in Google Play</string>
+    <string name="pro_trial_intro_timeline_steps">Today: %1$s trial starts immediately
+Anytime: Cancel in Google Play Subscriptions before trial ends
+After trial: %2$s, then %3$s / year billed unless canceled in Google Play</string>
+    <string name="pro_trial_intro_timeline_steps_fallback">Today: Free trial starts immediately
+Anytime: Cancel in Google Play Subscriptions before trial ends
+After trial: %1$s, then %2$s / year billed unless canceled in Google Play</string>
+
+    <string name="pro_annual_disclosure">Billed annually via Google Play. Automatically renews unless canceled at least 24 hours before the end of the current period in Google Play Subscriptions. Uninstalling the app does not cancel a subscription.</string>
+    <string name="pro_monthly_disclosure">Billed monthly via Google Play. Automatically renews unless canceled at least 24 hours before the end of the current period in Google Play Subscriptions. Uninstalling the app does not cancel a subscription.</string>
+
+    <string name="pro_period_days_fmt">%1$d-day</string>
+    <string name="pro_period_one_month">1-month</string>
+    <string name="pro_period_months_fmt">%1$d-month</string>
+    <string name="pro_period_one_year">1-year</string>
+    <string name="pro_period_years_fmt">%1$d-year</string>
+    <plurals name="pro_duration_days">
+        <item quantity="one">%1$d day</item>
+        <item quantity="other">%1$d days</item>
+    </plurals>
+    <plurals name="pro_duration_months">
+        <item quantity="one">%1$d month</item>
+        <item quantity="other">%1$d months</item>
+    </plurals>
+    <plurals name="pro_duration_years">
+        <item quantity="one">%1$d year</item>
+        <item quantity="other">%1$d years</item>
+    </plurals>
+    <string name="pro_unit_day">day</string>
+    <string name="pro_unit_week">week</string>
+    <string name="pro_unit_month">month</string>
+    <string name="pro_unit_year">year</string>
+    <string name="pro_trial_period_default">Free</string>
+
+    <string name="pro_loading_plans">Loading plans from Google Play…</string>
+    <string name="pro_loading_plans_short">Loading plans…</string>
+    <string name="pro_billing_unavailable">Google Play Billing is unavailable on this device</string>
+    <string name="pro_catalog_load_failed">Unable to load plans from Google Play. Check your connection and tap Retry.</string>
+    <string name="pro_subs_unsupported">Subscriptions are not supported on this device. Lifetime unlock remains available.</string>
+    <string name="pro_subs_unsupported_note_no_lifetime">Subscriptions are not supported on this device.</string>
+    <string name="pro_retry">Retry</string>
+
+    <string name="pro_lifetime_active_title">TakeOne Pro Lifetime Active</string>
+    <string name="pro_lifetime_active_sub">Ad-free TakeOne Studio &amp; Library is active permanently. Thank you for supporting TakeOne!</string>
+    <string name="pro_status_free_title">TakeOne Free</string>
+    <string name="pro_status_free_sub">Core Studio tools unlocked with muted, consent-managed ads.</string>
+    <string name="pro_status_lifetime_title">TakeOne Pro (Lifetime)</string>
+    <string name="pro_status_lifetime_sub">Permanent unlock · No subscription · Ads disabled.</string>
+    <string name="pro_status_sub_title_fmt">TakeOne Pro (%1$s)</string>
+    <string name="pro_status_active_sub">Subscription active · Ads disabled.</string>
+    <string name="pro_status_canceling_sub">Active until end of current billing period · Auto-renewal off.</string>
+    <string name="pro_status_pending_title">TakeOne Pro (Pending)</string>
+    <string name="pro_status_suspended_title">TakeOne Pro (Action Needed)</string>
+
+    <string name="pro_deferred_switch_banner">%1$s active — scheduled switch to %2$s at next renewal</string>
+    <string name="pro_pending_plan_change_banner">Plan change payment pending confirmation from Google Play.</string>
+    <string name="pro_pending_banner">Payment pending confirmation from Google Play. TakeOne Pro will unlock automatically as soon as payment clears.</string>
+    <string name="pro_suspended_banner">Subscription paused or payment issue — manage in Google Play</string>
+    <string name="pro_pending_payment_expired">Your pending Google Play payment did not complete. You can retry anytime from Settings &amp; TakeOne Pro.</string>
+
+    <string name="pro_cancel_recurring_title">Cancel recurring subscription?</string>
+    <string name="pro_cancel_recurring_msg">TakeOne Pro Lifetime is now active! To avoid future renewals on your previous subscription, please cancel it in Google Play Subscriptions.</string>
+    <string name="pro_manage_subscription">Manage Subscription</string>
+    <string name="pro_manage_sub_open_failed">Could not open Google Play Subscriptions</string>
+
+    <string name="pro_cta_continue">Continue</string>
+    <string name="pro_cta_unavailable">Unavailable</string>
+    <string name="pro_cta_current_plan">Current plan</string>
+    <string name="pro_cta_switch_scheduled">Switch scheduled</string>
+    <string name="pro_cta_purchase_pending">Purchase pending…</string>
+    <string name="pro_cta_unlock_lifetime_fmt">Unlock Lifetime · %1$s</string>
+    <string name="pro_cta_switch_plan_fmt">Switch to %1$s</string>
+    <string name="pro_cta_start_trial_fmt">Start %1$s Free Trial</string>
+    <string name="pro_cta_start_trial_fallback">Start Free Trial</string>
+    <string name="pro_cta_start_intro_offer">Start Intro Offer · %1$s</string>
+    <string name="pro_cta_subscribe_annual_fmt">Subscribe Annually · %1$s</string>
+    <string name="pro_cta_subscribe_monthly_fmt">Subscribe Monthly · %1$s</string>
+    <string name="pro_purchase_launch_failed">Could not start Google Play purchase flow</string>
+    <string name="pro_purchase_error_generic">Purchase could not be completed. Please try again.</string>
+    <string name="pro_purchase_already_owned">You already own this TakeOne Pro plan. Tap Restore Purchases to sync.</string>
+    <string name="pro_purchase_service_unavailable">Unable to reach Google Play. Check your connection and try again.</string>
+    <string name="pro_purchase_item_unavailable">This TakeOne Pro plan is currently unavailable on Google Play.</string>
+
+    <string name="pro_restore_purchases">Restore Purchases</string>
+    <string name="pro_restoring">Restoring…</string>
+    <string name="pro_restore_success">TakeOne Pro restored</string>
+    <string name="pro_restore_none_found">No active TakeOne Pro purchases found on this Google account</string>
+
+    <string name="settings_row_upgrade_title">Upgrade to TakeOne Pro</string>
+    <string name="settings_row_upgrade_sub">Go ad-free and support TakeOne development</string>
+    <string name="settings_row_view_plans_title">View Plans</string>
+    <string name="settings_row_switch_plans_title">Switch Plan or Upgrade</string>
+    <string name="settings_row_switch_plans_sub">Switch billing cycle or upgrade to Lifetime</string>
+    <string name="settings_row_manage_sub_sub">Cancel, pause, or update payment in Google Play</string>
+    <string name="settings_row_restore_sub">Sync existing purchases with Google Play</string>
+    <string name="settings_row_restore_checking">Checking Google Play Billing…</string>
+    <string name="settings_row_privacy_sub">On-device audio, privacy policy, and ad choices</string>
 </resources>

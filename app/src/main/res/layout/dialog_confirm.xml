@@ -15,6 +15,7 @@
         android:padding="20dp">
 
     <FrameLayout
+        android:id="@+id/dialogIconBg"
         android:layout_width="64dp"
         android:layout_height="64dp"
         android:background="@drawable/bg_icon_danger">
@@ -57,7 +58,12 @@
         <TextView
             android:id="@+id/dialogCancel"
             android:layout_width="0dp"
-            android:layout_height="48dp"
+            android:layout_height="match_parent"
+            android:minHeight="48dp"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+            android:paddingTop="10dp"
+            android:paddingBottom="10dp"
             android:layout_marginEnd="6dp"
             android:layout_weight="1"
             android:background="@drawable/bg_btn_ghost"
@@ -72,7 +78,12 @@
         <TextView
             android:id="@+id/dialogConfirm"
             android:layout_width="0dp"
-            android:layout_height="48dp"
+            android:layout_height="match_parent"
+            android:minHeight="48dp"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+            android:paddingTop="10dp"
+            android:paddingBottom="10dp"
             android:layout_marginStart="6dp"
             android:layout_weight="1"
             android:background="@drawable/bg_btn_primary"

@@ -349,6 +349,7 @@ public final class OptionsSheet {
 
         TextView titleView = root.findViewById(R.id.dialogTitle);
         titleView.setText(title != null ? title : "");
+        ViewCompat.setAccessibilityHeading(titleView, true);
         TextView subView = root.findViewById(R.id.dialogSubtitle);
         if (subtitle != null && !subtitle.isEmpty()) {
             subView.setText(subtitle);
@@ -371,14 +372,15 @@ public final class OptionsSheet {
             if (item == null) continue;
             TextView btn = new TextView(ctx);
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    0, dp(ctx, 48), 1f);
+                    0, LinearLayout.LayoutParams.MATCH_PARENT, 1f);
             if (i > 0) lp.setMarginStart(dp(ctx, 10));
             btn.setLayoutParams(lp);
+            btn.setMinHeight(dp(ctx, 48));
             btn.setGravity(Gravity.CENTER);
             btn.setText(item.label);
             btn.setTextSize(14f);
             btn.setTypeface(btn.getTypeface(), android.graphics.Typeface.BOLD);
-            btn.setPadding(dp(ctx, 10), 0, dp(ctx, 10), 0);
+            btn.setPadding(dp(ctx, 10), dp(ctx, 8), dp(ctx, 10), dp(ctx, 8));
             if (item.icon != 0) {
                 btn.setCompoundDrawablesRelativeWithIntrinsicBounds(
                         item.icon, 0, 0, 0);
@@ -502,7 +504,7 @@ public final class OptionsSheet {
         if (presetHint != null && !presetHint.isEmpty()) {
             TextView hint = new TextView(ctx);
             hint.setText(presetHint);
-            hint.setTextSize(10.5f);
+            hint.setTextSize(12f);
             hint.setTextColor(0xFF9AA3AF);
             LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
@@ -520,7 +522,7 @@ public final class OptionsSheet {
         final java.util.List<TextView> chipNames = new java.util.ArrayList<>();
         final java.util.List<TextView> chipSizes = new java.util.ArrayList<>();
         final TextView formatHintView = new TextView(ctx);
-        formatHintView.setTextSize(10.5f);
+        formatHintView.setTextSize(12f);
         formatHintView.setTextColor(0xFF9AA3AF);
         for (Item item : state.presets()) {
             final Item it = item;
@@ -540,7 +542,7 @@ public final class OptionsSheet {
                     sub.setSingleLine(false);
                     sub.setMaxLines(2);
                     sub.setText(it.sub);
-                    if (isLand) sub.setTextSize(10.5f);
+                    if (isLand) sub.setTextSize(12f);
                     sub.setVisibility(View.VISIBLE);
                 } else {
                     sub.setVisibility(View.GONE);
@@ -602,7 +604,7 @@ public final class OptionsSheet {
 
             TextView name = new TextView(ctx);
             name.setText(c.label);
-            name.setTextSize(isLand ? 11 : 12);
+            name.setTextSize(12f);
             name.setTypeface(null, android.graphics.Typeface.BOLD);
             name.setGravity(Gravity.CENTER);
             name.setSingleLine(true);
@@ -611,7 +613,7 @@ public final class OptionsSheet {
 
             TextView size = new TextView(ctx);
             size.setText(c.size);
-            size.setTextSize(9.5f);
+            size.setTextSize(12f);
             size.setGravity(Gravity.CENTER);
             size.setSingleLine(true);
             size.setAlpha(c.checked ? 1.0f : 0.85f);
@@ -670,7 +672,7 @@ public final class OptionsSheet {
     private static TextView sectionLabel(Context ctx, String text, int topMarginDp) {
         TextView tv = new TextView(ctx);
         tv.setText(text);
-        tv.setTextSize(10);
+        tv.setTextSize(12f);
         tv.setLetterSpacing(0.1f);
         tv.setTextColor(0xFF9AA3AF);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -901,12 +903,24 @@ public final class OptionsSheet {
         View root = LayoutInflater.from(ctx).inflate(R.layout.dialog_confirm, null);
         dialog.setContentView(root);
 
-        ((TextView) root.findViewById(R.id.dialogTitle)).setText(title);
+        TextView titleView = root.findViewById(R.id.dialogTitle);
+        titleView.setText(title);
+        ViewCompat.setAccessibilityHeading(titleView, true);
         ((TextView) root.findViewById(R.id.dialogMessage)).setText(message);
         ImageView icon = root.findViewById(R.id.dialogIcon);
         icon.setImageResource(iconRes);
-        View iconBg = icon != null && icon.getParent() instanceof View
-                ? (View) icon.getParent() : null;
+        View iconBg = root.findViewById(R.id.dialogIconBg);
+        if (iconBg == null && icon != null && icon.getParent() instanceof View) {
+            iconBg = (View) icon.getParent();
+        }
+        if (!danger && iconRes == R.drawable.ic_warning) {
+            if (iconBg != null) {
+                iconBg.setBackgroundResource(R.drawable.bg_icon_warning);
+            }
+            if (icon != null) {
+                icon.setColorFilter(ContextCompat.getColor(ctx, R.color.perm_warning));
+            }
+        }
 
         TextView cancel = root.findViewById(R.id.dialogCancel);
         TextView confirm = root.findViewById(R.id.dialogConfirm);
@@ -977,11 +991,23 @@ public final class OptionsSheet {
                                   boolean showPrivacyOptions,
                                   String privacyOptionsLabel,
                                   java.util.function.Consumer<TextView> onPrivacyOptions) {
+        return showInfo(ctx, title, body, linkLabel, linkUrl,
+                showPrivacyOptions, privacyOptionsLabel, onPrivacyOptions, false);
+    }
+
+    public static Dialog showInfo(Context ctx, String title, String body,
+                                  String linkLabel, String linkUrl,
+                                  boolean showPrivacyOptions,
+                                  String privacyOptionsLabel,
+                                  java.util.function.Consumer<TextView> onPrivacyOptions,
+                                  boolean isProActive) {
         Dialog dialog = new Dialog(ctx, R.style.TakeOneCenterDialog);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         View root = LayoutInflater.from(ctx).inflate(R.layout.dialog_privacy, null);
         dialog.setContentView(root);
-        ((TextView) root.findViewById(R.id.privacyTitle)).setText(title);
+        TextView titleView = root.findViewById(R.id.privacyTitle);
+        titleView.setText(title);
+        ViewCompat.setAccessibilityHeading(titleView, true);
         ((TextView) root.findViewById(R.id.privacyBody)).setText(body);
         ScrollView privacyScroll = root.findViewById(R.id.privacyScroll);
         attachScrollEdgeFades(privacyScroll,
@@ -993,7 +1019,7 @@ public final class OptionsSheet {
             link.setText(linkLabel);
             link.setVisibility(View.VISIBLE);
             link.setContentDescription(
-                    ctx.getString(R.string.privacy_policy_link));
+                    ctx.getString(R.string.a11y_link_opens_browser_fmt, linkLabel));
             link.setOnClickListener(v -> {
                 try {
                     android.content.Intent i = new android.content.Intent(
@@ -1012,11 +1038,15 @@ public final class OptionsSheet {
         } else {
             link.setVisibility(View.GONE);
         }
+        TextView privacyProStatus = root.findViewById(R.id.privacyProStatus);
+        if (privacyProStatus != null) {
+            privacyProStatus.setVisibility(isProActive ? View.VISIBLE : View.GONE);
+        }
         TextView privacyOptions = root.findViewById(R.id.privacyOptionsBtn);
         applyButtonRole(link);
         PressAnim.apply(link);
         if (privacyOptions != null) {
-            if (showPrivacyOptions && onPrivacyOptions != null) {
+            if (!isProActive && showPrivacyOptions && onPrivacyOptions != null) {
                 if (privacyOptionsLabel != null && !privacyOptionsLabel.isEmpty()) {
                     privacyOptions.setText(privacyOptionsLabel);
                 }
@@ -1754,7 +1784,7 @@ public final class OptionsSheet {
 
     /**
      * Anchors a dialog at the top edge as a floating banner: no dim, no
-     * outside-touch blocking, full width with a small inset.
+     * outside-touch blocking, no focus stealing, full width with a small inset.
      */
     public static void styleAsTopPopup(Dialog dialog) {
         Window w = dialog.getWindow();
@@ -1762,7 +1792,8 @@ public final class OptionsSheet {
         Context ctx = dialog.getContext();
         w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
         w.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-        w.addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL);
+        w.addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
         w.setDimAmount(0f);
         w.setGravity(Gravity.TOP | Gravity.CENTER_HORIZONTAL);
         w.setWindowAnimations(R.style.TopPopupAnim);
@@ -1804,7 +1835,7 @@ public final class OptionsSheet {
         styleCentered(dialog, maxWidthDp > MAX_DIALOG_WIDTH_DP);
     }
 
-    private static void attachScrollEdgeFades(@Nullable ScrollView scroll,
+    static void attachScrollEdgeFades(@Nullable ScrollView scroll,
                                               @Nullable View topFade,
                                               @Nullable View bottomFade) {
         if (scroll == null) return;
@@ -1815,6 +1846,16 @@ public final class OptionsSheet {
             setScrollFadeVisible(bottomFade, scroll.canScrollVertically(1));
         };
         scroll.setOnScrollChangeListener((v, sx, sy, osx, osy) -> update.run());
+        View.OnLayoutChangeListener layoutListener =
+                (v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) ->
+                        scroll.post(update);
+        scroll.addOnLayoutChangeListener(layoutListener);
+        if (scroll.getChildCount() > 0) {
+            View child = scroll.getChildAt(0);
+            if (child != null) {
+                child.addOnLayoutChangeListener(layoutListener);
+            }
+        }
         scroll.post(update);
     }
 

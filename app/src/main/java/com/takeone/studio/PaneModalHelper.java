@@ -28,7 +28,7 @@ import java.util.WeakHashMap;
  * phones and cleanly over their owning pane ({@code R.id.libraryPane} or
  * {@code R.id.studioPane}/{@code R.id.studioContainer}) in active two-pane
  * split layouts, so dialogs never appear small or squeezed, never straddle
- * the split divider, and stay bounded within 84% of screen height.
+ * the split divider, and stay bounded within 92% of screen height.
  */
 public final class PaneModalHelper {
 
@@ -56,7 +56,7 @@ public final class PaneModalHelper {
     private static final int TWO_PANE_MIN_COMFORTABLE_WIDTH_DP = 320;
 
     /** Maximum dialog height as a fraction of the host window height. */
-    private static final float MAX_HEIGHT_FRACTION = 0.84f;
+    private static final float MAX_HEIGHT_FRACTION = 0.92f;
 
     private static final class Placement {
         @Nullable final WeakReference<Activity> activity;
@@ -80,6 +80,8 @@ public final class PaneModalHelper {
      * be re-centered on fold/rotation and safely dismissed on Activity destroy.
      */
     private static final WeakHashMap<Dialog, Placement> ACTIVE_DIALOGS = new WeakHashMap<>();
+    private static final WeakHashMap<Dialog, View.OnAttachStateChangeListener> DETACH_LISTENERS =
+            new WeakHashMap<>();
 
     private PaneModalHelper() {}
 
@@ -161,7 +163,11 @@ public final class PaneModalHelper {
             activity = dialog.getOwnerActivity();
         }
 
-        ACTIVE_DIALOGS.put(dialog, new Placement(activity, anchorPane, paneViewId, wide));
+        synchronized (ACTIVE_DIALOGS) {
+            ACTIVE_DIALOGS.put(dialog, new Placement(activity, anchorPane, paneViewId, wide));
+        }
+        AdMobManager.registerModalDialog(dialog);
+        attachModalDetachListener(dialog, w);
 
         if (activity == null) {
             applySinglePaneCentering(dialog, w, null, wide);
@@ -184,18 +190,59 @@ public final class PaneModalHelper {
         applyPaneCentering(dialog, w, activity, owningPane, wide);
     }
 
+    private static void attachModalDetachListener(@NonNull Dialog dialog, @NonNull Window w) {
+        View decor = w.getDecorView();
+        if (decor == null) return;
+        View.OnAttachStateChangeListener listener;
+        final WeakReference<Dialog> dialogRef = new WeakReference<>(dialog);
+        synchronized (DETACH_LISTENERS) {
+            if (DETACH_LISTENERS.containsKey(dialog)) {
+                return;
+            }
+            listener = new View.OnAttachStateChangeListener() {
+                @Override
+                public void onViewAttachedToWindow(@NonNull View v) {
+                }
+
+                @Override
+                public void onViewDetachedFromWindow(@NonNull View v) {
+                    v.removeOnAttachStateChangeListener(this);
+                    Dialog d = dialogRef.get();
+                    if (d != null) {
+                        synchronized (DETACH_LISTENERS) {
+                            DETACH_LISTENERS.remove(d);
+                        }
+                        synchronized (ACTIVE_DIALOGS) {
+                            ACTIVE_DIALOGS.remove(d);
+                        }
+                        AdMobManager.unregisterModalDialog(d);
+                    }
+                }
+            };
+            DETACH_LISTENERS.put(dialog, listener);
+        }
+        decor.addOnAttachStateChangeListener(listener);
+    }
+
     /**
      * Re-centers all currently showing dialogs owned by {@code activity} after
      * a configuration change (fold/unfold, rotation, split resize).
      */
     public static void recenterAll(@Nullable Activity activity) {
         if (activity == null) return;
-        List<Map.Entry<Dialog, Placement>> snapshot = new ArrayList<>(ACTIVE_DIALOGS.entrySet());
+        final List<Map.Entry<Dialog, Placement>> snapshot;
+        synchronized (ACTIVE_DIALOGS) {
+            snapshot = new ArrayList<>(ACTIVE_DIALOGS.entrySet());
+        }
         for (Map.Entry<Dialog, Placement> entry : snapshot) {
             Dialog d = entry.getKey();
             Placement p = entry.getValue();
             if (d == null || p == null || !d.isShowing()) {
-                if (d != null) ACTIVE_DIALOGS.remove(d);
+                if (d != null) {
+                    synchronized (ACTIVE_DIALOGS) {
+                        ACTIVE_DIALOGS.remove(d);
+                    }
+                }
                 continue;
             }
             Activity owner = resolveOwnerActivity(d, p);
@@ -210,19 +257,48 @@ public final class PaneModalHelper {
     }
 
     /**
+     * Re-runs window-insets height clamping for a currently showing dialog after
+     * dynamic content visibility or text updates.
+     */
+    public static void reclampHeight(@Nullable Dialog dialog) {
+        if (dialog == null || !dialog.isShowing() || dialog.getWindow() == null) return;
+        View decor = dialog.getWindow().getDecorView();
+        if (decor != null) {
+            decor.post(() -> {
+                if (dialog.isShowing()) {
+                    ViewCompat.requestApplyInsets(decor);
+                }
+            });
+        }
+    }
+
+    /**
      * Safely dismisses all tracked dialogs owned by {@code activity} (for
      * example in {@code Activity.onDestroy()}) to prevent {@code WindowLeaked}.
      */
     public static void dismissAllForActivity(@Nullable Activity activity) {
         if (activity == null) return;
-        List<Map.Entry<Dialog, Placement>> snapshot = new ArrayList<>(ACTIVE_DIALOGS.entrySet());
+        List<Map.Entry<Dialog, Placement>> snapshot;
+        synchronized (ACTIVE_DIALOGS) {
+            snapshot = new ArrayList<>(ACTIVE_DIALOGS.entrySet());
+        }
         for (Map.Entry<Dialog, Placement> entry : snapshot) {
             Dialog d = entry.getKey();
             Placement p = entry.getValue();
             if (d == null) continue;
             Activity owner = resolveOwnerActivity(d, p);
             if (owner != activity) continue;
-            ACTIVE_DIALOGS.remove(d);
+            synchronized (ACTIVE_DIALOGS) {
+                ACTIVE_DIALOGS.remove(d);
+            }
+            View.OnAttachStateChangeListener listener;
+            synchronized (DETACH_LISTENERS) {
+                listener = DETACH_LISTENERS.remove(d);
+            }
+            if (listener != null && d.getWindow() != null && d.getWindow().getDecorView() != null) {
+                d.getWindow().getDecorView().removeOnAttachStateChangeListener(listener);
+            }
+            AdMobManager.unregisterModalDialog(d);
             if (d.isShowing()) {
                 try {
                     d.dismiss();
@@ -275,7 +351,10 @@ public final class PaneModalHelper {
     }
 
     private static boolean isMarkedWide(@NonNull Dialog dialog) {
-        Placement p = ACTIVE_DIALOGS.get(dialog);
+        final Placement p;
+        synchronized (ACTIVE_DIALOGS) {
+            p = ACTIVE_DIALOGS.get(dialog);
+        }
         if (p != null && p.wide) {
             return true;
         }
@@ -421,7 +500,7 @@ public final class PaneModalHelper {
                     : v.getResources().getDisplayMetrics().heightPixels;
             int availableHeight = Math.max(1,
                     hostHeight - safeBars.top - Math.max(safeBars.bottom, ime.bottom));
-            int maxCap = Math.max(1, Math.round(availableHeight * 0.92f));
+            int maxCap = Math.max(1, Math.round(availableHeight * MAX_HEIGHT_FRACTION));
             v.measure(
                     View.MeasureSpec.makeMeasureSpec(dialogWidth, View.MeasureSpec.EXACTLY),
                     View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));

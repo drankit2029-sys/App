@@ -81,10 +81,10 @@
                 android:layout_marginStart="@dimen/lib_header_btn_gap"
                 android:background="@drawable/bg_icon_circle"
                 android:clickable="true"
-                android:contentDescription="@string/cd_info"
+                android:contentDescription="@string/cd_settings_and_pro"
                 android:focusable="true"
                 android:padding="@dimen/lib_header_btn_pad"
-                android:src="@drawable/ic_info"
+                android:src="@drawable/ic_settings_pro"
                 android:foreground="@drawable/ripple_circle" />
 
             <ImageView

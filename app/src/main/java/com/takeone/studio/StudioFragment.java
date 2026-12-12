@@ -1530,12 +1530,12 @@ public class StudioFragment extends Fragment {
                 });
             }
         }
-        AdMobManager.get(requireContext()).preloadInterstitial();
 
         if (restoredTeleControlsExpanded && teleControls != null) {
             teleControls.setVisibility(View.VISIBLE);
-            if (teleTitle != null) {
-                teleTitle.setSelected(true);
+            View localTeleTitle = v.findViewById(R.id.teleTitle);
+            if (localTeleTitle != null) {
+                localTeleTitle.setSelected(true);
             }
         }
         setEditorStripVisible(View.VISIBLE, false);
@@ -3192,6 +3192,7 @@ public class StudioFragment extends Fragment {
                                 "*/*"
                         });
                     } catch (Exception e) {
+                        AdMobManager.get(requireContext()).clearSuppressNextAppOpen();
                         Toast.makeText(requireContext(),
                                 getString(R.string.tele_import_failed),
                                 Toast.LENGTH_SHORT).show();
@@ -5878,7 +5879,7 @@ public class StudioFragment extends Fragment {
                         livePreviewDsp = null;
                         abandonPreviewAudioFocus();
                         if (getContext() != null) {
-                            AdMobManager.get(getContext()).setAudioPlaybackActive(false);
+                            AdMobManager.get(getContext()).setStudioAudioPlaybackActive(false);
                         }
                         try {
                             slot[0].stop();
@@ -5943,7 +5944,7 @@ public class StudioFragment extends Fragment {
                         ((MainActivity) getActivity()).onStudioAudioStarted();
                     }
                     if (getContext() != null) {
-                        AdMobManager.get(getContext()).setAudioPlaybackActive(true);
+                        AdMobManager.get(getContext()).setStudioAudioPlaybackActive(true);
                     }
                     studioPreviewPlayer = player;
                     scheduleWaveFrame();
@@ -6230,7 +6231,7 @@ public class StudioFragment extends Fragment {
                     livePreviewDsp = null;
                     abandonPreviewAudioFocus();
                     if (getContext() != null) {
-                        AdMobManager.get(getContext()).setAudioPlaybackActive(false);
+                        AdMobManager.get(getContext()).setStudioAudioPlaybackActive(false);
                     }
                     try {
                         slot[0].stop();
@@ -6265,7 +6266,7 @@ public class StudioFragment extends Fragment {
                         previewPlaysRenderedFx = false;
                         abandonPreviewAudioFocus();
                         if (getContext() != null) {
-                            AdMobManager.get(getContext()).setAudioPlaybackActive(false);
+                            AdMobManager.get(getContext()).setStudioAudioPlaybackActive(false);
                         }
                         paintEditorStrip();
                         paintFxPanelControls();
@@ -6295,7 +6296,7 @@ public class StudioFragment extends Fragment {
                         ((MainActivity) getActivity()).onStudioAudioStarted();
                     }
                     if (getContext() != null) {
-                        AdMobManager.get(getContext()).setAudioPlaybackActive(true);
+                        AdMobManager.get(getContext()).setStudioAudioPlaybackActive(true);
                     }
                     studioPreviewPlayer = player;
                     previewPlaysLiveFx = true;
@@ -6315,7 +6316,7 @@ public class StudioFragment extends Fragment {
                     previewPlaysRenderedFx = false;
                     abandonPreviewAudioFocus();
                     if (getContext() != null) {
-                        AdMobManager.get(getContext()).setAudioPlaybackActive(false);
+                        AdMobManager.get(getContext()).setStudioAudioPlaybackActive(false);
                     }
                     paintEditorStrip();
                     paintFxPanelControls();
@@ -6374,7 +6375,7 @@ public class StudioFragment extends Fragment {
         previewPlaysRenderedFx = false;
         livePreviewDsp = null;
         if (getContext() != null) {
-            AdMobManager.get(getContext()).setAudioPlaybackActive(false);
+            AdMobManager.get(getContext()).setStudioAudioPlaybackActive(false);
         }
         if (fxPreviewPreparing) cancelRenderedFxPreviewRender();
         if (player != null) {
@@ -10503,7 +10504,6 @@ public class StudioFragment extends Fragment {
         showAddEffectSearchDialog(initialQuery, 0);
     }
 
-    @android.annotation.SuppressLint("ClickableViewAccessibility")
     private void showAddEffectSearchDialog(@Nullable String initialQuery, int initialCategoryIdx) {
         if (!isAdded()) return;
         Context ctx = requireContext();

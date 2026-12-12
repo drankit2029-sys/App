@@ -1,0 +1,4 @@
+• TakeOne Pro (Monthly, Annual, and Lifetime) via Google Play Billing — ad-free Studio & Library while supporting development; core tools stay free
+• New Settings & TakeOne Pro hub with plan management, Restore Purchases, and Privacy & Data controls
+• Upgraded Google Play Billing 8.3.0 with offline entitlement support and transparent subscription disclosures
+• Accessibility, RTL layout, and configuration-change reliability improvements

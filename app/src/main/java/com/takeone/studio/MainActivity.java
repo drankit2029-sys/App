@@ -84,6 +84,30 @@ public class MainActivity extends AppCompatActivity {
     private boolean libraryCollapsed;
     private boolean twoPane;
     private int activeLayoutBucket = -1;
+    private final ProEntitlementManager.EntitlementListener proEntitlementListener =
+            new ProEntitlementManager.EntitlementListener() {
+                @Override
+                public void onEntitlementChanged(
+                        @androidx.annotation.NonNull ProEntitlementManager.EntitlementSnapshot snapshot) {
+                    // AdMobManager and open sheets react directly; MainActivity only surfaces one-time events.
+                }
+
+                @Override
+                public void onPendingPaymentDidNotComplete() {
+                    if (isFinishing() || isDestroyed()) return;
+                    View anchor = findViewById(R.id.root);
+                    if (anchor != null) {
+                        com.google.android.material.snackbar.Snackbar.make(
+                                anchor,
+                                R.string.pro_pending_payment_expired,
+                                com.google.android.material.snackbar.Snackbar.LENGTH_LONG).show();
+                    } else {
+                        Toast.makeText(MainActivity.this,
+                                R.string.pro_pending_payment_expired,
+                                Toast.LENGTH_LONG).show();
+                    }
+                }
+            };
     private static Bundle pendingStudioReopenArgs = null;
     private static Bundle pendingStudioReopenState = null;
     private static boolean pendingStudioReopen = false;
@@ -270,8 +294,10 @@ public class MainActivity extends AppCompatActivity {
         handleOpenStudioIntent(getIntent());
         // Library loads async (Room + disk reconcile). Recovery + first paint
         // wait for it so prompts see adopted orphans and pruned rows.
+        ProEntitlementManager proMgr = ProEntitlementManager.get(this);
+        proMgr.addListener(proEntitlementListener);
+        proMgr.preloadAsync(this, this, null);
         TakesRepository.init(this);
-        AdMobManager.get(this).init(this);
         TakesRepository.onReady(() -> {
             if (!recoveryChecked) {
                 recoveryChecked = true;
@@ -408,15 +434,20 @@ public class MainActivity extends AppCompatActivity {
                                 IO_EXECUTOR.execute(() -> {
                                     Intent chooser = CrashLog.buildShareChooserIntent(appCtx, crash);
                                     runOnUiThread(() -> {
-                                        if (isFinishing() || isDestroyed()) return;
+                                        if (isFinishing() || isDestroyed()) {
+                                            AdMobManager.get(appCtx).clearSuppressNextAppOpen();
+                                            return;
+                                        }
                                         if (chooser != null) {
                                             try {
                                                 startActivity(chooser);
                                             } catch (Exception e) {
+                                                AdMobManager.get(appCtx).clearSuppressNextAppOpen();
                                                 Toast.makeText(this, getString(R.string.err_share_crash_report),
                                                         Toast.LENGTH_SHORT).show();
                                             }
                                         } else {
+                                            AdMobManager.get(appCtx).clearSuppressNextAppOpen();
                                             Toast.makeText(this, getString(R.string.err_share_crash_report),
                                                     Toast.LENGTH_SHORT).show();
                                         }
@@ -468,6 +499,7 @@ public class MainActivity extends AppCompatActivity {
         super.onResume();
         updateBackCallbackEnabled();
         AdMobManager.get(this).setStudioActive(inStudio);
+        ProEntitlementManager.get(this).onActivityResumed(this);
         AdMobManager.get(this).onMainActivityResumed(this, inStudio);
         syncFabWithEngine();
         if (splitController != null) {
@@ -500,6 +532,7 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        ProEntitlementManager.get(this).removeListener(proEntitlementListener);
         cancelStopSplitAnimator();
         if (transportOffsetAnimator != null) {
             transportOffsetAnimator.cancel();
@@ -576,7 +609,6 @@ public class MainActivity extends AppCompatActivity {
 
     private void openFreshStudioNow() {
         inStudio = true;
-        AdMobManager.get(this).preloadInterstitial();
         syncFabWithEngine();
         showStudio(new StudioFragment());
     }
@@ -794,7 +826,6 @@ public class MainActivity extends AppCompatActivity {
     private void openStudioWithSession(String rawPath, boolean autostart,
                                        long editSourceId, String editSourceTitle) {
         inStudio = true;
-        AdMobManager.get(this).preloadInterstitial();
         syncFabWithEngine();
         StudioFragment f = new StudioFragment();
         Bundle b = new Bundle();

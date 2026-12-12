@@ -58,8 +58,8 @@ android {
         applicationId "com.takeone.studio"
         minSdk 24
         targetSdk 36
-        versionCode 4
-        versionName "1.3.0"
+        versionCode 5
+        versionName "2.0.0"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         manifestPlaceholders = [admobAppId: admobAppId]
         buildConfigField "String", "ADMOB_APP_ID", "\"${admobAppId}\""
@@ -137,7 +137,7 @@ android {
 }
 
 def roomVersion = '2.6.1'
-def admobVersion = '23.6.0'
+def admobVersion = '25.5.0'
 
 dependencies {
     implementation 'androidx.appcompat:appcompat:1.6.1'
@@ -150,9 +150,11 @@ dependencies {
     implementation "androidx.room:room-runtime:$roomVersion"
     annotationProcessor "androidx.room:room-compiler:$roomVersion"
 
-    // Google Mobile Ads SDK (AdMob) for ad-supported free release.
+    // Google Mobile Ads SDK (AdMob) + UMP for ad-supported free tier.
     implementation "com.google.android.gms:play-services-ads:$admobVersion"
-    implementation 'com.google.android.ump:user-messaging-platform:3.1.0'
+    implementation 'com.google.android.ump:user-messaging-platform:4.0.0'
+    // Google Play Billing Library 8.3.0 for TakeOne Pro subscriptions & lifetime unlock.
+    implementation 'com.android.billingclient:billing:8.3.0'
     // play-services-ads constrains com.google.guava:listenablefuture to the
     // empty 9999.0 artifact (it assumes apps bring Guava), which otherwise
     // strips ListenableFuture off the classpath and breaks WorkManager's
@@ -228,7 +230,7 @@ tasks.register("verifyReleaseSigning") {
     }
 }
 
-tasks.register("verifyNoBillingPermission") {
+tasks.register("verifyReleaseBillingAndAdMobGuards") {
     dependsOn("processReleaseMainManifest")
     doLast {
         def candidates = [
@@ -240,15 +242,55 @@ tasks.register("verifyNoBillingPermission") {
         def manifest = candidates.find { it.exists() }
         if (manifest == null) {
             throw new GradleException(
-                "verifyNoBillingPermission failed closed: merged release manifest not found at any of: " +
+                "verifyReleaseBillingAndAdMobGuards failed closed: merged release manifest not found at any of: " +
                 candidates.collect { it.absolutePath }.join(", ")
             )
         }
-        def text = manifest.text
-        if (text.contains("com.android.vending.BILLING") ||
-                text.contains("com.google.android.play.billingclient.version")) {
+        def xml = new groovy.xml.XmlSlurper(false, false).parse(manifest)
+        def permissions = xml.'uses-permission'.collect { it.'@android:name'.text() } as Set
+
+        if (!permissions.contains("com.android.vending.BILLING")) {
             throw new GradleException(
-                "Unexpected Google Play Billing permission/metadata found in merged release manifest."
+                "Missing required com.android.vending.BILLING permission in merged release manifest."
+            )
+        }
+        if (!permissions.contains("com.google.android.gms.permission.AD_ID")) {
+            throw new GradleException(
+                "Missing required com.google.android.gms.permission.AD_ID permission in merged release manifest."
+            )
+        }
+        def forbiddenAdServices = [
+            "android.permission.ACCESS_ADSERVICES_ATTRIBUTION",
+            "android.permission.ACCESS_ADSERVICES_AD_ID",
+            "android.permission.ACCESS_ADSERVICES_TOPICS"
+        ]
+        def leaked = forbiddenAdServices.findAll { permissions.contains(it) }
+        if (!leaked.isEmpty()) {
+            throw new GradleException(
+                "Privacy Sandbox AdServices permissions must remain stripped from merged release manifest, found: " +
+                leaked.join(", ")
+            )
+        }
+
+        def billingMeta = xml.application.'meta-data'.find {
+            it.'@android:name'.text() == "com.google.android.play.billingclient.version"
+        }
+        def billingVer = billingMeta != null ? billingMeta.'@android:value'.text()?.trim() : null
+        if (billingVer == null || billingVer.isEmpty()) {
+            throw new GradleException(
+                "Missing com.google.android.play.billingclient.version metadata in merged release manifest."
+            )
+        }
+        def matcher = (billingVer =~ /^(\d+)(?:[.\-+].*)?$/)
+        if (!matcher.matches()) {
+            throw new GradleException(
+                "Unable to parse major version from com.google.android.play.billingclient.version='${billingVer}'."
+            )
+        }
+        int major = Integer.parseInt(matcher.group(1))
+        if (major < 8) {
+            throw new GradleException(
+                "Play Billing Library major version must be >= 8, found '${billingVer}' (major=${major})."
             )
         }
     }
@@ -259,5 +301,5 @@ tasks.matching { it.name in ["preReleaseBuild", "assembleRelease", "bundleReleas
     dependsOn("verifyReleaseSigning")
 }
 tasks.matching { it.name in ["assembleRelease", "bundleRelease"] }.configureEach {
-    dependsOn("verifyNoBillingPermission")
+    dependsOn("verifyReleaseBillingAndAdMobGuards")
 }

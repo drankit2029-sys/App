@@ -8,6 +8,7 @@ import static org.junit.Assert.assertTrue;
 import android.app.Activity;
 import android.content.Context;
 import android.content.pm.ActivityInfo;
+import android.content.pm.PackageManager;
 import android.view.View;
 import android.widget.FrameLayout;
 import android.widget.TextView;
@@ -31,12 +32,13 @@ import org.robolectric.annotation.Config;
  *       {@link RecordingEngine#hasSession()} is still {@code true} and
  *       {@link RecordingEngine#isSaving()} is {@code true} during background
  *       save dispatch.</li>
- *   <li>Share-from-Export menu ({@link AdMobManager#onShareRequested}) triggers
- *       interstitial eligibility and always runs the share chooser callback.</li>
+ *   <li>Share-from-Export menu ({@link AdMobManager#onShareRequested}) suppresses the
+ *       next App Open ad, preloads an interstitial (without triggering interstitial
+ *       eligibility directly), and always runs the share chooser callback.</li>
  *   <li>No placeholder ad is rendered: the Library ad slot stays hidden when
  *       consent does not allow ads and when the device is offline.</li>
- *   <li>MainActivity enforces portrait-only orientation and TeleprompterView
- *       preserves reading line position across size changes.</li>
+ *   <li>MainActivity allows free rotation ({@code SCREEN_ORIENTATION_UNSPECIFIED})
+ *       and TeleprompterView preserves reading line position across size changes.</li>
  * </ul>
  */
 @RunWith(RobolectricTestRunner.class)
@@ -77,7 +79,7 @@ public class AdMobManagerTest {
                 AdMobManager.APP_OPEN_AD_UNIT_ID);
         assertEquals(BuildConfig.ADMOB_APP_ID,
                 ctx.getPackageManager()
-                        .getApplicationInfo(ctx.getPackageName(), 0)
+                        .getApplicationInfo(ctx.getPackageName(), PackageManager.GET_META_DATA)
                         .metaData
                         .getString("com.google.android.gms.ads.APPLICATION_ID"));
     }
@@ -119,14 +121,19 @@ public class AdMobManagerTest {
         adMob.onShareRequested(activity, () -> shareLaunched[0] = true);
         assertTrue("Share chooser callback must run after onShareRequested",
                 shareLaunched[0]);
+        assertTrue("onShareRequested must suppress the next App Open ad",
+                adMob.isSuppressNextAppOpenForTesting());
     }
 
     @Test
     public void adsWithoutConsentHideLibraryContainerAndNeverShowPlaceholder() {
         Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
         FrameLayout container = new FrameLayout(activity);
-        AdMobManager.setTestOverrideAdsEnabled(false);
+        AdMobManager.setTestOverrideAdsEnabled(true);
+        AdMobManager.setTestOverrideCanRequestAds(false);
         try {
+            assertTrue("Ads must be enabled so the UMP consent gate is exercised",
+                    adMob.isAdsEnabled());
             assertFalse("Ads must be gated until UMP allows them",
                     adMob.canRequestAds());
             adMob.bindLibraryAd(activity, container, false);
@@ -134,12 +141,12 @@ public class AdMobManagerTest {
             assertEquals(View.GONE, container.getVisibility());
             assertEquals(0, container.getChildCount());
         } finally {
-            AdMobManager.setTestOverrideAdsEnabled(true);
+            AdMobManager.setTestOverrideCanRequestAds(null);
         }
     }
 
     @Test
-    public void mainActivityEnforcesPortraitAndTeleprompterPreservesLineOnResize() {
+    public void mainActivityAllowsFreeRotationAndTeleprompterPreservesLineOnResize() {
         MainActivity main = Robolectric.buildActivity(MainActivity.class).create().get();
         assertEquals("MainActivity must allow free rotation (UNSPECIFIED)",
                 ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED,
@@ -236,7 +243,7 @@ public class AdMobManagerTest {
     }
 
     @Test
-    public void privacyDialogShowsNpaToggleWhenUmpNotRequiredAndHasAccessibleButtons() {
+    public void privacyDialogShowsUmpPrivacyOptionsAndAccessibleButtons() {
         Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
         View root = activity.getLayoutInflater().inflate(R.layout.dialog_privacy, null);
         TextView link = root.findViewById(R.id.privacyLink);
