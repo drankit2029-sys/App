@@ -4,6 +4,8 @@ import android.app.Activity;
 import android.app.Dialog;
 import android.content.Context;
 import android.content.ContextWrapper;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.DisplayMetrics;
 import android.view.Gravity;
 import android.view.View;
@@ -80,6 +82,7 @@ public final class PaneModalHelper {
      * be re-centered on fold/rotation and safely dismissed on Activity destroy.
      */
     private static final WeakHashMap<Dialog, Placement> ACTIVE_DIALOGS = new WeakHashMap<>();
+    private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
     private static final WeakHashMap<Dialog, View.OnAttachStateChangeListener> DETACH_LISTENERS =
             new WeakHashMap<>();
 
@@ -209,8 +212,12 @@ public final class PaneModalHelper {
                     v.removeOnAttachStateChangeListener(this);
                     Dialog d = dialogRef.get();
                     if (d != null) {
+                        View.OnAttachStateChangeListener removed;
                         synchronized (DETACH_LISTENERS) {
-                            DETACH_LISTENERS.remove(d);
+                            removed = DETACH_LISTENERS.remove(d);
+                        }
+                        if (removed == null) {
+                            return;
                         }
                         synchronized (ACTIVE_DIALOGS) {
                             ACTIVE_DIALOGS.remove(d);
@@ -222,6 +229,30 @@ public final class PaneModalHelper {
             DETACH_LISTENERS.put(dialog, listener);
         }
         decor.addOnAttachStateChangeListener(listener);
+        if (!decor.isAttachedToWindow()) {
+            final WeakReference<View> decorRef = new WeakReference<>(decor);
+            MAIN_HANDLER.post(() -> {
+                Dialog d = dialogRef.get();
+                if (d == null || d.isShowing()) {
+                    return;
+                }
+                View.OnAttachStateChangeListener removed;
+                synchronized (DETACH_LISTENERS) {
+                    removed = DETACH_LISTENERS.remove(d);
+                }
+                if (removed == null) {
+                    return;
+                }
+                View dv = decorRef.get();
+                if (dv != null) {
+                    dv.removeOnAttachStateChangeListener(removed);
+                }
+                synchronized (ACTIVE_DIALOGS) {
+                    ACTIVE_DIALOGS.remove(d);
+                }
+                AdMobManager.unregisterModalDialog(d);
+            });
+        }
     }
 
     /**

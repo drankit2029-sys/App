@@ -276,7 +276,17 @@ public class ProEntitlementManagerTest {
         rolledBack.preloadAsync(ctx, activity, null);
         assertFalse("SUBS cache must invalidate on wall-clock rollback", rolledBack.isPro());
 
+        // Re-seed fresh online SUBS cache before testing same-boot elapsed expiration.
+        gateway.failConnection = false;
+        clock.bootCount = 5;
+        clock.epochMs = 1_700_000_000_000L;
+        clock.elapsedMs = 100_000L;
+        ProEntitlementManager reseededForElapsed = createManager();
+        reseededForElapsed.preloadAsync(ctx, activity, null);
+        assertTrue("Re-seeded SUBS cache must be Pro", reseededForElapsed.isPro());
+
         // Same boot elapsed > 7 days -> invalidated even if wall clock is still inside 7 days.
+        gateway.failConnection = true;
         clock.epochMs = 1_700_000_000_000L + 2L * 24L * 3600_000L;
         clock.elapsedMs = 100_000L + ProEntitlementManager.OFFLINE_GRACE_MS + 10_000L;
         ProEntitlementManager elapsedExpired = createManager();
@@ -284,7 +294,17 @@ public class ProEntitlementManagerTest {
         assertFalse("SUBS cache must invalidate when same-boot elapsed > 7d",
                 elapsedExpired.isPro());
 
+        // Re-seed fresh online SUBS cache before testing rebooted wall-clock grace expiration.
+        gateway.failConnection = false;
+        clock.bootCount = 5;
+        clock.epochMs = 1_700_000_000_000L;
+        clock.elapsedMs = 100_000L;
+        ProEntitlementManager reseededForGrace = createManager();
+        reseededForGrace.preloadAsync(ctx, activity, null);
+        assertTrue("Re-seeded SUBS cache must be Pro", reseededForGrace.isPro());
+
         // Rebooted (different bootCount) but wall clock > 7 days -> invalidated.
+        gateway.failConnection = true;
         clock.bootCount = 6;
         clock.elapsedMs = 5_000L;
         clock.epochMs = 1_700_000_000_000L + ProEntitlementManager.OFFLINE_GRACE_MS + 10_000L;
@@ -2981,7 +3001,7 @@ public class ProEntitlementManagerTest {
                         null,
                         0,
                         "offer_annual_base_only"));
-        mgr.refreshPurchasesFromPlay(null);
+        mgr.refreshCatalog();
         BillingGateway.GatewayResult launchResWithBase =
                 mgr.launchPurchase(activity, ProSkuCatalog.SKU_ANNUAL);
         assertTrue(launchResWithBase.isOk());
@@ -3292,8 +3312,8 @@ public class ProEntitlementManagerTest {
             }
         }
 
-        @Override public boolean isReady() { return ready; }
-        @Override public boolean isSubscriptionsSupported() { return ready; }
+        @Override public boolean isReady() { return ready && !failConnection; }
+        @Override public boolean isSubscriptionsSupported() { return isReady(); }
 
         @Override
         public void queryProductDetails(@NonNull String productType,

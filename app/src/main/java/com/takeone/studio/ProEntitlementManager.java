@@ -920,7 +920,6 @@ public final class ProEntitlementManager {
             refreshFeatureSupport();
             queryAllProductDetails();
             queryBothPurchaseTypes(onDone);
-            retryPendingAcknowledgements();
             return;
         }
         synchronized (lock) {
@@ -983,7 +982,6 @@ public final class ProEntitlementManager {
                         }
                     };
                     queryBothPurchaseTypes(fanOut);
-                    retryPendingAcknowledgements();
                 }
 
                 @Override
@@ -1199,13 +1197,17 @@ public final class ProEntitlementManager {
                     lastResumeQueryElapsedMs = Long.MIN_VALUE;
                 }
             }
+            Set<String> attemptedAckTokens = Collections.emptySet();
             if (!staleQuery && (subsOk || inAppOk)) {
-                reconcilePurchases(
+                attemptedAckTokens = reconcilePurchases(
                         subsOk ? snapSubsList : null,
                         inAppOk ? snapInAppList : null,
                         subsOk && inAppOk,
                         false,
                         queryGen);
+            }
+            if (!staleQuery && !(subsOk && inAppOk)) {
+                retryPendingAcknowledgementsExcluding(attemptedAckTokens);
             }
             if (onDone != null) {
                 if (subsOk && inAppOk) {
@@ -1452,7 +1454,8 @@ public final class ProEntitlementManager {
         return false;
     }
 
-    private void reconcilePurchases(
+    @NonNull
+    private Set<String> reconcilePurchases(
             @Nullable List<BillingGateway.PurchaseSnapshot> subsPurchases,
             @Nullable List<BillingGateway.PurchaseSnapshot> inAppPurchases,
             boolean isAuthoritativeQueryResult,
@@ -1466,12 +1469,12 @@ public final class ProEntitlementManager {
         long seq;
         EntitlementSnapshot snapshot;
         boolean shouldPersist;
-        boolean pendingAcksEmptyAfterReconcile;
+        boolean pendingAcksEmptyAfterReconcile = false;
         boolean shouldTriggerColdStartSuspendedInAppMsg;
 
         synchronized (lock) {
             if (expectedSyncGeneration >= 0L && expectedSyncGeneration != purchaseSyncGeneration) {
-                return;
+                return Collections.emptySet();
             }
             if (subsPurchases != null) {
                 lastSubsPurchases = isDeltaUpdate
@@ -1875,15 +1878,27 @@ public final class ProEntitlementManager {
                 }
             });
         }
+        return tokensToAckNow.isEmpty()
+                ? Collections.emptySet()
+                : new HashSet<>(tokensToAckNow);
     }
 
     private void retryPendingAcknowledgements() {
+        retryPendingAcknowledgementsExcluding(Collections.emptySet());
+    }
+
+    private void retryPendingAcknowledgementsExcluding(@NonNull Set<String> excludedTokens) {
         List<String> tokens;
         synchronized (lock) {
             if (pendingAckTokens.isEmpty()) return;
-            tokens = new ArrayList<>(pendingAckTokens);
+            tokens = new ArrayList<>(pendingAckTokens.size());
+            for (String token : pendingAckTokens) {
+                if (!excludedTokens.contains(token)) {
+                    tokens.add(token);
+                }
+            }
         }
-        if (!gateway.isReady()) return;
+        if (tokens.isEmpty() || !gateway.isReady()) return;
         for (String token : tokens) {
             acknowledgeToken(token);
         }

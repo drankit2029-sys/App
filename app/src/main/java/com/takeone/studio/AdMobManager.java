@@ -276,6 +276,7 @@ public final class AdMobManager {
     private volatile boolean libraryPaused = false;
     private final AtomicInteger adRequestEpoch = new AtomicInteger(0);
     private final AtomicInteger libraryBindEpoch = new AtomicInteger(0);
+    private final AtomicInteger testResetEpoch = new AtomicInteger(0);
     private WeakReference<Activity> lastActivityRef;
     @Nullable private Runnable pendingPostSaveAdRunnable;
     private static final long APP_OPEN_FOCUS_SETTLE_DELAY_MS = 120L;
@@ -693,7 +694,11 @@ public final class AdMobManager {
                     .build();
             final UmpConsentGateway gateway = umpConsentGateway;
             final WeakReference<Activity> actRef = new WeakReference<>(activity);
+            final int resetEpoch = testResetEpoch.get();
             gateway.requestConsentInfoUpdate(appCtx, activity, params, () -> {
+                if (resetEpoch != testResetEpoch.get()) {
+                    return;
+                }
                 if (!isAdsEnabled()) {
                     sdkInitInProgress = false;
                     return;
@@ -714,6 +719,9 @@ public final class AdMobManager {
                     gateway.loadConsentForm(
                             appCtx,
                             consentForm -> {
+                                if (resetEpoch != testResetEpoch.get()) {
+                                    return;
+                                }
                                 if (!isAdsEnabled()) {
                                     sdkInitInProgress = false;
                                     return;
@@ -742,6 +750,9 @@ public final class AdMobManager {
                                 }
                                 try {
                                     consentForm.show(showAct, formError -> {
+                                        if (resetEpoch != testResetEpoch.get()) {
+                                            return;
+                                        }
                                         synchronized (AdMobManager.this) {
                                             umpFormShowing = false;
                                         }
@@ -782,6 +793,9 @@ public final class AdMobManager {
                                 }
                             },
                             loadError -> {
+                                if (resetEpoch != testResetEpoch.get()) {
+                                    return;
+                                }
                                 if (!isAdsEnabled()) {
                                     sdkInitInProgress = false;
                                     return;
@@ -817,6 +831,9 @@ public final class AdMobManager {
                     }
                 }
             }, formError -> {
+                if (resetEpoch != testResetEpoch.get()) {
+                    return;
+                }
                 if (!isAdsEnabled()) {
                     sdkInitInProgress = false;
                     return;
@@ -1028,9 +1045,13 @@ public final class AdMobManager {
             return;
         }
         final WeakReference<Activity> actRef = new WeakReference<>(activity);
+        final int resetEpoch = testResetEpoch.get();
         lastActivityRef = actRef;
         try {
             umpConsentGateway.showPrivacyOptionsForm(activity, formError -> {
+                if (resetEpoch != testResetEpoch.get()) {
+                    return;
+                }
                 synchronized (AdMobManager.this) {
                     umpFormShowing = false;
                 }
@@ -1244,13 +1265,17 @@ public final class AdMobManager {
         synchronized (this) {
             sdkInitInProgress = true;
         }
+        final int resetEpoch = testResetEpoch.get();
         new Thread(() -> {
             try {
+                if (resetEpoch != testResetEpoch.get()) return;
                 applyAudioSafeSettings();
                 MobileAds.initialize(appCtx, initializationStatus -> {
+                    if (resetEpoch != testResetEpoch.get()) return;
                     sdkInitialized = true;
                     sdkInitInProgress = false;
                     mainHandler.post(() -> {
+                        if (resetEpoch != testResetEpoch.get()) return;
                         applyAudioSafeSettings();
                         if (!canRequestAds()) {
                             clearCachedAds();
@@ -1271,6 +1296,7 @@ public final class AdMobManager {
                     });
                 });
             } catch (Throwable ignored) {
+                if (resetEpoch != testResetEpoch.get()) return;
                 mobileAdsInitStarted.set(false);
                 sdkInitInProgress = false;
             }
@@ -2867,6 +2893,9 @@ public final class AdMobManager {
     }
 
     void setSdkInitializedForTesting(boolean initialized) {
+        if (!initialized) {
+            this.testResetEpoch.incrementAndGet();
+        }
         this.sdkInitialized = initialized;
         this.mobileAdsInitStarted.set(initialized);
     }
@@ -2990,6 +3019,7 @@ public final class AdMobManager {
     @android.annotation.SuppressLint("ApplySharedPref")
     void resetForTesting() {
         synchronized (this) {
+            testResetEpoch.incrementAndGet();
             lastAppliedEntitlementGeneration = -1L;
             consentSessionResolved = false;
             consentErrorBackoffUntilElapsedMs = 0L;
@@ -2999,6 +3029,7 @@ public final class AdMobManager {
                 mainHandler.removeCallbacks(pendingPostSaveAdRunnable);
                 pendingPostSaveAdRunnable = null;
             }
+            mainHandler.removeCallbacksAndMessages(null);
         }
         testOverrideCanRequestAds = null;
         umpConsentGateway = DEFAULT_UMP_CONSENT_GATEWAY;

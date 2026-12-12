@@ -10,6 +10,9 @@ import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.Dialog;
 import android.content.Context;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.os.Looper;
 import android.view.View;
 import android.view.ViewGroup;
@@ -37,6 +40,7 @@ import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.Shadows;
 import org.robolectric.annotation.Config;
+import org.robolectric.shadows.ShadowNetworkCapabilities;
 import org.robolectric.shadows.ShadowSystemClock;
 
 /**
@@ -52,12 +56,71 @@ public class AdMobProTeardownTest {
     private AdMobManager adMob;
     private Activity activity;
 
+    private static final AdMobManager.UmpConsentGateway NO_OP_UMP_GATEWAY =
+            new AdMobManager.UmpConsentGateway() {
+                @Override
+                public void requestConsentInfoUpdate(
+                        @NonNull Context appContext,
+                        @NonNull Activity activity,
+                        @NonNull ConsentRequestParameters params,
+                        @NonNull Runnable onSuccess,
+                        @NonNull Consumer<Throwable> onFailure) {
+                }
+
+                @Override
+                public boolean isConsentFormAvailable(@NonNull Context appContext) {
+                    return false;
+                }
+
+                @Override
+                public int getConsentStatus(@NonNull Context appContext) {
+                    return ConsentInformation.ConsentStatus.UNKNOWN;
+                }
+
+                @Override
+                public boolean canRequestAds(@NonNull Context appContext) {
+                    return true;
+                }
+
+                @NonNull
+                @Override
+                public ConsentInformation.PrivacyOptionsRequirementStatus
+                getPrivacyOptionsRequirementStatus(@NonNull Context appContext) {
+                    return ConsentInformation.PrivacyOptionsRequirementStatus.NOT_REQUIRED;
+                }
+
+                @Override
+                public void loadConsentForm(
+                        @NonNull Context appContext,
+                        @NonNull Consumer<ConsentFormHandle> onFormLoaded,
+                        @NonNull Consumer<Throwable> onLoadFailure) {
+                }
+
+                @Override
+                public void showPrivacyOptionsForm(
+                        @NonNull Activity activity,
+                        @NonNull Consumer<Throwable> onDismissed) {
+                    onDismissed.accept(null);
+                }
+            };
+
     @Before
     public void setUp() {
         ctx = ApplicationProvider.getApplicationContext();
+        ConnectivityManager cm = (ConnectivityManager)
+                ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm != null) {
+            Network activeNetwork = cm.getActiveNetwork();
+            if (activeNetwork != null) {
+                NetworkCapabilities caps = ShadowNetworkCapabilities.newInstance();
+                Shadows.shadowOf(caps).addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+                Shadows.shadowOf(cm).setNetworkCapabilities(activeNetwork, caps);
+            }
+        }
         AdMobManager.setTestOverrideAdsEnabled(true);
         adMob = AdMobManager.get(ctx);
         adMob.resetForTesting();
+        adMob.setUmpConsentGatewayForTesting(NO_OP_UMP_GATEWAY);
         activity = Robolectric.buildActivity(Activity.class).setup().get();
     }
 
@@ -256,6 +319,7 @@ public class AdMobProTeardownTest {
                 View.MeasureSpec.makeMeasureSpec(120, View.MeasureSpec.EXACTLY));
         container.layout(0, 0, 400, 120);
         container.setVisibility(View.VISIBLE);
+        adMob.setLibraryAdLoadedForTesting(true);
 
         adMob.bindLibraryAd(activity, container, false);
         container.setVisibility(View.VISIBLE);
